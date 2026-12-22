@@ -138,7 +138,7 @@ impl HttpOutbound {
         &self,
         target: &Target,
         candidates: &[SocketAddr],
-        download: &[SocketAddr],
+        download: &ResolvedDownload,
         dialer: &TransportDialer,
         source: Option<SocketAddr>,
     ) -> Result<BoxedTransportStream, CoreError> {
@@ -247,7 +247,7 @@ impl HttpOutbound {
         target: &Target,
         source: Option<SocketAddr>,
         candidates: &[SocketAddr],
-        download: &[SocketAddr],
+        download: &ResolvedDownload,
         dialer: &TransportDialer,
     ) -> Result<BoxedTransportStream, CoreError> {
         let mut stream = self.0.carrier.open(candidates, download, dialer).await?;
