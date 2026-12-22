@@ -2560,7 +2560,7 @@ mod tests {
                 .graph()
                 .leaf_nodes_matching_prefixes(&observatory.subject_selectors);
             let proxy_a = router.graph().node_for_tag("proxy-a").unwrap();
-            let resolver = crate::system_dns_resolver();
+            let resolver = crate::system_dns_resolver(&xray_transport::NetworkChanges::default());
             let runtime = ObservatoryRuntime::new(
                 observatory,
                 nodes,
@@ -2718,7 +2718,7 @@ mod tests {
         let nodes = router
             .graph()
             .leaf_nodes_matching_prefixes(&["proxy-".to_owned()]);
-        let resolver = crate::system_dns_resolver();
+        let resolver = crate::system_dns_resolver(&xray_transport::NetworkChanges::default());
         let ping = BurstPingConfig {
             destination: server.url.clone(),
             interval: Duration::from_secs(86_400),
@@ -2903,7 +2903,7 @@ mod tests {
             let nodes = router
                 .graph()
                 .leaf_nodes_matching_prefixes(&observatory.subject_selectors);
-            let resolver = crate::system_dns_resolver();
+            let resolver = crate::system_dns_resolver(&xray_transport::NetworkChanges::default());
             let runtime = ObservatoryRuntime::new(
                 observatory,
                 nodes,
@@ -2985,7 +2985,7 @@ mod tests {
             .leaf_nodes_matching_prefixes(&observatory.subject_selectors);
         let proxy_a = router.graph().node_for_tag("proxy-a").unwrap();
         let proxy_b = router.graph().node_for_tag("proxy-b").unwrap();
-        let resolver = crate::system_dns_resolver();
+        let resolver = crate::system_dns_resolver(&xray_transport::NetworkChanges::default());
         let runtime = ObservatoryRuntime::new(
             observatory,
             nodes,
