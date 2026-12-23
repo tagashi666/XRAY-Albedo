@@ -11,7 +11,7 @@ macOS и Android.**
 ![Платформы](https://img.shields.io/badge/платформы-iOS%20%7C%20tvOS%20%7C%20macOS%20%7C%20Android-lightgrey)
 ![Rust](https://img.shields.io/badge/rust-1.96-orange)
 
-> **О форке.** XRAY Albedo 26.11.9 — открытый форк проекта
+> **О форке.** XRAY Albedo — открытый форк проекта
 > [`aimalygin/xray-rust`](https://github.com/aimalygin/xray-rust) (база форка —
 > коммит `0fdcc10`, релиз апстрима `v0.12.0`; синхронизировано с `c3a5886d`,
 > PR #473, ABI 1.20). Справочник совместимости —
