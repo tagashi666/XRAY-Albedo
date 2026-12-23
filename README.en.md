@@ -11,7 +11,7 @@ iOS, tvOS, macOS and Android.**
 ![Platforms](https://img.shields.io/badge/platforms-iOS%20%7C%20tvOS%20%7C%20macOS%20%7C%20Android-lightgrey)
 ![Rust](https://img.shields.io/badge/rust-1.96-orange)
 
-> **About this fork.** XRAY Albedo 26.11.9 is an open-source fork of
+> **About this fork.** XRAY Albedo is an open-source fork of
 > [`aimalygin/xray-rust`](https://github.com/aimalygin/xray-rust) (fork base
 > `0fdcc10`, upstream release `v0.12.0`; synced with `c3a5886d`, PR #473,
 > ABI 1.20). The compatibility reference is
