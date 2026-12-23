@@ -15,7 +15,8 @@ macOS и Android.**
 > [`aimalygin/xray-rust`](https://github.com/aimalygin/xray-rust) (база форка —
 > коммит `0fdcc10`, релиз апстрима `v0.12.0`; синхронизировано с `c3a5886d`,
 > PR #473, ABI 1.20). Справочник совместимости —
-> **Xray-core v26.11.9**. Форк распространяется по Mozilla Public License 2.0;
+> **Xray-core v26.12.22** (`cb0b20ee`), см.
+> [миграцию v26.12.22](docs/xray-core-v26.12.22-migration.md). Форк распространяется по Mozilla Public License 2.0;
 > авторские права и уведомления апстрима сохранены. Форк не аффилирован с
 > XTLS/Xray-core и автором исходного проекта.
 

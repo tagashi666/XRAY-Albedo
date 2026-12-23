@@ -15,7 +15,8 @@ iOS, tvOS, macOS and Android.**
 > [`aimalygin/xray-rust`](https://github.com/aimalygin/xray-rust) (fork base
 > `0fdcc10`, upstream release `v0.12.0`; synced with `c3a5886d`, PR #473,
 > ABI 1.20). The compatibility reference is
-> **Xray-core v26.11.9**. The fork is distributed under the Mozilla Public
+> **Xray-core v26.12.22** (`cb0b20ee`); see the
+> [v26.12.22 migration](docs/xray-core-v26.12.22-migration.md). The fork is distributed under the Mozilla Public
 > License 2.0; upstream copyrights and notices are retained. This fork is not
 > affiliated with XTLS/Xray-core or the author of the original project.
 
