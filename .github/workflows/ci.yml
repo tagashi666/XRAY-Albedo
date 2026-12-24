@@ -491,6 +491,9 @@ jobs:
       - name: Recheck the freedom finalRules, Mux and FinalMask filter config verdicts against pinned Xray-core
         run: bash scripts/check-xray-verdicts.sh
 
+      - name: Check strict config contract against pinned Xray-core
+        run: bash scripts/check-strict-config-parity.sh
+
       - name: Hold pinned Xray-core's own ClientHellos to the uTLS fixtures
         run: bash scripts/check-xray-default-fingerprint.sh
 

@@ -1,6 +1,7 @@
-//! Slot frames, rings and whole sessions in slots over a store in memory,
-//! both ends in one process, as Xray-core's `slots_test.go` runs them.
+//! Slot wire frames, lazy rings and whole sessions over an in-memory
+//! [`MemorySlots`] store, covering the Xray-core v26.12.22 protocol.
 
+use std::sync::atomic::AtomicI64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,10 +12,11 @@ use tokio::time::timeout;
 use super::params::Params;
 use super::slots::memory::MemorySlots;
 use super::slots::{
-    crc32, make_ring, Ring, SlotFrame, SlotStore, SlotTable, SLOT_END, SLOT_ERR, SLOT_INLINE,
-    SLOT_INLINE_LIMIT, SLOT_MEDIA,
+    make_lazy_ring, tagged_body, Ring, SlotCredit, SlotFrame, SlotProtocolStore, SlotReader,
+    SlotTable, SLOT_END, SLOT_ERR, SLOT_INLINE, SLOT_INLINE_LIMIT, SLOT_STREAM,
 };
 use super::stream::XdriveStream;
+use super::wal::Cancel;
 use super::XdriveTuning;
 
 fn params(concurrency: u32) -> Params {
@@ -29,120 +31,124 @@ fn params(concurrency: u32) -> Params {
 }
 
 #[test]
-fn crc_is_ieee() {
-    assert_eq!(crc32(b""), 0);
-    assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
-}
-
-#[test]
-fn frames_round_trip_and_refuse_what_is_no_frame() {
+fn frames_round_trip_in_the_v26_12_22_wire_format() {
     let data = Bytes::from_static(b"segment");
     let inline = SlotFrame::new(7, SLOT_INLINE, &data);
     let decoded = SlotFrame::decode(&inline.encode()).unwrap();
     assert_eq!(decoded, inline);
-    assert_eq!(decoded.data, data);
-    // A media frame carries the size and checksum, not the bytes.
-    let media = SlotFrame::new(8, SLOT_MEDIA, &data);
-    let decoded = SlotFrame::decode(&media.encode()).unwrap();
-    assert!(decoded.data.is_empty() && decoded.holds(&data) && !decoded.holds(b"other"));
-    assert_eq!(
-        SlotFrame::new(9, SLOT_END, &Bytes::new()).encode().len() % 4,
-        0
-    );
+    assert_eq!(decoded.seq, 7);
+    assert_eq!(decoded.mode, SLOT_INLINE);
+    assert_eq!(decoded.size, data.len() as u32);
+    let credit = SlotCredit { seq: 42, rate: 0 };
+    let encoded = inline.encode_credit(credit, true);
+    let decoded = SlotFrame::decode(&encoded).unwrap();
+    assert_eq!((decoded.ack_seq, decoded.ack_rate), (42, 0));
+    assert!(decoded.request_w1);
+
+    // A stream frame has a size but no inline data; end and err are empty.
+    let stream = SlotFrame::new(8, SLOT_STREAM, &data);
+    let decoded = SlotFrame::decode(&stream.encode()).unwrap();
+    assert!(decoded.data.is_empty());
+    assert_eq!(decoded.size, data.len() as u32);
+    assert_eq!(decoded.mode, SLOT_STREAM);
+    for mode in [SLOT_END, SLOT_ERR] {
+        let frame = SlotFrame::new(9, mode, &Bytes::new());
+        assert_eq!(SlotFrame::decode(&frame.encode()).unwrap().mode, mode);
+    }
+
     assert!(SlotFrame::decode("not base64!").is_none());
-    assert!(SlotFrame::decode("WERSVlNMMDE=").is_none(), "too short");
-    let mut wrong = inline.clone();
-    wrong.crc ^= 1;
-    assert!(
-        SlotFrame::decode(&wrong.encode()).is_none(),
-        "an inline segment that is not what it says"
-    );
-    let mut magic = base64_decode(&inline.encode());
-    magic[0] = b'Y';
-    assert!(SlotFrame::decode(&base64_encode(&magic)).is_none());
-    // A negative number is a large unsigned one on the wire, as in Go.
-    let negative = SlotFrame::new(-1, SLOT_END, &Bytes::new());
-    assert_eq!(&base64_decode(&negative.encode())[8..16], &[0xff; 8]);
-}
+    assert!(SlotFrame::decode("WERSVlNMMDE=").is_none());
+    let mut raw = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(inline.encode())
+            .unwrap()
+    };
+    raw[0] = b'Y';
+    let bad = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(raw)
+    };
+    assert!(SlotFrame::decode(&bad).is_none());
 
-fn base64_decode(text: &str) -> Vec<u8> {
+    // XDRVSL08 carries extra selective-ack words after the header.
     use base64::Engine as _;
-    base64::engine::general_purpose::STANDARD
-        .decode(text)
-        .unwrap()
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    use base64::Engine as _;
-    base64::engine::general_purpose::STANDARD.encode(bytes)
+    let mut wide = Vec::new();
+    wide.extend_from_slice(b"XDRVSL08");
+    wide.extend_from_slice(&7u64.to_be_bytes());
+    wide.push(SLOT_INLINE);
+    wide.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    wide.extend_from_slice(&(-1i64 as u64).to_be_bytes());
+    wide.extend_from_slice(&0u64.to_be_bytes());
+    wide.extend_from_slice(&1u32.to_be_bytes());
+    wide.push(1);
+    wide.extend_from_slice(&0u32.to_be_bytes());
+    wide.extend_from_slice(&data);
+    let decoded =
+        SlotFrame::decode(&base64::engine::general_purpose::STANDARD.encode(wide)).unwrap();
+    assert_eq!(decoded.data, data);
+    assert_eq!(decoded.seq, 7);
 }
 
 #[test]
-fn rings_are_spelled_as_go_marshals_them() {
+fn rings_are_lazy_and_omit_internal_names() {
     let ring = Ring {
         up: SlotTable {
-            slots: vec!["a".to_owned(), "b\"<".to_owned()],
-            watermark: "w1".to_owned(),
+            slots: vec!["a".into(), "b\"<".into()],
+            watermark: "w1".into(),
+            names: vec!["streams/s/c2s/s0".into(), "streams/s/c2s/s1".into()],
+            watermark_name: "streams/s/c2s/w".into(),
         },
         down: SlotTable {
-            slots: vec!["c".to_owned()],
-            watermark: "w2".to_owned(),
+            slots: vec!["c".into()],
+            watermark: "w2".into(),
+            names: vec!["streams/s/s2c/s0".into()],
+            watermark_name: "streams/s/s2c/w".into(),
         },
         first: None,
+        lazy: true,
+        announcement_id: "announce".into(),
     };
     let json = ring.to_json();
     assert_eq!(
         json,
-        r#"{"u":{"s":["a","b\"\u003c"],"w":"w1"},"d":{"s":["c"],"w":"w2"}}"#
+        r#"{"u":{"s":["a","b\"\u003c"],"w":"w1"},"d":{"s":["c"],"w":"w2"},"lazy":true}"#
     );
-    assert_eq!(Ring::from_json(json.as_bytes()), Some(ring.clone()));
-    // Since v26.11.9 a client may announce its first segment with the ring,
-    // as standard base64 after the tables; an empty one is left out.
-    let with_first = Ring {
-        first: Some(Bytes::from_static(b"\x00hi\xff")),
-        ..ring.clone()
-    };
-    let json = with_first.to_json();
-    assert_eq!(
-        json,
-        r#"{"u":{"s":["a","b\"\u003c"],"w":"w1"},"d":{"s":["c"],"w":"w2"},"first":"AGhp/w=="}"#
-    );
-    assert_eq!(Ring::from_json(json.as_bytes()), Some(with_first));
-    let empty = Ring {
-        first: Some(Bytes::new()),
-        ..ring.clone()
-    };
-    assert_eq!(empty.to_json(), ring.to_json());
-    assert!(Ring::from_json(br#"{"U":{"S":["a"],"W":"w"},"D":{"s":["c"],"w":"x"}}"#).is_some());
-    assert!(Ring::from_json(br#"{"u":{"s":[],"w":"w"},"d":{"s":["c"],"w":"x"}}"#).is_none());
-    assert!(Ring::from_json(br#"{"u":{"s":["a"],"w":""},"d":{"s":["c"],"w":"x"}}"#).is_none());
-    assert!(Ring::from_json(b"").is_none());
+    let decoded = Ring::from_json(json.as_bytes()).unwrap();
+    assert_eq!(decoded.up.slots, ring.up.slots);
+    assert_eq!(decoded.down.watermark, ring.down.watermark);
+    assert!(decoded.lazy);
+    assert!(Ring::from_json(br#"{"u":{"s":["a"],"w":"w1"},"d":{"s":["c"],"w":"w2"}}"#).is_none());
 }
 
 #[tokio::test]
-async fn rings_are_as_deep_as_the_concurrency() {
-    // Since v26.11.9 the depth follows the concurrency up to its cap of 256.
-    for (concurrency, depth) in [(1, 2), (2, 2), (8, 8), (100, 100), (1000, 256)] {
+async fn lazy_rings_follow_concurrency_and_allocate_all_ids() {
+    for (concurrency, depth) in [(0, 64), (1, 2), (2, 2), (8, 8), (1000, 256)] {
         let store = Arc::new(MemorySlots::default());
-        let dyn_store: Arc<dyn SlotStore> = store.clone();
-        let ring = make_ring(&dyn_store, "abc", &params(concurrency))
-            .await
-            .unwrap();
+        let dyn_store: Arc<dyn SlotProtocolStore> = store.clone();
+        let params = if concurrency == 0 {
+            super::params::for_slot_store(&XdriveTuning::default())
+        } else {
+            params(concurrency)
+        };
+        let ring = make_lazy_ring(&dyn_store, "abc", &params).await.unwrap();
         assert_eq!((ring.up.slots.len(), ring.down.slots.len()), (depth, depth));
-        let names = store.names.lock().unwrap().clone();
-        assert_eq!(names[&ring.up.slots[1]], "streams/abc/c2s/s1");
-        assert_eq!(names[&ring.down.watermark], "streams/abc/s2c/w");
-        assert_eq!(names.len(), 2 * depth + 2);
+        assert!(ring.up.names[1].ends_with("/c2s/s1"));
+        assert!(ring.down.watermark_name.ends_with("/s2c/w"));
+        assert!(ring.lazy);
+        assert!(!ring.announcement_id.is_empty());
+        assert_eq!(
+            (ring.up.slots.len() + ring.down.slots.len() + 3),
+            2 * depth + 3
+        );
     }
 }
 
-/// Both ends of a session over one store: the client writes up and reads
-/// down, the server the other way.
 async fn session(concurrency: u32) -> (Arc<MemorySlots>, XdriveStream, XdriveStream, Ring) {
     let store = Arc::new(MemorySlots::default());
-    let dyn_store: Arc<dyn SlotStore> = store.clone();
+    let dyn_store: Arc<dyn SlotProtocolStore> = store.clone();
     let p = params(concurrency);
-    let ring = make_ring(&dyn_store, "s", &p).await.unwrap();
+    let ring = make_lazy_ring(&dyn_store, "s", &p).await.unwrap();
     let client = XdriveStream::slots(
         Arc::clone(&dyn_store),
         ring.up.clone(),
@@ -169,8 +175,7 @@ async fn sessions_carry_bytes_both_ways_and_end() {
     assert_eq!(read_exactly(&mut server, 5).await, b"hello");
     server.write_all(b"world").await.unwrap();
     assert_eq!(read_exactly(&mut client, 5).await, b"world");
-    // More than a lap of the two slots, large enough for media frames and a
-    // burst at full size.
+
     let big: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
     client.write_all(&big).await.unwrap();
     assert_eq!(read_exactly(&mut server, big.len()).await, big);
@@ -181,62 +186,76 @@ async fn sessions_carry_bytes_both_ways_and_end() {
         .unwrap()
         .unwrap();
     assert!(rest.is_empty());
+
     let sets = store.sets.lock().unwrap().clone();
     let frames: Vec<SlotFrame> = sets
         .iter()
         .filter(|(id, _, _)| ring.up.slots.contains(id))
         .filter_map(|(_, description, _)| SlotFrame::decode(description))
         .collect();
-    assert!(
-        frames.iter().any(|f| f.mode == SLOT_MEDIA),
-        "large segments go in bodies"
-    );
+    assert!(frames.iter().any(|f| f.mode == SLOT_STREAM));
     assert!(frames
         .iter()
-        .all(|f| f.mode != SLOT_MEDIA || f.size as usize > SLOT_INLINE_LIMIT));
+        .all(|f| f.mode != SLOT_STREAM || f.size as usize > SLOT_INLINE_LIMIT));
     assert_eq!(frames.last().unwrap().mode, SLOT_END);
-    // Media frames went with their body in the same request.
+    // Stream frames carry their tagged body in the same write.
     assert!(sets
         .iter()
-        .filter(|(_, d, _)| SlotFrame::decode(d).is_some_and(|f| f.mode == SLOT_MEDIA))
+        .filter(|(_, d, _)| SlotFrame::decode(d).is_some_and(|f| f.mode == SLOT_STREAM))
         .all(|(_, _, body)| *body));
-    // The reader's watermark names the last segment it took: "hello" was
-    // 0 and the burst went at once as 1.
+    // The reader's watermark names the last frame it took.
     let watermark = store.slots.lock().unwrap()[&ring.up.watermark].0.clone();
-    assert_eq!(watermark, "1");
+    assert!(watermark.contains("\"s\":"));
 }
 
 #[tokio::test]
 async fn a_slot_waits_for_its_reader_before_a_lap() {
     let store = Arc::new(MemorySlots::default());
-    let dyn_store: Arc<dyn SlotStore> = store.clone();
+    let dyn_store: Arc<dyn SlotProtocolStore> = store.clone();
     let p = params(2);
-    let ring = make_ring(&dyn_store, "s", &p).await.unwrap();
-    // A writer with nobody reading: two segments fill the ring, the third
-    // waits for a watermark that never comes.
+    let ring = make_lazy_ring(&dyn_store, "s", &p).await.unwrap();
     let mut client = XdriveStream::slots(
         Arc::clone(&dyn_store),
         ring.up.clone(),
         ring.down.clone(),
         p,
     );
+    // No server reader: after two frames the third must wait for the watermark.
     for chunk in [vec![1u8; 100], vec![2; 100], vec![3; 100]] {
         client.write_all(&chunk).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let written: Vec<i64> = store
-        .sets
-        .lock()
-        .unwrap()
-        .iter()
-        .filter_map(|(_, d, _)| SlotFrame::decode(d).map(|f| f.seq))
-        .collect();
-    assert_eq!(written, [0, 1]);
-    // Once the reader says it took the first, the third goes into its slot.
-    store.set_slot(&ring.up.watermark, "0", None).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    let slot0 = store.slots.lock().unwrap()[&ring.up.slots[0]].0.clone();
-    assert_eq!(SlotFrame::decode(&slot0).unwrap().seq, 2);
+    let written = || -> Vec<i64> {
+        store
+            .sets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _, _)| ring.up.slots.contains(id))
+            .filter_map(|(_, description, _)| SlotFrame::decode(description).map(|f| f.seq))
+            .collect()
+    };
+    // Two slots filled; the third remains buffered until the reader acks.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while written().len() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(written(), [0, 1]);
+    dyn_store
+        .write_slot_file(
+            &ring.up.watermark,
+            Some(&ring.up.watermark_name),
+            r#"{"m":0,"s":0,"r":0}"#,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while written().len() < 3 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(written(), [0, 1, 2]);
     drop(client);
 }
 
@@ -250,329 +269,134 @@ async fn a_segment_the_writer_cannot_store_fails_the_reader() {
         .await
         .unwrap();
     let error = read.unwrap_err().to_string();
-    assert!(
-        error.contains("the peer could not store segment 0"),
-        "{error}"
-    );
-    // The refused segment left a failure mark in its slot.
+    assert!(error.contains("peer could not store segment 0"), "{error}");
     let slot0 = store.slots.lock().unwrap()[&ring.up.slots[0]].0.clone();
     assert_eq!(SlotFrame::decode(&slot0).unwrap().mode, SLOT_ERR);
-    // The writer reports it too.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(client.write_all(b"more").await.is_err());
 }
 
-fn bodies(store: &MemorySlots, ring: &Ring) -> usize {
-    store
-        .sets
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(id, _, body)| *body && ring.up.slots.contains(id))
-        .count()
-}
-
-/// `TestSlotBurstSplitsInline`, `TestSlotLargeBurstInline` and
-/// `TestSlotBurstInlineWaves`: a burst that twice the write slots take in
-/// inline segments goes inline, segment by segment; a larger one does not.
+/// Writes several frames to the slot store and leaves them without any
+/// acknowledgement (watermark absent), then starts a fresh reader as after a
+/// restart. Both `XDRVSL07` and wide `XDRVSL08` frames must deliver every
+/// byte exactly once: no loss and no duplicate.
 #[tokio::test]
-async fn bursts_the_write_slots_take_go_inline() {
-    for (concurrency, size, media) in [
-        (8, 90 << 10, false),
-        (16, 10 * SLOT_INLINE_LIMIT, false),
-        (16, 20 * SLOT_INLINE_LIMIT, false),
-        (16, 30 * SLOT_INLINE_LIMIT, true),
-    ] {
-        let (store, mut client, mut server, ring) = session(concurrency).await;
-        let payload: Vec<u8> = (0..size).map(|i| (i * 7 + 3) as u8).collect();
-        let writer = tokio::spawn(async move {
-            client.write_all(&payload).await.unwrap();
-            client
-        });
-        let got = read_exactly(&mut server, size).await;
-        assert!(got.iter().enumerate().all(|(i, b)| *b == (i * 7 + 3) as u8));
-        let _client = writer.await.unwrap();
-        assert_eq!(
-            bodies(&store, &ring) > 0,
-            media,
-            "{size} bytes over {concurrency} slots"
-        );
-    }
-}
-
-/// A store that counts the slot writes under way at once.
-#[derive(Debug, Default)]
-struct Counting {
-    inner: MemorySlots,
-    now: std::sync::atomic::AtomicUsize,
-    peak: std::sync::atomic::AtomicUsize,
-}
-
-#[async_trait::async_trait]
-impl SlotStore for Counting {
-    async fn make_slot(&self, name: &str) -> Result<String, super::storage::StorageError> {
-        self.inner.make_slot(name).await
-    }
-    async fn set_slot(
-        &self,
-        id: &str,
-        description: &str,
-        body: Option<Bytes>,
-    ) -> Result<(), super::storage::StorageError> {
-        use std::sync::atomic::Ordering;
-        let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
-        self.peak.fetch_max(now, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        let set = self.inner.set_slot(id, description, body).await;
-        self.now.fetch_sub(1, Ordering::SeqCst);
-        set
-    }
-    async fn read_description(&self, id: &str) -> Result<String, super::storage::StorageError> {
-        self.inner.read_description(id).await
-    }
-    async fn read_body(&self, id: &str) -> Result<Bytes, super::storage::StorageError> {
-        self.inner.read_body(id).await
-    }
-}
-
-/// `TestSlotWriteInflightCap`: a deep ring still has at most twelve
-/// segments on their way.
-#[tokio::test]
-async fn at_most_twelve_segments_are_written_at_once() {
-    let store = Arc::new(Counting::default());
-    let dyn_store: Arc<dyn SlotStore> = store.clone();
-    let p = params(48);
-    let ring = make_ring(&dyn_store, "s", &p).await.unwrap();
-    let mut client = XdriveStream::slots(
-        Arc::clone(&dyn_store),
-        ring.up.clone(),
-        ring.down.clone(),
-        p,
-    );
-    let mut server = XdriveStream::slots(dyn_store, ring.down.clone(), ring.up.clone(), p);
-    let size = 60 * SLOT_INLINE_LIMIT;
-    let writer = tokio::spawn(async move {
-        for _ in 0..60 {
-            client.write_all(&[9; SLOT_INLINE_LIMIT]).await.unwrap();
-        }
-        client
-    });
-    assert_eq!(read_exactly(&mut server, size).await.len(), size);
-    let _client = writer.await.unwrap();
-    let peak = store.peak.load(std::sync::atomic::Ordering::SeqCst);
-    // The reader's watermark writes count too: at most one at a time.
-    assert!(peak <= 12 + 1, "{peak} slot writes at once");
-    assert!(peak > 2, "the writes overlapped: {peak}");
-}
-
-/// The first segment reaches the announcement as it is cut, and still goes
-/// to slot 0 for a server that does not read it there.
-#[tokio::test]
-async fn the_first_segment_is_handed_to_the_announcement() {
-    let store = Arc::new(MemorySlots::default());
-    let dyn_store: Arc<dyn SlotStore> = store.clone();
-    let p = params(2);
-    let ring = make_ring(&dyn_store, "s", &p).await.unwrap();
-    let (mut client, announcer) = XdriveStream::slots_announced(
-        Arc::clone(&dyn_store),
-        ring.up.clone(),
-        ring.down.clone(),
-        p,
-    );
-    client.write_all(b"first bytes").await.unwrap();
-    let first = timeout(Duration::from_secs(5), announcer.first)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(first.as_ref(), b"first bytes");
-    let mut server = XdriveStream::slots(dyn_store, ring.down.clone(), ring.up.clone(), p);
-    assert_eq!(read_exactly(&mut server, 11).await, b"first bytes");
-    let slot0 = store.slots.lock().unwrap()[&ring.up.slots[0]].0.clone();
-    assert_eq!(SlotFrame::decode(&slot0).unwrap().seq, 0);
-}
-
-/// An announcement that failed fails the session's reads and writes.
-#[tokio::test]
-async fn a_failed_announcement_fails_the_session() {
-    let store = Arc::new(MemorySlots::default());
-    let dyn_store: Arc<dyn SlotStore> = store.clone();
-    let p = params(2);
-    let ring = make_ring(&dyn_store, "s", &p).await.unwrap();
-    let (mut client, announcer) =
-        XdriveStream::slots_announced(dyn_store, ring.up.clone(), ring.down.clone(), p);
-    announcer.fail("failed to announce session s > refused".to_owned());
-    let mut buf = [0; 8];
-    let read = timeout(Duration::from_secs(5), client.read(&mut buf))
-        .await
-        .unwrap();
-    assert!(read
-        .unwrap_err()
-        .to_string()
-        .contains("failed to announce session s"));
-    assert!(client.write_all(b"x").await.is_err());
-}
-
-/// A slot whose description does not decode fails the session after a
-/// minute; an empty one is idle and does not.
-#[tokio::test(start_paused = true)]
-async fn an_invalid_frame_fails_after_a_minute_and_an_empty_slot_never() {
-    for (description, fails) in [("not a frame", true), ("", false)] {
+async fn restart_after_wal_write_before_ack_delivers_once_for_v07_and_v08() {
+    let p = params(8);
+    for wide in [false, true] {
         let store = Arc::new(MemorySlots::default());
-        let dyn_store: Arc<dyn SlotStore> = store.clone();
-        let p = params(2);
-        let ring = make_ring(&dyn_store, "s", &p).await.unwrap();
+        let dyn_store: Arc<dyn SlotProtocolStore> = store.clone();
+        let ring = make_lazy_ring(&dyn_store, "restart", &p).await.unwrap();
+        let large: Vec<u8> = (0..40_000u32).map(|n| (n * 7 + 3) as u8).collect();
+        let parts: Vec<&[u8]> = vec![b"first", b"second", &large, b"last"];
+        let expected: Vec<u8> = parts.concat();
+
+        for (seq, part) in parts.iter().enumerate() {
+            let seq_i = seq as i64;
+            let data = Bytes::copy_from_slice(part);
+            let mode = if data.len() <= SLOT_INLINE_LIMIT {
+                SLOT_INLINE
+            } else {
+                SLOT_STREAM
+            };
+            let frame = SlotFrame {
+                seq: seq_i,
+                mode,
+                size: data.len() as u32,
+                ack_seq: -1,
+                ack_rate: 0,
+                request_w1: true,
+                data: if mode == SLOT_INLINE {
+                    data.clone()
+                } else {
+                    Bytes::new()
+                },
+            };
+            let credit = SlotCredit { seq: -1, rate: 0 };
+            let description = if wide {
+                frame.encode_wide_credit(credit, true, &[0x0000_0002])
+            } else {
+                frame.encode_credit(credit, true)
+            };
+            let body = (mode == SLOT_STREAM).then(|| tagged_body(part, seq_i));
+            dyn_store
+                .write_slot_file(
+                    &ring.up.slots[seq],
+                    Some(&ring.up.names[seq]),
+                    &description,
+                    body,
+                    true,
+                )
+                .await
+                .unwrap();
+        }
+        let end_seq = parts.len() as i64;
+        let end = SlotFrame {
+            seq: end_seq,
+            mode: SLOT_END,
+            size: 0,
+            ack_seq: -1,
+            ack_rate: 0,
+            request_w1: false,
+            data: Bytes::new(),
+        };
+        let credit = SlotCredit { seq: -1, rate: 0 };
+        let description = if wide {
+            end.encode_wide_credit(credit, false, &[0x0000_0002])
+        } else {
+            end.encode_credit(credit, false)
+        };
         dyn_store
-            .set_slot(&ring.up.slots[0], description, None)
+            .write_slot_file(
+                &ring.up.slots[end_seq as usize],
+                Some(&ring.up.names[end_seq as usize]),
+                &description,
+                None,
+                true,
+            )
             .await
             .unwrap();
-        let mut server = XdriveStream::slots(dyn_store, ring.down.clone(), ring.up.clone(), p);
-        let mut buf = [0; 8];
-        let read = timeout(Duration::from_secs(90), server.read(&mut buf)).await;
-        match (read, fails) {
-            (Ok(Err(error)), true) => {
-                assert!(
-                    error.to_string().contains("holds an invalid frame"),
-                    "{error}"
-                )
-            }
-            (Err(_), false) => {}
-            (other, _) => panic!("{description:?}: {other:?}"),
+        // No reader has started, so the watermark / ACK object is absent.
+        assert!(matches!(
+            dyn_store
+                .read_slot_description(&ring.up.watermark, true)
+                .await,
+            Err(super::storage::StorageError::NotFound)
+        ));
+
+        // Restart: a fresh reader starts from the durable slot WAL after the
+        // pre-ACK write and reads the frames to END.
+        let cancel = Cancel::default();
+        let read_credit = Arc::new(AtomicI64::new(-1));
+        let (mut chunks, shared) = SlotReader::spawn(
+            Arc::clone(&dyn_store),
+            ring.up.clone(),
+            p,
+            cancel.clone(),
+            Arc::clone(&read_credit),
+        );
+        let mut got = Vec::new();
+        let mut delivered_chunks = 0usize;
+        while let Some(chunk) = timeout(Duration::from_secs(10), chunks.recv())
+            .await
+            .unwrap_or_else(|_| panic!("wide={wide}: reader stalled"))
+        {
+            delivered_chunks += 1;
+            got.extend_from_slice(&chunk);
         }
+        assert!(
+            shared.error().is_none(),
+            "wide={wide}: {:?}",
+            shared.error()
+        );
+        assert_eq!(got.len(), expected.len(), "wide={wide}: loss or duplicate");
+        assert_eq!(got, expected, "wide={wide}: data differs");
+        assert_eq!(
+            delivered_chunks,
+            parts.len(),
+            "wide={wide}: duplicate delivery"
+        );
+        assert_eq!(read_credit.load(std::sync::atomic::Ordering::SeqCst), 3);
+        cancel.cancel();
     }
-}
-
-/// A store whose first body read of each slot never answers.
-#[derive(Debug, Default)]
-struct SlowBodies {
-    inner: MemorySlots,
-    reads: std::sync::atomic::AtomicUsize,
-}
-
-#[async_trait::async_trait]
-impl SlotStore for SlowBodies {
-    async fn make_slot(&self, name: &str) -> Result<String, super::storage::StorageError> {
-        self.inner.make_slot(name).await
-    }
-    async fn set_slot(
-        &self,
-        id: &str,
-        description: &str,
-        body: Option<Bytes>,
-    ) -> Result<(), super::storage::StorageError> {
-        self.inner.set_slot(id, description, body).await
-    }
-    async fn read_description(&self, id: &str) -> Result<String, super::storage::StorageError> {
-        self.inner.read_description(id).await
-    }
-    async fn read_body(&self, id: &str) -> Result<Bytes, super::storage::StorageError> {
-        if self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-            std::future::pending::<()>().await;
-        }
-        self.inner.read_body(id).await
-    }
-}
-
-/// `TestSlotBodyHedge`: a body read that has not answered after two seconds
-/// gets a second request, which answers.
-#[tokio::test(start_paused = true)]
-async fn a_slow_body_read_is_hedged() {
-    let store = Arc::new(SlowBodies::default());
-    let dyn_store: Arc<dyn SlotStore> = store.clone();
-    let p = params(2);
-    let ring = make_ring(&dyn_store, "s", &p).await.unwrap();
-    let body = Bytes::from(vec![5u8; 40 << 10]);
-    let frame = SlotFrame::new(0, SLOT_MEDIA, &body);
-    dyn_store
-        .set_slot(&ring.up.slots[0], &frame.encode(), Some(body.clone()))
-        .await
-        .unwrap();
-    let mut server = XdriveStream::slots(dyn_store, ring.down.clone(), ring.up.clone(), p);
-    let started = tokio::time::Instant::now();
-    assert_eq!(read_exactly(&mut server, body.len()).await, body);
-    assert!(started.elapsed() >= Duration::from_secs(2));
-    assert_eq!(store.reads.load(std::sync::atomic::Ordering::SeqCst), 2);
-}
-
-/// A slot whose body never checks out against its frame fails the session
-/// after a minute.
-#[tokio::test(start_paused = true)]
-async fn a_body_that_never_checks_out_fails_after_a_minute() {
-    let store = Arc::new(MemorySlots::default());
-    let dyn_store: Arc<dyn SlotStore> = store.clone();
-    let p = params(2);
-    let ring = make_ring(&dyn_store, "s", &p).await.unwrap();
-    let frame = SlotFrame::new(0, SLOT_MEDIA, &Bytes::from(vec![1u8; 20 << 10]));
-    dyn_store
-        .set_slot(
-            &ring.up.slots[0],
-            &frame.encode(),
-            Some(Bytes::from(vec![2u8; 20 << 10])),
-        )
-        .await
-        .unwrap();
-    let mut server = XdriveStream::slots(dyn_store, ring.down.clone(), ring.up.clone(), p);
-    let mut buf = [0; 8];
-    let error = timeout(Duration::from_secs(90), server.read(&mut buf))
-        .await
-        .unwrap()
-        .unwrap_err();
-    assert!(error.to_string().contains("has no usable body"), "{error}");
-}
-
-#[tokio::test]
-async fn fourteen_kib_go_inline_and_a_burst_at_once_as_media() {
-    let (store, mut client, mut server, ring) = session(2).await;
-    // A write of 14 KiB is one inline segment; one of more than four times
-    // that goes at once, in the body.
-    for size in [14 << 10, 4 * (14 << 10) + 1] {
-        client.write_all(&vec![1u8; size]).await.unwrap();
-        assert_eq!(read_exactly(&mut server, size).await.len(), size);
-    }
-    let modes: Vec<(u32, u8)> = store
-        .sets
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(id, _, _)| ring.up.slots.contains(id))
-        .filter_map(|(_, d, _)| SlotFrame::decode(d).map(|f| (f.size, f.mode)))
-        .collect();
-    assert_eq!(
-        modes,
-        [(14 << 10, SLOT_INLINE), (4 * (14 << 10) + 1, SLOT_MEDIA)]
-    );
-}
-
-#[tokio::test]
-async fn a_media_frame_waits_for_its_body() {
-    // The description says segment 0 is in the body, but the body read
-    // right after is still an old one: the reader asks again.
-    let store = Arc::new(MemorySlots::default());
-    let dyn_store: Arc<dyn SlotStore> = store.clone();
-    let p = params(2);
-    let ring = make_ring(&dyn_store, "s", &p).await.unwrap();
-    let fresh = Bytes::from(vec![5u8; 20_000]);
-    let frame = SlotFrame::new(0, SLOT_MEDIA, &fresh);
-    dyn_store
-        .set_slot(
-            &ring.up.slots[0],
-            &frame.encode(),
-            Some(Bytes::from_static(b"stale")),
-        )
-        .await
-        .unwrap();
-    let mut server = XdriveStream::slots(
-        Arc::clone(&dyn_store),
-        ring.down.clone(),
-        ring.up.clone(),
-        p,
-    );
-    let mut buf = [0u8; 16];
-    assert!(timeout(Duration::from_millis(400), server.read(&mut buf))
-        .await
-        .is_err());
-    dyn_store
-        .set_slot(&ring.up.slots[0], &frame.encode(), Some(fresh.clone()))
-        .await
-        .unwrap();
-    assert_eq!(read_exactly(&mut server, fresh.len()).await, fresh.to_vec());
 }

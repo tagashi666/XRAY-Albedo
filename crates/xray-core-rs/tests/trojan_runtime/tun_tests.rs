@@ -66,7 +66,7 @@ async fn tun_tcp_udp_and_host_close(server: trojan_support::ReferenceServer, mux
             profile["outbounds"][0]["settings"]["multiplex"] = mux_settings(&server);
         }
         let mut core = Core::with_runtime_dependencies(
-            parse_xray_json(&profile.to_string()).unwrap().config,
+            parse_xray_json_legacy(&profile.to_string()).unwrap().config,
             bootstrap.clone(),
             dialer,
         )
@@ -164,7 +164,7 @@ async fn tun_dns_wire_and_managed_destination_lookup(
             "queryStrategy":"UseIPv4", "hosts":{"bootstrap.example":"127.0.0.1"},
             "servers":[{"address":"127.0.0.1","port":upstream.addr().port()}]
         });
-        let config = parse_xray_json(&json.to_string()).unwrap().config;
+        let config = parse_xray_json_legacy(&json.to_string()).unwrap().config;
         let mut core = Core::with_transport_dialer_and_tun_options(config, dialer, TunRuntimeOptions { dns_bootstrap: DnsBootstrapMode::StaticOnly, ..Default::default() }).unwrap();
         core.start().await.unwrap();
         let query = build_dns_a_query(0x7262, "wire-trojan.example");
@@ -184,7 +184,7 @@ async fn tun_dns_wire_and_managed_destination_lookup(
         json["outbounds"].as_array_mut().unwrap().push(serde_json::json!({"tag":"direct","protocol":"freedom"}));
         json["routing"] = serde_json::json!({"domainStrategy":"IPOnDemand", "rules":[{"type":"field","network":"tcp","ip":["127.0.0.1"],"outboundTag":"direct"}]});
         let (_, second_protector, _, dialer) = server.core();
-        let mut managed = Core::with_transport_dialer_and_tun_options(parse_xray_json(&json.to_string()).unwrap().config, dialer, TunRuntimeOptions { dns_bootstrap: DnsBootstrapMode::StaticOnly, ..Default::default() }).unwrap();
+        let mut managed = Core::with_transport_dialer_and_tun_options(parse_xray_json_legacy(&json.to_string()).unwrap().config, dialer, TunRuntimeOptions { dns_bootstrap: DnsBootstrapMode::StaticOnly, ..Default::default() }).unwrap();
         managed.start().await.unwrap();
         let (mut tcp, _) = trojan_support::socks(managed.inbound_addr(Some("socks-in")).unwrap(), 1, "lookup-trojan.example", echo_address.port()).await;
         trojan_support::echo(&mut tcp, b"routed managed dns").await;

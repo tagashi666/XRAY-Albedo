@@ -22,6 +22,13 @@ impl Parser<'_> {
             return None;
         };
         self.reject_unknown_fields(settings, &path, &surface::HTTP_OUTBOUND);
+        if !self.legacy_config && settings.get("servers").is_some() {
+            self.error(
+                format!("{path}.servers"),
+                "The feature HTTP outbound \"settings.servers\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation.",
+            );
+            return None;
+        }
         let headers = self.parse_http_outbound_headers(settings, &path);
         let mut parsed = self.parse_http_outbound_endpoint(settings, &path)?;
         parsed.headers = headers?;

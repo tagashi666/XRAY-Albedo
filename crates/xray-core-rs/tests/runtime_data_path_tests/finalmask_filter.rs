@@ -22,7 +22,10 @@ async fn freedom_udp_flow_under(masks: serde_json::Value) -> Vec<Vec<u8>> {
     let mut config = runtime_tun_config_with_freedom_outbound();
     let raw = serde_json::json!({"outbounds": [{"protocol": "freedom", "tag": "direct",
         "streamSettings": {"finalmask": {"udp": masks}}}]});
-    config.outbounds = parse_xray_json(&raw.to_string()).unwrap().config.outbounds;
+    config.outbounds = parse_xray_json_legacy(&raw.to_string())
+        .unwrap()
+        .config
+        .outbounds;
     let mut core = Core::new(config).unwrap();
     core.start().await.unwrap();
 
@@ -102,7 +105,7 @@ async fn vless_tcp_bytes_under(masks: serde_json::Value, payload: &[u8]) -> Vec<
             "settings": {"vnext": [{"address": "127.0.0.1", "port": server_addr.port(),
                 "users": [{"id": "27848739-7e62-4138-9fd3-098a63964b6b", "encryption": "none"}]}]},
             "streamSettings": {"network": "raw", "finalmask": {"tcp": masks}}}]});
-    let config = parse_xray_json(&raw.to_string()).unwrap().config;
+    let config = parse_xray_json_legacy(&raw.to_string()).unwrap().config;
     let mut core = Core::new(config).unwrap();
     core.start().await.unwrap();
 

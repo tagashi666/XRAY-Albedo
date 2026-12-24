@@ -2,7 +2,7 @@
 //! dialers read it.
 
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, DiagnosticSeverity, QuicBbrProfile, QuicCongestion};
+use xray_config::{parse_xray_json_legacy, DiagnosticSeverity, QuicBbrProfile, QuicCongestion};
 
 fn hysteria(quic: Value) -> String {
     let mut raw: Value = serde_json::from_str(include_str!(
@@ -24,7 +24,7 @@ fn xhttp(alpn: &str, quic: Value) -> String {
 }
 
 fn error_path(raw: &str) -> Option<String> {
-    let error = parse_xray_json(raw).err()?;
+    let error = parse_xray_json_legacy(raw).err()?;
     error
         .diagnostics
         .iter()
@@ -36,7 +36,7 @@ const QUIC: &str = "$.outbounds[0].streamSettings.finalmask.quicParams";
 
 #[test]
 fn hysteria_takes_every_quic_parameter_its_dialer_reads() {
-    let parsed = parse_xray_json(&hysteria(json!({
+    let parsed = parse_xray_json_legacy(&hysteria(json!({
         "disableChromeParrot": true,
         "congestion": "Brutal",
         "brutalUp": "100 mbps",
@@ -135,7 +135,7 @@ fn every_bbr_profile_is_taken_wherever_bbr_may_run() {
             QuicBbrProfile::Aggressive,
         ),
     ] {
-        let parsed = parse_xray_json(&raw).unwrap_or_else(|e| panic!("{raw}: {e:?}"));
+        let parsed = parse_xray_json_legacy(&raw).unwrap_or_else(|e| panic!("{raw}: {e:?}"));
         assert!(
             !parsed
                 .diagnostics
@@ -169,7 +169,7 @@ fn an_unknown_bbr_profile_is_refused_as_xray_refuses_it() {
             );
         }
     }
-    assert!(parse_xray_json(&hysteria(json!({"bbrProfile": 1}))).is_err());
+    assert!(parse_xray_json_legacy(&hysteria(json!({"bbrProfile": 1}))).is_err());
 }
 
 #[test]
@@ -190,6 +190,6 @@ fn plain_brutal_needs_a_hysteria_server() {
         xhttp("h2", json!({"congestion": "brutal"})),
         hysteria(json!({"congestion": "brutal"})),
     ] {
-        parse_xray_json(&raw).unwrap_or_else(|e| panic!("{raw}: {e:?}"));
+        parse_xray_json_legacy(&raw).unwrap_or_else(|e| panic!("{raw}: {e:?}"));
     }
 }

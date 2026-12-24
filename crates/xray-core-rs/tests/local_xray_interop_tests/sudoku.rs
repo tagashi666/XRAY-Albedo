@@ -203,7 +203,10 @@ async fn sudoku_udp_xhttp_h3_alone_and_with_noise() {
             "network":"xhttp","security":"tls",
             "tlsSettings":{"serverName":"example.com","alpn":["h3"]},
             "finalmask":{"udp":masks}}}]});
-        let parsed = parse_xray_json(&raw.to_string()).unwrap().config.outbounds[0]
+        let parsed = parse_xray_json_legacy(&raw.to_string())
+            .unwrap()
+            .config
+            .outbounds[0]
             .stream
             .clone();
         config.outbounds[0].stream.udp_sudoku = parsed.udp_sudoku;

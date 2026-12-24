@@ -54,7 +54,7 @@ fn core_with_tls(
         )
         .with_socket_protector(protector.clone()),
     );
-    let config = xray_config::parse_xray_json(&profile.to_string())
+    let config = xray_config::parse_xray_json_legacy(&profile.to_string())
         .unwrap()
         .config;
     (

@@ -5,7 +5,7 @@
 //! reads `enableSessionResumption` as a boolean that its uTLS path never uses.
 
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, DiagnosticSeverity};
+use xray_config::{parse_xray_json_legacy, DiagnosticSeverity};
 
 fn vless_tls(tls: Value) -> Value {
     json!({
@@ -60,7 +60,7 @@ fn labelled(outbound: Value) -> Value {
 }
 
 fn error_paths(raw: &Value) -> Vec<String> {
-    parse_xray_json(&raw.to_string())
+    parse_xray_json_legacy(&raw.to_string())
         .unwrap_err()
         .diagnostics
         .into_iter()
@@ -70,7 +70,7 @@ fn error_paths(raw: &Value) -> Vec<String> {
 }
 
 fn warning_paths(raw: &Value) -> Vec<String> {
-    parse_xray_json(&raw.to_string())
+    parse_xray_json_legacy(&raw.to_string())
         .unwrap()
         .diagnostics
         .into_iter()
@@ -107,8 +107,8 @@ fn remnawave_labels_and_inert_fields_parse_to_the_same_config() {
             ))),
         ),
     ] {
-        let plain = parse_xray_json(&plain.to_string()).unwrap();
-        let remnawave = parse_xray_json(&remnawave.to_string()).unwrap();
+        let plain = parse_xray_json_legacy(&plain.to_string()).unwrap();
+        let remnawave = parse_xray_json_legacy(&remnawave.to_string()).unwrap();
         assert_eq!(plain.config, remnawave.config);
         assert!(
             remnawave.diagnostics.is_empty(),
@@ -125,7 +125,7 @@ fn null_labels_and_options_read_as_absent() {
         "meta": null,
         "outbounds": [vless_tls(with(tls(), "enableSessionResumption", Value::Null))]
     });
-    assert!(parse_xray_json(&raw.to_string()).is_ok());
+    assert!(parse_xray_json_legacy(&raw.to_string()).is_ok());
     let raw = profile(shadowsocks(with(
         with(ss_server(), "uot", Value::Null),
         "UoTVersion",

@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use xray_config::parse_xray_json;
+use xray_config::parse_xray_json_legacy;
 use xray_core_rs::{
     open_vless_tcp_stream, open_vless_udp_stream_with_resolver_and_dialer, OutboundRouter,
     TcpOutbound, VlessUdpFraming,
@@ -36,7 +36,7 @@ async fn encrypted_vless_tcp_udp_and_xudp_use_runtime_outbound() {
                     "serverName": "encryption-oracle.test", "pinnedPeerCertSha256": oracle.tls_pin
                     }});
                 }
-                let parsed = parse_xray_json(&raw.to_string()).unwrap();
+                let parsed = parse_xray_json_legacy(&raw.to_string()).unwrap();
                 assert!(!format!("{:?}", parsed.config)
                     .contains(oracle.encryption.rsplit('.').next().unwrap()));
                 let TcpOutbound::Vless(outbound) = OutboundRouter::new(Arc::new(parsed.config))
@@ -108,7 +108,7 @@ async fn encrypted_vless_runtime_reuses_0rtt_session() {
         "address": oracle.address.ip().to_string(), "port": oracle.address.port(),
         "users": [{"id": "00010203-0405-0607-0809-0a0b0c0d0e0f", "encryption": oracle.encryption}]
     }]}}]});
-    let parsed = parse_xray_json(&raw.to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&raw.to_string()).unwrap();
     let TcpOutbound::Vless(outbound) = OutboundRouter::new(Arc::new(parsed.config))
         .select_tcp_outbound()
         .unwrap()

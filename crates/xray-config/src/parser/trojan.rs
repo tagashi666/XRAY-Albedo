@@ -13,6 +13,13 @@ impl Parser<'_> {
             return None;
         };
         self.reject_unknown_fields(settings, &path, &surface::TROJAN);
+        if !self.legacy_config && settings.get("servers").is_some() {
+            self.error(
+                format!("{path}.servers"),
+                "The feature Trojan outbound \"settings.servers\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation.",
+            );
+            return None;
+        }
         let (server, path) = if let Some(servers) = settings.get("servers") {
             if surface::TROJAN_SERVER
                 .fields

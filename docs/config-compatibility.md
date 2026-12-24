@@ -18,6 +18,16 @@ The active compatibility reference is **Xray-core v26.12.22**; see the
 [migration record](xray-core-v26.12.22-migration.md) for checks and limitations.
 References to earlier versions below describe the origin of unchanged behavior.
 
+**Strict default and legacy opt-in:** removed outbound forms (`VLESS`/`VMess`
+`settings.vnext`, `Trojan`/`HTTP`/`SOCKS` `settings.servers`, and
+`proxySettings`) are rejected by default with the pinned reference's
+removed-feature diagnostic. They are accepted only through explicit
+`ParseOptions::legacy()` in Rust or `--legacy-config` in the CLI. Shadowsocks
+`settings.servers` remains rejected in both modes. Sections below that mention
+a legacy form describe that explicit compatibility mode unless otherwise
+stated. See [ADR 0001](adr/0001-frozen-xray-core-reference.md) and
+[the parity matrix](parity-matrix.md).
+
 ## v0.8 Hysteria carrier additions
 
 Hysteria accepts one Salamander mask and the v26.10.21 UDP-hop mask:
@@ -252,7 +262,8 @@ same:
 ChromeParrot off; `false`, `null`, or no `quicParams` or `finalmask` at all
 leave it on; any other JSON type fails the configuration on every transport,
 as it fails Xray's. Hysteria, XHTTP with exact `h3` ALPN and XDRIVE's
-storages over HTTP/3 (see [XDRIVE](#xdrive)) dial with it. MASQUE never
+storages over HTTP/3; XDRIVE HTTP/3 storages use the stock QUIC first
+flight in Xray-core v26.12.22 (see [XDRIVE](#xdrive)). MASQUE never
 parrots Chrome, as Xray's MASQUE dial never does, and other transports do
 not read the field.
 
@@ -762,9 +773,9 @@ resource bounds and the 0.8 release gates. The active reference is Xray-core v26
 
 | Outbound | Settings | Import |
 | --- | --- | --- |
-| `trojan` | Flat `address`, `port`, `password`, optional `level`; or exactly one entry in `servers` | `trojan://password@host:port` with supported stream/security parameters; TLS default |
-| `shadowsocks` | Flat `address`, `port`, `method`, `password`, optional `level`; or exactly one entry in `servers`. sing-box `uot`/`UoTVersion` are ignored, as in Xray-core, with a warning when `uot` is `true` | SIP002 `ss://` base64url or percent-encoded plain userinfo, SS2022 and AEAD methods; no SIP003 plugins or legacy all-base64 form |
-| `vmess` | Flat `address`, `port`, `id`, optional `security`, `alterId`, `experiments`, `level`, `email`; or one `vnext` server with exactly one `users` entry | Common v2 base64 JSON and UUID-authority `vmess://` URI |
+| `trojan` | Flat `address`, `port`, `password`, optional `level`; removed `settings.servers` only with explicit legacy opt-in | `trojan://password@host:port` with supported stream/security parameters; TLS default |
+| `shadowsocks` | Flat `address`, `port`, `method`, `password`, optional `level` only; `settings.servers` is rejected in every mode. sing-box `uot`/`UoTVersion` are ignored, as in Xray-core, with a warning when `uot` is `true` | SIP002 `ss://` base64url or percent-encoded plain userinfo, SS2022 and AEAD methods; no SIP003 plugins or legacy all-base64 form |
+| `vmess` | Flat `address`, `port`, `id`, optional `security`, `alterId`, `experiments`, `level`, `email`; removed `vnext` only with explicit legacy opt-in | Common v2 base64 JSON and UUID-authority `vmess://` URI |
 
 `trojan://` and URI-form `vmess://` links share one stream mapping. Besides
 `type`, `security`, `host`, `path`, `serviceName`, `authority` and XHTTP `mode`,
@@ -788,8 +799,9 @@ writes it; for other carriers `type` must be absent, empty or `none`. With
 ignored, as v2rayN ignores them; panels such as V2Board write `fp` on every
 link. Any other query parameter still fails the import.
 
-Flat and legacy settings cannot be mixed. Trojan passwords are 1–4096 UTF-8
-bytes, with no nonempty `flow`; public plaintext servers are rejected. SS2022
+In legacy opt-in mode flat and legacy settings cannot be mixed. Trojan
+passwords are 1–4096 UTF-8 bytes, with no nonempty `flow`; public plaintext
+servers are rejected. SS2022
 supports `2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm` and
 `2022-blake3-chacha20-poly1305`. AES accepts up to eight colon-separated identity
 keys; ChaCha accepts one. The encoded key string is bounded by 8192 bytes.
@@ -1762,8 +1774,10 @@ Differences from Xray-core:
 
 ### SOCKS outbound
 
-`socks` is a SOCKS5 client for an upstream proxy and accepts both settings
-shapes of Xray-core v26.7.28, the flat form and the legacy `servers` form:
+`socks` is a SOCKS5 client for an upstream proxy and accepts the flat
+settings shape by default; the legacy `servers` shape is parsed only with
+explicit legacy opt-in and is otherwise rejected with the removed-feature
+diagnostic:
 
 ```json
 { "tag": "upstream", "protocol": "socks",
@@ -1777,9 +1791,9 @@ shapes of Xray-core v26.7.28, the flat form and the legacy `servers` form:
     "users": [{ "user": "synthetic-user", "pass": "synthetic-pass" }] }] } }
 ```
 
-The two forms cannot be mixed: Xray silently prefers the flat `address` when
-both are present, while xray-rust rejects the combination. `servers` must hold
-exactly one entry and `users` at most one, as in Xray. The address is an IP
+In legacy mode the two forms cannot be mixed: Xray silently prefers the flat
+`address` when both are present, while xray-rust rejects the combination.
+`servers` must hold exactly one entry and `users` at most one, as in Xray. The address is an IP
 literal (brackets allowed) or a domain of 1–255 characters without whitespace
 or control characters, and the port must be nonzero (Xray accepts zero).
 `level` (0–255) selects the policy level and applies with or without
@@ -1835,7 +1849,7 @@ model's debug output and are never echoed in diagnostics.
   password in cleartext, so anyone on the path can read and replay them. Use
   `tls` or `reality`, or keep a credentialed proxy on loopback or a trusted
   network.
-- Chaining uses `sockopt.dialerProxy` (or the warned legacy `proxySettings` form).
+- Chaining uses `sockopt.dialerProxy`; removed legacy `proxySettings` is rejected by default and accepted only with explicit legacy opt-in.
   A SOCKS outbound can be the hop that carries another TCP outbound, and it can
   itself be carried over another outbound's TCP carrier, REALITY included on
   either side. A SOCKS outbound that has `dialerProxy` opens its UDP
@@ -1873,7 +1887,8 @@ described [below](#http-outbound).
 `http` asks an upstream HTTP proxy for a `CONNECT` tunnel (RFC 9110
 section 9.3.6), optionally with Basic authentication (RFC 7617): over
 HTTP/1.1, or over [HTTP/2](#http2-connect) when the proxy's TLS picks `h2`, as
-Xray-core does. It accepts both settings shapes of Xray-core v26.7.28:
+Xray-core does. It accepts the flat settings shape by default; the legacy
+`servers` shape is parsed only with explicit legacy opt-in:
 
 ```json
 { "tag": "upstream", "protocol": "http",
@@ -1977,9 +1992,10 @@ rather than being converted to Punycode as Go does.
   Without `tls` or `reality`, the Basic credentials and the destination of
   every tunnel travel in cleartext; use `tls` or `reality`, or keep a
   credentialed proxy on loopback or a trusted network.
-- Chaining uses `sockopt.dialerProxy` (or the warned legacy `proxySettings` form)
-  in both directions: an HTTP outbound can carry another TCP outbound, and it
-  can ride another outbound's TCP carrier. `probeOutboundUrl` works through it.
+- Chaining uses `sockopt.dialerProxy`; removed legacy `proxySettings` is
+  rejected by default and accepted only with explicit legacy opt-in, in both
+  directions: an HTTP outbound can carry another TCP outbound, and it can ride
+  another outbound's TCP carrier. `probeOutboundUrl` works through it.
 
 #### HTTP/2 CONNECT
 
@@ -3148,7 +3164,7 @@ It never connects to Cloudflare.
 ### XDRIVE
 
 The `xdrive` transport carries a VLESS connection as objects in a storage
-both ends reach, as Xray-core v26.10.31's client does. Nothing connects to
+both ends reach, as Xray-core v26.12.22's client does. Nothing connects to
 the VLESS server address: the client and Xray-core's server meet in the
 storage, and the address is never looked up. This release reaches all four
 services: `local`, a folder; `google-drive`, a Google Drive folder, its
@@ -3219,9 +3235,9 @@ one QUIC connection a host, set up as XHTTP's HTTP/3 connections are, with
 the stream's `quicParams`, its UDP masks, BBR (or Reno), udphop and the
 storage's server name and certificate rules, and a keepalive only when
 `quicParams.keepAlivePeriod` or a positive `xmux.hKeepAlivePeriod` asks
-for one, as Xray-core configures quic-go for it. That connection parrots
-Chrome, with zero-length connection IDs, unless `disableChromeParrot` is
-true, as in Xray-core. A storage over HTTP/3 cannot go through another
+for one, as Xray-core configures quic-go for it. That connection uses the
+stock QUIC first flight: Xray-core v26.12.22 disables ChromeParrot for
+XDRIVE HTTP/3 storages. A storage over HTTP/3 cannot go through another
 outbound (`dialerProxy`).
 
 `streamSettings.address` and `port`, which Xray-core reads for every stream
@@ -3261,8 +3277,9 @@ with a third secret), path-style `https://endpoint/bucket/key` or
 virtual-hosted `https://bucket.endpoint/key`, keys under `remoteFolder`.
 A listing asks for up to 1000 keys a page with `/` as delimiter and goes on
 with continuation tokens, refusing keys outside its prefix or a token that
-does not advance. Deleting an object deletes what lies under it too. A
-request is tried up to eight times, after a network failure, a stall, 429,
+does not advance. Deleting a session removes its listed contents child-first,
+while other names delete their single object. A request is tried up to eight
+times, after a network failure, a stall, 429,
 500, 502, 503 or 504, waiting 200 ms doubled each time up to 8 seconds,
 jittered, or as long as `Retry-After` asks, up to 8 seconds. A redirect is
 an answer, as in Xray-core, so a signature never goes to another host.
@@ -3294,37 +3311,25 @@ a 403 that names one of Drive's rate limits. As in Xray-core v26.11.9:
 - an answer past 32 MiB fails its request, and a deletion removes up to
   eight files at once.
 
-A session announces a ring of slots: `concurrency` files a direction (at
-least two, at most 256; 64 when the configuration leaves it at zero, which
-also takes a 10 ms `flushIntervalMs` and a 200 ms `maxPollIntervalMs` for
-Drive) and a watermark. Rings are made ahead of time: after a dial in slots,
-up to two spare rings wait for the next dials, one made every two seconds; a
-spare older than two thirds of the session TTL is not taken and one older
-than a third is replaced, a quarter TTL apart while dials came in the last
-ten minutes. The dial returns at once and announces the session once its
-first segment is cut or 25 ms passed, that segment inline in the
-announcement (`first`) when it fits in the 12000 bytes, as v26.11.9's server
-reads it; the segment also goes to slot 0, for a server older than v26.11.9.
-An announcement that fails fails the session's reads and writes. Segment `n`
-goes into slot `n` modulo the depth, its frame (`XDRVSL01`, the number, a
-mode, the size and CRC-32, and up to 14 KiB of segment inline) in the
-description and a larger segment in the body of the same request. The writer
-keeps at most twelve segments on their way, cuts 14 KiB segments and sends a
-burst that twice those twelve take in 14 KiB segments as such, doubles the
-size up to `segmentBytes` after eight full ones in a row (or at once while
-most write slots are busy), sends a larger burst at once, and writes a slot
-only once the reader's watermark says it took what the slot held a lap
-before. The reader asks for the head often, from 10 ms up to 25 ms (or
-`maxPollIntervalMs` once idle) and, while data moves, with up to three reads
-at once; asks for the next three segments at once and for those behind them,
-up to twelve past the head or past the furthest segment seen, at the pace
-they come (every 40 ms in a burst); sends a second request for a body that
-has not come after two seconds, or after twice what its size takes at the
-rate bodies came; writes its watermark as the head moves; takes a body only
-once it matches its frame; and fails when the writer marks a segment it could
-not store, a slot stays gone, holds a frame that does not decode or a body
-that never matches for a minute. An empty slot is idle. When the ring cannot
-be made, the session goes in segments, as in Xray-core.
+A session announces a lazy ring of slots: `concurrency` slots a direction (at
+least two, at most 256; 64 when the configuration leaves it at zero) and a
+watermark; Drive `generateIds` allocates the slot, watermark and announcement
+ids, and each slot file is created on its first write. Up to two spare rings
+wait after a dial, made two seconds apart; a spare older than two thirds of
+the session TTL is not taken and one older than a third is replaced. The dial
+returns at once and announces the session once its first segment is cut or
+25 ms passed, with that segment inline when the announcement fits in 12000
+bytes (`first`); an announcement that fails fails the session. Frame `n`
+goes into slot `n` modulo the depth as an `XDRVSL07` frame (or `XDRVSL08`
+when wide selective-credit words are present): sequence, mode, size, credit
+fields and up to 16 KiB inline, or a `slotStream` body whose 256 KiB blocks
+each carry the frame's 8-byte sequence tag. The reader verifies each block,
+writes its watermark in the reserved lane, advances cumulative credit (and
+understands wide selective masks), and fails on a writer error mark, an
+invalid frame, an overwritten sequence or a slot that stays unreadable past
+the stall timeout. The writer waits for watermark credit before reusing a
+slot, coalesces buffered writes and sends the end frame after the last
+acked frame.
 
 `template` sends the requests its operations describe:
 
@@ -3347,6 +3352,12 @@ be made, the session goes in segments, as in Xray-core.
 
 The template is read as Go's `encoding/json` reads it into Xray-core's
 types: field names in any case, `null` as nothing, whole numbers only.
+`list.nextPagePath` names a JSON field holding a continuation token; the list
+URL must contain `{pageToken}`, each next request substitutes the
+query-escaped token, and repeated or non-string tokens fail. Flattened delete
+lists descendants first and removes them before the parent; response limits
+follow Xray-core v26.12.22 (32 MiB listings, 16 MiB gets, 1 MiB metadata and
+64 KiB errors).
 `put`, `get`, `delete` and `list` need a `url` and `list` a `namesRegex`
 with a group; `concurrency` caps requests in flight a session, 64 when not
 positive (Xray-core's `driveMaxInflight`, 32 before v26.11.9) and at most 256. In URLs, headers and bodies `{folder}` is

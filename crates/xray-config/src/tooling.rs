@@ -9,7 +9,7 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::{ConfigParseError, Diagnostic, ParsedConfig};
+use crate::{ConfigParseError, Diagnostic, ParseOptions, ParsedConfig};
 
 /// Version of the tooling document and diagnostic envelope, independent of C ABI.
 pub const CONFIG_TOOLING_VERSION: u32 = 1;
@@ -44,8 +44,14 @@ impl From<Result<ParsedConfig, ConfigParseError>> for ValidationReport {
 }
 
 /// Validate with the same default resource lookup as `parse_xray_json`.
+/// Strict removed-feature checks are enabled by default.
 pub fn validate_xray_json(raw: &str) -> ValidationReport {
-    crate::parse_xray_json(raw).into()
+    validate_xray_json_with_options(raw, ParseOptions::strict())
+}
+
+/// Validate with explicit parser options, including opt-in legacy forms.
+pub fn validate_xray_json_with_options(raw: &str, options: ParseOptions) -> ValidationReport {
+    crate::parse_xray_json_with_options(raw, options).into()
 }
 
 /// Prepend resource directories to the parser's default lookup order.
@@ -53,7 +59,16 @@ pub fn validate_xray_json_with_geodata_dirs<P: AsRef<Path>>(
     raw: &str,
     dirs: &[P],
 ) -> ValidationReport {
-    crate::parse_xray_json_with_geodata_dirs(raw, dirs).into()
+    validate_xray_json_with_geodata_dirs_and_options(raw, dirs, ParseOptions::strict())
+}
+
+/// Prepend resource directories and apply explicit parser options.
+pub fn validate_xray_json_with_geodata_dirs_and_options<P: AsRef<Path>>(
+    raw: &str,
+    dirs: &[P],
+    options: ParseOptions,
+) -> ValidationReport {
+    crate::parse_xray_json_with_geodata_dirs_and_options(raw, dirs, options).into()
 }
 
 /// Use only the supplied resource directories, including an empty list.
@@ -62,7 +77,16 @@ pub fn validate_xray_json_with_exclusive_geodata_dirs<P: AsRef<Path>>(
     raw: &str,
     dirs: &[P],
 ) -> ValidationReport {
-    crate::parse_xray_json_with_exclusive_geodata_dirs(raw, dirs).into()
+    validate_xray_json_with_exclusive_geodata_dirs_and_options(raw, dirs, ParseOptions::strict())
+}
+
+/// Use only the supplied resource directories and apply explicit parser options.
+pub fn validate_xray_json_with_exclusive_geodata_dirs_and_options<P: AsRef<Path>>(
+    raw: &str,
+    dirs: &[P],
+    options: ParseOptions,
+) -> ValidationReport {
+    crate::parse_xray_json_with_exclusive_geodata_dirs_and_options(raw, dirs, options).into()
 }
 
 /// Generate the versioned discovery document from the parser's field registry.
@@ -79,10 +103,11 @@ pub fn configuration_contract() -> Value {
             "scope": "parser",
             "command": ["xray-rust", "config", "check", "--config", "-", "--json"],
             "rustFunction": "xray_config::tooling::validate_xray_json",
-            "acceptance": "Exactly the linked xray-config parser with the same geodata search paths. Warnings do not invalidate an input.",
+            "acceptance": "Exactly the linked xray-config parser with the same geodata search paths. The frozen Xray-core v26.12.22 grammar is strict by default: removed legacy outbound forms such as settings.vnext, settings.servers and proxySettings are rejected. Explicit opt-in legacy mode accepts those forms where supported. Warnings do not invalidate an input.",
             "fieldSemantics": "Recognized keys include compatibility-only and restricted fields. Unknown keys fail when their grammar node is parsed. Activation, value types, aliases, cross-field constraints and budgets are enforced by the executable validator.",
             "notChecked": ["core outbound graph/carrier compilation", "listener binding", "platform host policy", "network reachability"],
             "geodata": "Local files are read only when referenced; no downloads. CLI defaults match run (config directory, working directory, executable directory). --geodata-dir selects an exclusive ordered search list.",
+            "legacyConfig": "Opt-in only via ParseOptions { legacy_config: true } or CLI --legacy-config; disabled by default for strict compatibility with pinned Xray-core v26.12.22.",
             "exitCodes": {"0": "accepted, possibly with warnings", "1": "parser rejected", "2": "arguments, input or output failure"}
         },
         "objects": crate::surface::OBJECTS,
@@ -109,8 +134,8 @@ pub fn configuration_examples() -> Value {
     });
     let vless = json!({
         "tag": "proxy", "protocol": "vless",
-        "settings": {"vnext": [{"address": "server.example", "port": 443,
-            "users": [{"id": "00010203-0405-0607-0809-0a0b0c0d0e0f", "encryption": "none"}]}]},
+        "settings": {"address": "server.example", "port": 443,
+            "id": "00010203-0405-0607-0809-0a0b0c0d0e0f", "encryption": "none"},
         "streamSettings": {"network": "raw", "security": "tls",
             "tlsSettings": {"serverName": "server.example", "fingerprint": "chrome"}}
     });

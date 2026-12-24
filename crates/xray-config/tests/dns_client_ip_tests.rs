@@ -4,11 +4,11 @@
 use std::net::IpAddr;
 
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, DiagnosticSeverity, DnsConfig, DnsServerConfig};
+use xray_config::{parse_xray_json_legacy, DiagnosticSeverity, DnsConfig, DnsServerConfig};
 
 fn dns(dns: Value) -> DnsConfig {
     let raw = json!({"dns": dns, "outbounds": [{"protocol": "freedom"}]}).to_string();
-    parse_xray_json(&raw)
+    parse_xray_json_legacy(&raw)
         .unwrap_or_else(|error| panic!("{raw} should parse: {:?}", error.diagnostics))
         .config
         .dns
@@ -16,7 +16,7 @@ fn dns(dns: Value) -> DnsConfig {
 
 fn error_path(dns: Value) -> String {
     let raw = json!({"dns": dns, "outbounds": [{"protocol": "freedom"}]}).to_string();
-    let error = parse_xray_json(&raw).expect_err(&format!("{raw} should be rejected"));
+    let error = parse_xray_json_legacy(&raw).expect_err(&format!("{raw} should be rejected"));
     error
         .diagnostics
         .iter()

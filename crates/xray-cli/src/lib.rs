@@ -11,18 +11,26 @@ use std::{
 };
 
 use thiserror::Error;
-use xray_config::{parse_xray_json_with_geodata_dirs, CoreConfig, Diagnostic};
+use xray_config::{
+    parse_xray_json_with_geodata_dirs, parse_xray_json_with_geodata_dirs_and_options, CoreConfig,
+    Diagnostic, ParseOptions,
+};
 use xray_core_rs::{
     Core, CoreError, TunFdClosePolicy, TunFdConfig, TunFdPacketFormat, TunFdRuntime,
     TunRuntimeOptions, TunRuntimeProfile,
 };
 
-const USAGE: &str = "usage: xray-rust run -config <config.json>\n       xray-rust config <check|contract|example> (see config --help)";
+const USAGE: &str = "usage: xray-rust run -config <config.json> [--legacy-config]\n       xray-rust config <check|contract|example> (see config --help)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliArgs {
-    Run { config_path: PathBuf },
-    Config { command: ConfigCommand },
+    Run {
+        config_path: PathBuf,
+        legacy_config: bool,
+    },
+    Config {
+        command: ConfigCommand,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -57,23 +65,32 @@ where
         return config::parse_args(&args[2..]).map(|command| CliArgs::Config { command });
     }
 
-    match args.as_slice() {
-        [_program, command, flag, config_path]
-            if command == "run" && (flag == "-config" || flag == "--config") =>
-        {
-            Ok(CliArgs::Run {
-                config_path: PathBuf::from(config_path),
-            })
-        }
-        [_program, command, flag] if command == "run" && is_config_flag(flag) => Err(
-            CliError::InvalidArguments(format!("missing config path\n{USAGE}")),
-        ),
-        _ => Err(CliError::InvalidArguments(USAGE.to_owned())),
+    let [_program, command, rest @ ..] = args.as_slice() else {
+        return Err(CliError::InvalidArguments(USAGE.to_owned()));
+    };
+    if command != "run" {
+        return Err(CliError::InvalidArguments(USAGE.to_owned()));
     }
-}
-
-fn is_config_flag(flag: &str) -> bool {
-    flag == "-config" || flag == "--config"
+    let mut config_path = None;
+    let mut legacy_config = false;
+    let mut flags = rest.iter();
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "-config" | "--config" if config_path.is_none() => {
+                let path = flags.next().ok_or_else(|| {
+                    CliError::InvalidArguments(format!("missing config path\n{USAGE}"))
+                })?;
+                config_path = Some(PathBuf::from(path));
+            }
+            "--legacy-config" if !legacy_config => legacy_config = true,
+            _ => return Err(CliError::InvalidArguments(USAGE.to_owned())),
+        }
+    }
+    Ok(CliArgs::Run {
+        config_path: config_path
+            .ok_or_else(|| CliError::InvalidArguments(format!("missing config path\n{USAGE}")))?,
+        legacy_config,
+    })
 }
 
 pub fn load_config(path: &Path) -> Result<CoreConfig, CliError> {
@@ -83,13 +100,31 @@ pub fn load_config(path: &Path) -> Result<CoreConfig, CliError> {
 pub fn load_config_with_diagnostics(
     path: &Path,
 ) -> Result<(CoreConfig, Vec<Diagnostic>), CliError> {
+    load_config_with_options_and_diagnostics(path, ParseOptions::strict())
+}
+
+pub fn load_config_with_options(
+    path: &Path,
+    options: ParseOptions,
+) -> Result<CoreConfig, CliError> {
+    load_config_with_options_and_diagnostics(path, options).map(|(config, _diagnostics)| config)
+}
+
+fn load_config_with_options_and_diagnostics(
+    path: &Path,
+    options: ParseOptions,
+) -> Result<(CoreConfig, Vec<Diagnostic>), CliError> {
     let raw = fs::read_to_string(path).map_err(|source| CliError::ReadConfig {
         path: path.to_path_buf(),
         source,
     })?;
     let geodata_dirs = geodata_dirs_for_config(path);
-    let parsed = parse_xray_json_with_geodata_dirs(&raw, &geodata_dirs)
-        .map_err(|error| CliError::ConfigParse(format_diagnostics(&error.diagnostics)))?;
+    let parsed = if options.legacy_config {
+        parse_xray_json_with_geodata_dirs_and_options(&raw, &geodata_dirs, options)
+    } else {
+        parse_xray_json_with_geodata_dirs(&raw, &geodata_dirs)
+    }
+    .map_err(|error| CliError::ConfigParse(format_diagnostics(&error.diagnostics)))?;
 
     Ok((parsed.config, parsed.diagnostics))
 }
@@ -394,8 +429,14 @@ where
 {
     match parse_cli_args(args)? {
         CliArgs::Config { command } => config::run(command),
-        CliArgs::Run { config_path } => {
-            let (config, diagnostics) = load_config_with_diagnostics(&config_path)?;
+        CliArgs::Run {
+            config_path,
+            legacy_config,
+        } => {
+            let (config, diagnostics) = load_config_with_options_and_diagnostics(
+                &config_path,
+                ParseOptions { legacy_config },
+            )?;
             if !diagnostics.is_empty() {
                 eprintln!("{}", format_config_warnings(&diagnostics));
             }

@@ -4,6 +4,7 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::AtomicI64;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -13,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 
 use super::params::Params;
-use super::slots::{SlotReader, SlotReaderShared, SlotStore, SlotTable, SlotWriter};
+use super::slots::{SlotProtocolStore, SlotReader, SlotReaderShared, SlotTable, SlotWriter};
 use super::storage::Storage;
 use super::wal::{Cancel, ReaderShared, WalReader, WalWriter};
 use crate::TransportStream;
@@ -135,7 +136,7 @@ impl XdriveStream {
     /// `newSlotConn`: a session that writes the ring `write` and reads `read`.
     #[cfg(test)]
     pub(crate) fn slots(
-        store: Arc<dyn SlotStore>,
+        store: Arc<dyn SlotProtocolStore>,
         write: SlotTable,
         read: SlotTable,
         params: Params,
@@ -147,15 +148,23 @@ impl XdriveStream {
     /// stream, and what the dial announces it with -- its first segment once
     /// cut, and a way to fail the session should the announcement fail.
     pub(crate) fn slots_announced(
-        store: Arc<dyn SlotStore>,
+        store: Arc<dyn SlotProtocolStore>,
         write: SlotTable,
         read: SlotTable,
         params: Params,
     ) -> (Self, Announcer) {
         let writer_cancel = Cancel::default();
         let reader_cancel = Cancel::default();
-        let writer = SlotWriter::new(Arc::clone(&store), write, params, writer_cancel.clone());
-        let (chunks, reader) = SlotReader::spawn(store, read, params, reader_cancel.clone());
+        let read_credit = Arc::new(AtomicI64::new(-1));
+        let writer = SlotWriter::new(
+            Arc::clone(&store),
+            write,
+            params,
+            writer_cancel.clone(),
+            Arc::clone(&read_credit),
+        );
+        let (chunks, reader) =
+            SlotReader::spawn(store, read, params, reader_cancel.clone(), read_credit);
         let announcer = Announcer {
             first: writer.first_segment(),
             writer: writer.clone(),

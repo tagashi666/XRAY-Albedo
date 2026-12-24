@@ -373,7 +373,7 @@ fn wireguard_keeps_multi_peer_psk_and_split_routes() {
     assert_eq!(root["routing"]["rules"][0]["outboundTag"], "proxy");
     // DNS outside AllowedIPs resolves outside the tunnel, as wg-quick sends it.
     // The parser warns about that, and import still accepts the profile.
-    let parsed = xray_config::parse_xray_json(&root.to_string()).unwrap();
+    let parsed = xray_config::parse_xray_json_legacy(&root.to_string()).unwrap();
     assert_eq!(parsed.diagnostics.len(), 1, "{:?}", parsed.diagnostics);
     assert_eq!(
         parsed.diagnostics[0].path.as_deref(),
@@ -506,7 +506,7 @@ fn wireguard_reserved_lines_become_the_outbound_reserved() {
             root["outbounds"][1]["settings"]["reserved"], expected,
             "{text}"
         );
-        let parsed = xray_config::parse_xray_json(&root.to_string()).unwrap();
+        let parsed = xray_config::parse_xray_json_legacy(&root.to_string()).unwrap();
         let xray_config::OutboundSettings::Wireguard(settings) =
             &parsed.config.outbounds[1].settings
         else {

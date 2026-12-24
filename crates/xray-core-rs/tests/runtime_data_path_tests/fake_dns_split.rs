@@ -41,7 +41,7 @@ fn split_config(failing: SocketAddr, real: SocketAddr) -> CoreConfig {
             {"address": real.ip().to_string(), "port": real.port()}
         ]}
     });
-    let parsed = parse_xray_json(&raw.to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&raw.to_string()).unwrap();
     assert!(parsed.config.dns.fake_dns_split.is_some());
     parsed.config
 }
@@ -89,7 +89,7 @@ async fn tun_plain_fakedns_honors_conditional_clients_without_real_servers() {
                 "expectIPs": ["192.0.2.0/24"]}
         ]}
     });
-    let mut core = Core::new(parse_xray_json(&raw.to_string()).unwrap().config)
+    let mut core = Core::new(parse_xray_json_legacy(&raw.to_string()).unwrap().config)
         .unwrap()
         .with_fake_ip_store(own_fake_ip_store());
     core.start().await.unwrap();
@@ -125,7 +125,7 @@ async fn tun_split_fakedns_rejected_address_leaves_only_pool_slot_available() {
             {"address": "127.0.0.1", "domains": ["full:real.test"], "skipFallback": true}
         ]}
     });
-    let config = parse_xray_json(&raw.to_string()).unwrap().config;
+    let config = parse_xray_json_legacy(&raw.to_string()).unwrap().config;
     assert!(config.dns.fake_dns_split.is_some());
     let mut core = Core::new(config)
         .unwrap()

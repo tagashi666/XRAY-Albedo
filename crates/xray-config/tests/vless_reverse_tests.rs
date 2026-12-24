@@ -2,7 +2,7 @@
 //! reads it, and its legacy reverse proxy refused as there.
 use serde_json::{json, Value};
 use xray_config::{
-    parse_xray_json, DiagnosticSeverity, OutboundSettings, SniffingDestination,
+    parse_xray_json_legacy, DiagnosticSeverity, OutboundSettings, SniffingDestination,
     VlessOutboundSettings, VlessReverseSettings,
 };
 
@@ -18,7 +18,7 @@ fn bridge(settings: Value) -> Value {
 }
 
 fn vless(config: &Value) -> VlessOutboundSettings {
-    let parsed = parse_xray_json(&config.to_string())
+    let parsed = parse_xray_json_legacy(&config.to_string())
         .unwrap_or_else(|error| panic!("{config}: {:?}", error.diagnostics));
     let OutboundSettings::Vless(vless) = &parsed.config.outbounds[0].settings else {
         panic!("vless");
@@ -27,7 +27,7 @@ fn vless(config: &Value) -> VlessOutboundSettings {
 }
 
 fn errors(config: &Value) -> Vec<(String, String)> {
-    parse_xray_json(&config.to_string())
+    parse_xray_json_legacy(&config.to_string())
         .err()
         .map(|error| {
             error
@@ -51,7 +51,7 @@ fn config_verdicts_match_xray_core() {
     let mut mismatches = Vec::new();
     for case in corpus["cases"].as_array().unwrap() {
         let raw = case["config"].to_string();
-        let parsed = parse_xray_json(&raw);
+        let parsed = xray_config::parse_xray_json(&raw);
         let expected_ok = match case.get("ours").and_then(Value::as_str) {
             Some(ours) => ours == "ok",
             None => case["xray"] == "ok",
@@ -187,5 +187,5 @@ fn the_legacy_reverse_proxy_is_refused_unless_null() {
         );
     }
     let config = json!({"reverse": null, "outbounds": [{"protocol": "freedom"}]});
-    assert!(parse_xray_json(&config.to_string()).is_ok());
+    assert!(parse_xray_json_legacy(&config.to_string()).is_ok());
 }

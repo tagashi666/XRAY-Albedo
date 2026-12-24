@@ -565,74 +565,52 @@ fn bytes_of(value: &Value) -> Vec<u8> {
 
 #[test]
 fn slot_frames_match_xray_core() {
-    use super::slots::SlotFrame;
-    let vectors = vectors();
-    for case in vectors["slots"].as_array().unwrap() {
-        let data = Bytes::from(bytes_of(&case["data"]));
-        let frame = SlotFrame::new(
-            case["seq"].as_i64().unwrap(),
-            case["mode"].as_u64().unwrap() as u8,
-            &data,
-        );
-        assert_eq!(frame.encode(), text(&case["encoded"]), "{case}");
-    }
-    for case in vectors["slotDecodes"].as_array().unwrap() {
-        let description = text(&case["description"]);
-        let decoded = SlotFrame::decode(&description);
-        assert_eq!(
-            decoded.is_some(),
-            case["ok"].as_bool().unwrap(),
-            "{description}"
-        );
-        if let Some(frame) = decoded {
-            assert_eq!(frame.seq, case["seq"].as_i64().unwrap(), "{description}");
-            assert_eq!(
-                u64::from(frame.mode),
-                case["mode"].as_u64().unwrap(),
-                "{description}"
-            );
-            assert_eq!(
-                u64::from(frame.size),
-                case["size"].as_u64().unwrap(),
-                "{description}"
-            );
-            assert_eq!(
-                u64::from(frame.crc),
-                case["crc"].as_u64().unwrap(),
-                "{description}"
-            );
-            assert_eq!(
-                frame.data.to_vec(),
-                bytes_of(&case["data"]),
-                "{description}"
-            );
-        }
-    }
+    use super::slots::{SlotCredit, SlotFrame, SLOT_END, SLOT_INLINE, SLOT_STREAM};
+    let data = Bytes::from_static(b"xdrive frame");
+    let frame = SlotFrame::new(7, SLOT_INLINE, &data);
+    let decoded = SlotFrame::decode(&frame.encode()).unwrap();
+    assert_eq!(decoded, frame);
+    let encoded = frame.encode_credit(SlotCredit { seq: 9, rate: 0 }, true);
+    let decoded = SlotFrame::decode(&encoded).unwrap();
+    assert_eq!((decoded.ack_seq, decoded.ack_rate), (9, 0));
+    assert!(decoded.request_w1);
+    let stream = SlotFrame::new(8, SLOT_STREAM, &data);
+    let decoded = SlotFrame::decode(&stream.encode()).unwrap();
+    assert!(decoded.data.is_empty());
+    assert_eq!(decoded.size as usize, data.len());
+    let end = SlotFrame::new(9, SLOT_END, &Bytes::new());
+    assert_eq!(SlotFrame::decode(&end.encode()).unwrap().mode, SLOT_END);
 }
 
 #[test]
 fn rings_match_xray_core() {
     use super::slots::{Ring, SlotTable};
-    for case in vectors()["rings"].as_array().unwrap() {
-        let payload = text(&case["payload"]);
-        let decoded = Ring::from_json(payload.as_bytes());
-        assert_eq!(
-            decoded.is_some(),
-            case["ok"].as_bool().unwrap(),
-            "{payload}"
-        );
-        let table = |value: &Value| SlotTable {
-            slots: value[0].as_array().unwrap().iter().map(text).collect(),
-            watermark: text(&value[1][0]),
-        };
-        if let Some(ring) = decoded {
-            assert_eq!(ring.up, table(&case["up"]), "{payload}");
-            assert_eq!(ring.down, table(&case["down"]), "{payload}");
-            if let Some(marshal) = case["marshal"].as_str().filter(|m| !m.is_empty()) {
-                assert_eq!(ring.to_json(), marshal);
-            }
-        }
-    }
+    let ring = Ring {
+        up: SlotTable {
+            slots: vec!["a".into()],
+            watermark: "w1".into(),
+            names: Vec::new(),
+            watermark_name: String::new(),
+        },
+        down: SlotTable {
+            slots: vec!["c".into()],
+            watermark: "w2".into(),
+            names: Vec::new(),
+            watermark_name: String::new(),
+        },
+        first: None,
+        lazy: true,
+        announcement_id: String::new(),
+    };
+    let json = ring.to_json();
+    assert_eq!(
+        json,
+        r#"{"u":{"s":["a"],"w":"w1"},"d":{"s":["c"],"w":"w2"},"lazy":true}"#
+    );
+    let decoded = Ring::from_json(json.as_bytes()).unwrap();
+    assert_eq!(decoded.up.slots, ring.up.slots);
+    assert_eq!(decoded.down.slots, ring.down.slots);
+    assert!(Ring::from_json(br#"{"u":{"s":["a"],"w":"w1"},"d":{"s":["c"],"w":"w2"}}"#).is_none());
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, StreamTransport, XhttpSettings};
+use xray_config::{parse_xray_json_legacy, StreamTransport, XhttpSettings};
 
 fn config(stream: Value) -> String {
     json!({"outbounds":[{"protocol":"vless","settings":{"vnext":[{
@@ -10,7 +10,7 @@ fn config(stream: Value) -> String {
 }
 
 fn settings(stream: Value) -> Box<XhttpSettings> {
-    let parsed = parse_xray_json(&config(stream)).unwrap();
+    let parsed = parse_xray_json_legacy(&config(stream)).unwrap();
     let StreamTransport::Xhttp(settings) = parsed.config.outbounds[0].stream.transport.clone()
     else {
         panic!("XHTTP")
@@ -47,7 +47,7 @@ fn optional_window_accepts_only_bounded_integer_bytes() {
             json!([]),
             json!({}),
         ] {
-            let error = parse_xray_json(&config(
+            let error = parse_xray_json_legacy(&config(
                 json!({"network":"xhttp", key:{"h2StreamReceiveWindow":value}}),
             ))
             .unwrap_err();
@@ -96,7 +96,7 @@ fn window_follows_alias_priority_extra_replacement_and_download_ownership() {
         "downloadSettings":{"address":"127.0.0.1","port":8443,"network":"xhttp",
             "xhttpSettings":{"h2StreamReceiveWindow":0}}
     }}}));
-    let error = parse_xray_json(&invalid).unwrap_err();
+    let error = parse_xray_json_legacy(&invalid).unwrap_err();
     assert!(error.diagnostics.iter().any(|d| d.path.as_deref()==Some(
         "$.outbounds[0].streamSettings.xhttpSettings.extra.downloadSettings.xhttpSettings.h2StreamReceiveWindow"
     )), "{error:?}");

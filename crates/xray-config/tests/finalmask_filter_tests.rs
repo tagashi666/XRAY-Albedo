@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use xray_config::{
-    parse_xray_json, parse_xray_json_with_exclusive_geodata_dirs, DiagnosticSeverity,
+    parse_xray_json_legacy, parse_xray_json_legacy_with_exclusive_geodata_dirs, DiagnosticSeverity,
 };
 
 fn corpus() -> Value {
@@ -45,7 +45,7 @@ fn errors_of(
 }
 
 fn errors(outbound: &Value) -> Vec<(String, String)> {
-    errors_of(parse_xray_json(&config(outbound)))
+    errors_of(parse_xray_json_legacy(&config(outbound)))
 }
 
 /// Every case of the corpus gets Xray-core's verdict, except the
@@ -54,7 +54,7 @@ fn errors(outbound: &Value) -> Vec<(String, String)> {
 fn config_verdicts_match_xray_core() {
     let mut mismatches = Vec::new();
     for case in corpus()["cases"].as_array().unwrap() {
-        let parsed = parse_xray_json(&config(&case["outbound"]));
+        let parsed = parse_xray_json_legacy(&config(&case["outbound"]));
         let expected_ok = match case.get("ours").and_then(Value::as_str) {
             Some(ours) => ours == "ok",
             None => case["xray"] == "ok",
@@ -104,13 +104,13 @@ fn filters_leave_the_parsed_configuration_as_it_is_without_them() {
     let mut compared = 0;
     for case in corpus()["cases"].as_array().unwrap() {
         let name = &case["name"];
-        let Ok(with) = parse_xray_json(&config(&case["outbound"])) else {
+        let Ok(with) = parse_xray_json_legacy(&config(&case["outbound"])) else {
             continue;
         };
         let mut stripped = case["outbound"].clone();
         without_filters(&mut stripped);
         assert_ne!(stripped, case["outbound"], "{name} holds no filter");
-        let without = parse_xray_json(&config(&stripped))
+        let without = parse_xray_json_legacy(&config(&stripped))
             .unwrap_or_else(|error| panic!("{name} without its filters: {error:?}"));
         assert_eq!(with.config, without.config, "{name}");
         assert_eq!(with.diagnostics, without.diagnostics, "{name}");
@@ -272,7 +272,7 @@ fn geodata_rules_need_their_file_and_code() {
     let parse = |rule: &str| {
         let outbound = raw_tls(json!({"tcp": [{"type": "filter",
             "settings": {"blockedSourceIPs": [rule]}}]}));
-        errors_of(parse_xray_json_with_exclusive_geodata_dirs(
+        errors_of(parse_xray_json_legacy_with_exclusive_geodata_dirs(
             &config(&outbound),
             &[&dir],
         ))

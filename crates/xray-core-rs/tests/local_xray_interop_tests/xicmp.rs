@@ -180,11 +180,13 @@ async fn xicmp_carries_xhttp_h3() {
         "network":"xhttp","security":"tls",
         "tlsSettings":{"serverName":"example.com","alpn":["h3"]},
         "finalmask":{"udp":[xicmp(true, &[])]}}}]});
-    config.outbounds[0].stream.udp_xicmp =
-        parse_xray_json(&raw.to_string()).unwrap().config.outbounds[0]
-            .stream
-            .udp_xicmp
-            .clone();
+    config.outbounds[0].stream.udp_xicmp = parse_xray_json_legacy(&raw.to_string())
+        .unwrap()
+        .config
+        .outbounds[0]
+        .stream
+        .udp_xicmp
+        .clone();
     timeout(
         Duration::from_secs(120),
         run_local_xray_xhttp_interop_scenario(xray, config, XhttpMode::StreamOne),

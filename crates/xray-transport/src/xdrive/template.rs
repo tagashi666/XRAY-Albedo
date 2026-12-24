@@ -22,6 +22,7 @@ use super::client::ServiceResponse;
 use super::goregex::GoRegex;
 use super::http_storage::{token_expiry, HttpShared, SessionHttp};
 use super::jsonpath::{json_number, json_string};
+use super::params::MAX_SEGMENT_BYTES;
 use super::redirect::{new_request_url, Followed};
 use super::s3::{jitter, INITIAL_BACKOFF, MAX_ATTEMPTS, MAX_BACKOFF};
 use super::storage::{Entry, Storage, StorageError};
@@ -32,8 +33,6 @@ pub(crate) const FLAT_SEPARATOR: &str = "~";
 const DEFAULT_CONCURRENCY: usize = super::drive::MAX_INFLIGHT;
 /// Xray-core's `maxTemplateConcurrency`.
 const MAX_CONCURRENCY: usize = 256;
-/// A template answer is read whole by Xray-core; here at most this much.
-const MAX_ANSWER: usize = 64 << 20;
 /// A token answer is read up to 1 MiB.
 const MAX_TOKEN_ANSWER: usize = 1 << 20;
 
@@ -58,6 +57,7 @@ pub(crate) struct OpTemplate {
     pub headers: Vec<(String, String)>,
     pub body: String,
     pub names_regex: String,
+    pub next_page_path: String,
     pub href_path: String,
     pub href_method: String,
 }
@@ -167,6 +167,7 @@ fn decode_op(value: Option<&Value>, path: &str) -> Result<OpTemplate, String> {
         headers: decode_map(field(object, "headers"), path)?,
         body: decode_string(field(object, "body"), path)?,
         names_regex: decode_string(field(object, "namesRegex"), path)?,
+        next_page_path: decode_string(field(object, "nextPagePath"), path)?,
         href_path: decode_string(field(object, "hrefPath"), path)?,
         href_method: decode_string(field(object, "hrefMethod"), path)?,
     })
@@ -232,6 +233,9 @@ impl StorageTemplate {
         let get = decode_op(field(object, "get"), "get").map_err(invalid)?;
         let delete = decode_op(field(object, "delete"), "delete").map_err(invalid)?;
         let list = decode_op(field(object, "list"), "list").map_err(invalid)?;
+        if !list.next_page_path.is_empty() && !list.url.contains("{pageToken}") {
+            return Err("paginated template list URL needs {pageToken}".to_owned());
+        }
         let flatten = decode_bool(field(object, "flatten"), "flatten").map_err(invalid)?;
         if put.url.is_empty() || get.url.is_empty() || list.url.is_empty() || delete.url.is_empty()
         {
@@ -492,6 +496,7 @@ impl TemplateStorage {
         op: &Op<'_>,
         vars: &[(String, Zeroizing<String>)],
         body: Option<Bytes>,
+        response_limit: usize,
     ) -> Result<ServiceResponse, StorageError> {
         let mut backoff = self.shared.backoff;
         let mut last = None;
@@ -538,7 +543,7 @@ impl TemplateStorage {
                 url: url.clone(),
                 headers,
                 body: body.clone().unwrap_or_default(),
-                max_body: MAX_ANSWER,
+                max_body: response_limit.saturating_add(1),
             };
             let permit = self
                 .inflight
@@ -563,6 +568,16 @@ impl TemplateStorage {
                 last = Some(format!("the service answered {}", answer.status));
                 continue;
             }
+            let cap = if (200..300).contains(&answer.status) {
+                response_limit
+            } else {
+                64 << 10
+            };
+            if answer.body.len() > cap {
+                return Err(StorageError::Failed(format!(
+                    "adapter response exceeds the {cap} byte cap"
+                )));
+            }
             return Ok(answer);
         }
         Err(StorageError::Failed(last.unwrap_or_default()))
@@ -575,6 +590,7 @@ impl TemplateStorage {
         op: &super::template::OpTemplate,
         vars: &[(String, Zeroizing<String>)],
         body: Option<Bytes>,
+        response_limit: usize,
     ) -> Result<ServiceResponse, StorageError> {
         let first = Op {
             method: &op.method,
@@ -583,9 +599,9 @@ impl TemplateStorage {
             presigned: false,
         };
         if op.href_path.is_empty() {
-            return self.exchange(&first, vars, body).await;
+            return self.exchange(&first, vars, body, response_limit).await;
         }
-        let answer = self.exchange(&first, vars, None).await?;
+        let answer = self.exchange(&first, vars, None, 1 << 20).await?;
         if !(200..300).contains(&answer.status) {
             return Ok(answer);
         }
@@ -602,7 +618,68 @@ impl TemplateStorage {
             headers: &[],
             presigned: true,
         };
-        self.exchange(&second, vars, body).await
+        self.exchange(&second, vars, body, response_limit).await
+    }
+
+    async fn list_stored_names(
+        &self,
+        prefix: &str,
+        visit: &mut impl FnMut(&str),
+    ) -> Result<(), StorageError> {
+        let template = &self.shared.template;
+        let mut vars = self.shared.base_vars();
+        vars.push(("prefix".to_owned(), Zeroizing::new(prefix.to_owned())));
+        vars.push(("pageToken".to_owned(), Zeroizing::new(String::new())));
+        let mut seen = HashSet::new();
+        loop {
+            let answer = self.run(&template.list, &vars, None, 32 << 20).await?;
+            if answer.status == 404 && vars.iter().any(|(k, v)| k == "pageToken" && v.is_empty()) {
+                return Ok(());
+            }
+            if !(200..300).contains(&answer.status) {
+                return Err(answered("list", prefix, &answer));
+            }
+            let mut token = String::new();
+            if !template.list.next_page_path.is_empty() {
+                let root: Value = serde_json::from_slice(&answer.body).map_err(|_| {
+                    StorageError::Failed(
+                        "invalid JSON in paginated template list response".to_owned(),
+                    )
+                })?;
+                let mut node = Some(&root);
+                for key in template.list.next_page_path.split('.') {
+                    node = node.and_then(|value| value.as_object()?.get(key));
+                }
+                match node {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(text)) => token = text.clone(),
+                    Some(_) => {
+                        return Err(StorageError::Failed(
+                            "template list continuation token must be a string".to_owned(),
+                        ))
+                    }
+                }
+                if !token.is_empty() && seen.contains(&token) {
+                    return Err(StorageError::Failed(
+                        "template list pagination did not advance".to_owned(),
+                    ));
+                }
+            }
+            let text = String::from_utf8_lossy(&answer.body);
+            for groups in template.names.find_all_submatch(&text) {
+                visit(groups.get(1).map(String::as_str).unwrap_or_default());
+            }
+            if token.is_empty() {
+                return Ok(());
+            }
+            seen.insert(token.clone());
+            let escaped = query_escape(&token);
+            for (key, value) in &mut vars {
+                if key == "pageToken" {
+                    *value = Zeroizing::new(escaped.clone());
+                }
+            }
+        }
     }
 
     fn vars_with(&self, key: &str, value: String) -> Vec<(String, Zeroizing<String>)> {
@@ -610,6 +687,22 @@ impl TemplateStorage {
         vars.push((key.to_owned(), Zeroizing::new(value)));
         vars
     }
+}
+
+/// Go's `url.QueryEscape`: unreserved bytes unchanged, space as `+`, and
+/// other bytes percent-encoded in uppercase.
+fn query_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else if byte == b' ' {
+            out.push('+');
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn answered(what: &str, name: &str, answer: &ServiceResponse) -> StorageError {
@@ -638,7 +731,7 @@ impl Storage for TemplateStorage {
             ));
             Bytes::from(subst(&template.put.body, &vars))
         };
-        let answer = self.run(&template.put, &vars, Some(body)).await?;
+        let answer = self.run(&template.put, &vars, Some(body), 1 << 20).await?;
         if !(200..300).contains(&answer.status) {
             return Err(answered("put", name, &answer));
         }
@@ -647,7 +740,9 @@ impl Storage for TemplateStorage {
 
     async fn get(&self, name: &str) -> Result<Bytes, StorageError> {
         let vars = self.vars_with("name", self.shared.stored_name(name));
-        let answer = self.run(&self.shared.template.get, &vars, None).await?;
+        let answer = self
+            .run(&self.shared.template.get, &vars, None, MAX_SEGMENT_BYTES)
+            .await?;
         match answer.status {
             200..=299 => Ok(answer.body),
             404 => Err(StorageError::NotFound),
@@ -656,50 +751,64 @@ impl Storage for TemplateStorage {
     }
 
     async fn delete(&self, name: &str) -> Result<(), StorageError> {
-        let vars = self.vars_with("name", self.shared.stored_name(name));
-        let answer = self.run(&self.shared.template.delete, &vars, None).await?;
-        if answer.status == 404 || (200..300).contains(&answer.status) {
-            return Ok(());
+        let flat = self.shared.stored_name(name);
+        if !self.shared.template.flatten {
+            return self.delete_stored_object(&flat).await;
         }
-        Err(answered("delete", name, &answer))
+        let want = format!("{flat}{FLAT_SEPARATOR}");
+        let mut seen = HashSet::new();
+        let mut descendants = Vec::new();
+        self.list_stored_names(&want, &mut |listed| {
+            if listed.starts_with(&want)
+                && listed.len() > want.len()
+                && seen.insert(listed.to_owned())
+            {
+                descendants.push(listed.to_owned());
+            }
+        })
+        .await?;
+        for name in descendants {
+            self.delete_stored_object(&name).await?;
+        }
+        self.delete_stored_object(&flat).await
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<Entry>, StorageError> {
         let flat = self.shared.stored_name(prefix);
-        let vars = self.vars_with("prefix", flat.clone());
-        let template = &self.shared.template;
-        let answer = self.run(&template.list, &vars, None).await?;
-        if answer.status == 404 {
-            return Ok(Vec::new());
-        }
-        if !(200..300).contains(&answer.status) {
-            return Err(answered("list", prefix, &answer));
-        }
-        let text = String::from_utf8_lossy(&answer.body);
-        let matches = template.names.find_all_submatch(&text);
-        if !template.flatten {
-            return Ok(matches
-                .into_iter()
-                .map(|groups| Entry::named(groups.into_iter().nth(1).unwrap_or_default()))
-                .collect());
-        }
         let want = format!("{flat}{FLAT_SEPARATOR}");
         let mut seen = HashSet::new();
         let mut entries = Vec::new();
-        for groups in matches {
-            let name = groups.get(1).map(String::as_str).unwrap_or_default();
-            let Some(rest) = name.strip_prefix(want.as_str()) else {
-                continue;
+        self.list_stored_names(&flat, &mut |name| {
+            if !self.shared.template.flatten {
+                entries.push(Entry::named(name));
+                return;
+            }
+            let Some(rest) = name.strip_prefix(&want) else {
+                return;
             };
             if rest.is_empty() {
-                continue;
+                return;
             }
             let rest = rest.split(FLAT_SEPARATOR).next().unwrap_or_default();
             if seen.insert(rest.to_owned()) {
                 entries.push(Entry::named(rest));
             }
-        }
+        })
+        .await?;
         Ok(entries)
+    }
+}
+
+impl TemplateStorage {
+    async fn delete_stored_object(&self, name: &str) -> Result<(), StorageError> {
+        let vars = self.vars_with("name", name.to_owned());
+        let answer = self
+            .run(&self.shared.template.delete, &vars, None, 1 << 20)
+            .await?;
+        if answer.status == 404 || (200..300).contains(&answer.status) {
+            return Ok(());
+        }
+        Err(answered("delete", name, &answer))
     }
 }
 
@@ -746,6 +855,24 @@ mod tests {
         assert!(StorageTemplate::parse(&bad)
             .unwrap_err()
             .starts_with("bad namesRegex"));
+        let paginated = DAV.replace(
+            "\"namesRegex\": \"<d:href>/folder/([^<]+)</d:href>\"",
+            "\"namesRegex\": \"<d:href>/folder/([^<]+)</d:href>\", \"nextPagePath\": \"next\"",
+        );
+        assert!(StorageTemplate::parse(&paginated)
+            .unwrap_err()
+            .contains("paginated template list URL needs {pageToken}"));
+        let paginated = paginated.replace(
+            "https://dav.example/{folder}/",
+            "https://dav.example/{folder}/?token={pageToken}",
+        );
+        assert_eq!(
+            StorageTemplate::parse(&paginated)
+                .unwrap()
+                .list
+                .next_page_path,
+            "next"
+        );
         let busy = DAV.replacen(
             "{\"flatten\": true,",
             "{\"flatten\": true, \"concurrency\": 1000,",

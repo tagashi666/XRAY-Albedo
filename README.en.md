@@ -30,7 +30,7 @@ and **[krak.host](https://krak.host)**.
 
 ## Why XRAY Albedo
 
-- **Bounded Rust core.** Flow budgets, bounded queues, timeouts and
+- **Rust core with bounded resources.** Flow budgets, bounded queues, timeouts and
   backpressure for the TUN path and relays; configuration, wire formats and
   FFI lifecycle are covered by fuzz targets.
 - **Xray-compatible configurations.** VLESS with REALITY, `xtls-rprx-vision`,
@@ -60,8 +60,8 @@ and **[krak.host](https://krak.host)**.
 | --- | --- | :---: | :---: | :---: | :---: | :---: |
 | **VLESS** | RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP (H1/H2/H3) | ✅ | ✅ RAW, gRPC, XHTTP | ✅ RAW¹ | ✅ | ✅² |
 | **VMess AEAD** | RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP | ✅ | ✅ RAW, gRPC, XHTTP | ➖ | ✅ | ✅² |
-| **Trojan** | RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP | ✅ | ✅ RAW, gRPC, XHTTP | ➖ | ✅ | ✅² |
-| **Shadowsocks** 2022, classic AEAD³ | RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP | ✅ | ✅ RAW, gRPC, XHTTP | ➖ | ✅ | ✅² |
+| **Trojan** | RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP | ✅ | ✅ RAW, gRPC, XHTTP | ➖ | ✅ | ❌ |
+| **Shadowsocks** 2022, classic AEAD³ | RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP | ✅ | ✅ RAW, gRPC, XHTTP | ➖ | ✅ | ❌ |
 | **Hysteria 2** | Own QUIC carrier, Salamander, port hopping | QUIC | ➖ | ➖ | ✅ | ➖ |
 | **WireGuard** | Own UDP carrier | ➖ | ➖ | ➖ | ✅ | ➖ |
 | **SOCKS5** | RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP | ✅ | ✅ RAW, gRPC, XHTTP | ➖ | ✅ | ❌ |
@@ -71,9 +71,9 @@ and **[krak.host](https://krak.host)**.
 ✅ supported subset · ❌ not supported · ➖ not applicable.
 
 ¹ Direct mode over RAW with TLS or REALITY; on other transports Vision
-requires VLESS encryption, as in Xray. ² Over XHTTP, and for VLESS with
-`xtls-rprx-vision`, Mux carries UDP children only, as the pinned Xray-core
-server accepts only those there. ³ `aes-128-gcm`, `aes-256-gcm`,
+requires VLESS encryption, as in Xray. ² Enabled through `settings.multiplex`
+on VLESS and VMess outbounds; the legacy top-level `mux` is accepted with a
+warning and ignored, as in Xray-core v26.12.22. ³ `aes-128-gcm`, `aes-256-gcm`,
 `chacha20-poly1305` and `xchacha20-poly1305` with Xray aliases; no stream
 ciphers or `none`.
 

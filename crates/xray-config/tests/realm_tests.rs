@@ -2,7 +2,7 @@
 //! with them, from `tests/fixtures/realm/vectors.json`, which
 //! `tools/realm-oracle` records in the pinned checkout.
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, RealmIpMode, RealmPortMapping, RealmScheme};
+use xray_config::{parse_xray_json_legacy, RealmIpMode, RealmPortMapping, RealmScheme};
 
 fn vectors() -> Value {
     serde_json::from_str(include_str!("../../../tests/fixtures/realm/vectors.json")).unwrap()
@@ -25,7 +25,7 @@ fn realm(settings: Value) -> Value {
 }
 
 fn parse_realm(settings: Value) -> Result<xray_config::RealmMask, Vec<String>> {
-    match parse_xray_json(&kcp(json!([realm(settings)]))) {
+    match parse_xray_json_legacy(&kcp(json!([realm(settings)]))) {
         Ok(parsed) => Ok(parsed.config.outbounds[0].stream.udp_realm.clone().unwrap()),
         Err(error) => Err(error
             .diagnostics
@@ -36,7 +36,7 @@ fn parse_realm(settings: Value) -> Result<xray_config::RealmMask, Vec<String>> {
 }
 
 fn refused(text: &str, expected: &str) {
-    let errors: Vec<String> = parse_xray_json(text)
+    let errors: Vec<String> = parse_xray_json_legacy(text)
         .unwrap_err()
         .diagnostics
         .into_iter()
@@ -159,7 +159,7 @@ fn realm_is_the_last_mask_and_runs_only_where_it_can() {
     let minimal =
         json!({"url":"realm://t@rendezvous.example/name","stunServers":["stun.example.net:3478"]});
     // Inside realm, the carrier's masks run on its datagrams.
-    parse_xray_json(&kcp(json!([
+    parse_xray_json_legacy(&kcp(json!([
         {"type":"mkcp-legacy","settings":{"value":"seed"}},
         {"type":"noise","settings":{"noise":[{"rand":"10-20"}]}},
         realm(minimal.clone())

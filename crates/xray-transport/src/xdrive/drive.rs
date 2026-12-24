@@ -23,14 +23,13 @@ use super::gojson;
 use super::http_storage::{token_expiry, HttpShared, SessionHttp};
 use super::redirect::{new_request_url, Followed};
 use super::s3::{jitter, INITIAL_BACKOFF, MAX_ATTEMPTS, MAX_BACKOFF};
-use super::slots::SlotStore;
+use super::slots::{SlotProtocolStore, SlotStore};
 use super::storage::{Entry, Storage, StorageError};
 use super::template::flatten;
 
 pub(crate) const DRIVE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub(crate) const DRIVE_FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
-pub(crate) const DRIVE_UPLOAD_URL: &str =
-    "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name";
+pub(crate) const DRIVE_UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3/files";
 const FLAT_SEPARATOR: &str = "~";
 const BOUNDARY: &str = "xdrive-boundary";
 const PAGE_SIZE: usize = 1000;
@@ -52,6 +51,7 @@ const COOLDOWN: Duration = Duration::from_secs(2);
 /// `driveSlotRead`: one try of a slot description read.
 const SLOT_READ_TIMEOUT: Duration = Duration::from_secs(3);
 /// `driveSlotWrite`: one try of a slot write without a body.
+#[allow(dead_code)]
 const SLOT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `tokenRefreshBackoff` and `maxTokenBackoff`: how long a failed token fetch
 /// keeps the next one off, doubling.
@@ -900,6 +900,7 @@ impl Storage for DriveStorage {
     }
 }
 
+#[allow(dead_code)]
 #[async_trait]
 impl SlotStore for DriveStorage {
     async fn make_slot(&self, name: &str) -> Result<String, StorageError> {
@@ -949,6 +950,7 @@ impl SlotStore for DriveStorage {
 }
 
 impl DriveStorage {
+    #[allow(dead_code)]
     async fn write_slot(
         &self,
         lane: Lane,
@@ -1018,6 +1020,195 @@ impl DriveStorage {
             404 => Err(StorageError::NotFound),
             status => Err(StorageError::Failed(format!(
                 "Drive answered {status} for the description of {id}: {}",
+                String::from_utf8_lossy(&answer.body)
+            ))),
+        }
+    }
+}
+
+fn drive_base(url: &str) -> String {
+    url.split('?')
+        .next()
+        .unwrap_or(url)
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+#[async_trait]
+impl SlotProtocolStore for DriveStorage {
+    /// `takeIDs`: Google Drive generates the IDs used by lazy slots and the
+    /// session announcement.
+    async fn allocate_ids(&self, count: usize) -> Result<Vec<String>, StorageError> {
+        let space = if self.shared.folder == "appDataFolder" {
+            "appDataFolder"
+        } else {
+            "drive"
+        };
+        let target = format!(
+            "{}/generateIds?count={count}&space={space}&fields=ids",
+            drive_base(&self.shared.urls.files)
+        );
+        let answer = self
+            .exchange_on(Lane::Reserved, None, Method::GET, &target, "", None)
+            .await?;
+        if answer.status != 200 {
+            return Err(StorageError::Failed(format!(
+                "Drive generateIds answered {}: {}",
+                answer.status,
+                String::from_utf8_lossy(&answer.body)
+            )));
+        }
+        let parsed: Result<Vec<String>, _> =
+            serde_json::from_slice::<serde_json::Value>(&answer.body)
+                .ok()
+                .and_then(|root| {
+                    root.get("ids")?
+                        .as_array()?
+                        .iter()
+                        .map(|item| item.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .ok_or(());
+        let ids = parsed.map_err(|_| {
+            StorageError::Failed("failed to parse Drive generateIds response".to_owned())
+        })?;
+        if ids.len() != count
+            || ids.iter().any(|id| {
+                id.is_empty()
+                    || id.len() > 128
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
+        {
+            return Err(StorageError::Failed("invalid Drive ID batch".to_owned()));
+        }
+        Ok(ids)
+    }
+
+    async fn write_slot_file(
+        &self,
+        id: &str,
+        create_name: Option<&str>,
+        description: &str,
+        body: Option<Bytes>,
+        reserved: bool,
+    ) -> Result<(), StorageError> {
+        let create = create_name.is_some();
+        let mut fields = serde_json::Map::new();
+        if !description.is_empty() {
+            fields.insert(
+                "description".to_owned(),
+                serde_json::Value::String(description.to_owned()),
+            );
+        }
+        if let Some(name) = create_name {
+            fields.insert("id".to_owned(), serde_json::Value::String(id.to_owned()));
+            fields.insert(
+                "mimeType".to_owned(),
+                serde_json::Value::String("application/octet-stream".to_owned()),
+            );
+            fields.insert("name".to_owned(), serde_json::Value::String(flatten(name)));
+            fields.insert(
+                "parents".to_owned(),
+                serde_json::Value::Array(vec![serde_json::Value::String(
+                    self.shared.folder.clone(),
+                )]),
+            );
+        }
+        let metadata = serde_json::Value::Object(fields).to_string();
+        let files = drive_base(&self.shared.urls.files);
+        let upload = drive_base(&self.shared.urls.upload);
+        let escaped = go_url::escape(id.as_bytes(), Encoding::PathSegment);
+        let suffix = if create {
+            String::new()
+        } else {
+            format!("/{escaped}")
+        };
+        let (method, target, content_type, payload) = if let Some(raw) = body {
+            (
+                if create { Method::POST } else { Method::PATCH },
+                format!("{upload}{suffix}?fields=id&supportsAllDrives=true&uploadType=multipart"),
+                format!("multipart/related; boundary={BOUNDARY}"),
+                Bytes::from(crate::xdrive::drive::multipart_body(
+                    metadata.as_bytes(),
+                    &raw,
+                )),
+            )
+        } else {
+            (
+                if create { Method::POST } else { Method::PATCH },
+                format!("{files}{suffix}?fields=id&supportsAllDrives=true"),
+                JSON.to_owned(),
+                Bytes::from(metadata.into_bytes()),
+            )
+        };
+        let lane = if reserved { Lane::Reserved } else { Lane::Bulk };
+        let answer = self
+            .exchange_on(lane, None, method, &target, &content_type, Some(payload))
+            .await?;
+        match answer.status {
+            200 | 201 => Ok(()),
+            404 => Err(StorageError::NotFound),
+            status => Err(StorageError::Failed(format!(
+                "Drive slot write answered {status}: {}",
+                String::from_utf8_lossy(&answer.body)
+            ))),
+        }
+    }
+
+    async fn read_slot_description(
+        &self,
+        id: &str,
+        reserved: bool,
+    ) -> Result<String, StorageError> {
+        let target = format!(
+            "{}/{}?fields=description&supportsAllDrives=true",
+            drive_base(&self.shared.urls.files),
+            go_url::escape(id.as_bytes(), Encoding::PathSegment)
+        );
+        let lane = if reserved { Lane::Reserved } else { Lane::Bulk };
+        let answer = self
+            .exchange_on(
+                lane,
+                Some(SLOT_READ_TIMEOUT),
+                Method::GET,
+                &target,
+                "",
+                None,
+            )
+            .await?;
+        match answer.status {
+            200 => Ok(serde_json::from_slice::<serde_json::Value>(&answer.body)
+                .ok()
+                .and_then(|root| {
+                    root.get("description")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default()),
+            404 => Err(StorageError::NotFound),
+            status => Err(StorageError::Failed(format!(
+                "Drive description read answered {status}: {}",
+                String::from_utf8_lossy(&answer.body)
+            ))),
+        }
+    }
+
+    async fn read_slot_body(&self, id: &str) -> Result<Bytes, StorageError> {
+        let target = format!(
+            "{}/{}?alt=media&supportsAllDrives=true",
+            drive_base(&self.shared.urls.files),
+            go_url::escape(id.as_bytes(), Encoding::PathSegment)
+        );
+        let answer = self
+            .exchange_on(Lane::Bulk, None, Method::GET, &target, "", None)
+            .await?;
+        match answer.status {
+            200 => Ok(answer.body),
+            404 => Err(StorageError::NotFound),
+            status => Err(StorageError::Failed(format!(
+                "Drive body read answered {status}: {}",
                 String::from_utf8_lossy(&answer.body)
             ))),
         }

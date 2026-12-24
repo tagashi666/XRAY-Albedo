@@ -1,7 +1,7 @@
 //! VLESS and VMess outbound settings, read as Xray-core v26.10.31 reads them.
 use serde_json::{json, Value};
 use uuid::Uuid;
-use xray_config::{parse_xray_json, OutboundSettings, TargetAddr, VlessOutboundSettings};
+use xray_config::{parse_xray_json_legacy, OutboundSettings, TargetAddr, VlessOutboundSettings};
 
 const ID: &str = "27848739-7e62-4138-9fd3-098a63964b6b";
 
@@ -12,7 +12,7 @@ fn vless(settings: Value) -> Value {
 
 fn parsed_vless(settings: Value) -> VlessOutboundSettings {
     let config = vless(settings);
-    let parsed = parse_xray_json(&config.to_string())
+    let parsed = parse_xray_json_legacy(&config.to_string())
         .unwrap_or_else(|error| panic!("{config}: {:?}", error.diagnostics));
     let OutboundSettings::Vless(vless) = &parsed.config.outbounds[0].settings else {
         panic!("vless");
@@ -21,7 +21,7 @@ fn parsed_vless(settings: Value) -> VlessOutboundSettings {
 }
 
 fn error_paths(config: &Value) -> Vec<String> {
-    parse_xray_json(&config.to_string())
+    parse_xray_json_legacy(&config.to_string())
         .map(|_| Vec::new())
         .unwrap_or_else(|error| {
             error
@@ -133,7 +133,7 @@ fn a_refused_id_is_not_repeated() {
             vless(json!({"vnext": [{"address": "example.com", "port": 443,
                                     "users": [{"id": id, "encryption": "none"}]}]})),
         ] {
-            let error = parse_xray_json(&config.to_string()).unwrap_err();
+            let error = parse_xray_json_legacy(&config.to_string()).unwrap_err();
             assert!(
                 !format!("{error:?} {error}").contains("synthetic-secret"),
                 "{id}"
@@ -243,7 +243,7 @@ fn vmess_reads_a_non_null_address_over_vnext_and_xray_ids() {
     };
     let parse = |settings: Value| {
         let config = config(settings);
-        let parsed = parse_xray_json(&config.to_string())
+        let parsed = parse_xray_json_legacy(&config.to_string())
             .unwrap_or_else(|error| panic!("{config}: {:?}", error.diagnostics));
         let OutboundSettings::Vmess(vmess) = &parsed.config.outbounds[0].settings else {
             panic!("vmess");

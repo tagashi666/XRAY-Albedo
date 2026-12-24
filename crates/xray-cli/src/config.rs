@@ -7,23 +7,25 @@ use std::{
 use xray_config::{
     tooling::{
         configuration_contract, configuration_examples,
-        validate_xray_json_with_exclusive_geodata_dirs, validate_xray_json_with_geodata_dirs,
-        ValidationReport, CONFIG_TOOLING_VERSION,
+        validate_xray_json_with_exclusive_geodata_dirs_and_options,
+        validate_xray_json_with_geodata_dirs_and_options, ValidationReport, CONFIG_TOOLING_VERSION,
     },
-    Diagnostic, DiagnosticSeverity,
+    Diagnostic, DiagnosticSeverity, ParseOptions,
 };
 
 use crate::{geodata_dirs_for_config, CliError};
 
 const HELP: &str =
-    "usage: xray-rust config check -config <file|-> [--json] [--geodata-dir <dir>]...
+    "usage: xray-rust config check -config <file|-> [--json] [--geodata-dir <dir>]... [--legacy-config]
        xray-rust config contract
        xray-rust config example <name>
 
 check validates with the linked parser, without starting the core.
 Use -config or --config; - reads UTF-8 JSON from stdin.
-Without --geodata-dir, lookup matches run: config directory, working directory,
-then executable directory. Repeated --geodata-dir values form an exclusive list.
+Strict compatibility with pinned Xray-core v26.12.22 is the default; --legacy-config
+opts in to removed legacy outbound forms. Without --geodata-dir, lookup matches run:
+config directory, working directory, then executable directory. Repeated
+--geodata-dir values form an exclusive list.
 Exit status: 0 accepted (warnings allowed), 1 rejected, 2 usage or I/O failure.
 contract emits the machine-readable executable grammar (not JSON Schema).
 example names: socks-direct, vless-tls, xhttp-download, dns-routing.
@@ -35,6 +37,7 @@ pub enum ConfigCommand {
         config_path: PathBuf,
         json: bool,
         geodata_dirs: Vec<PathBuf>,
+        legacy_config: bool,
     },
     Contract,
     Example {
@@ -58,6 +61,7 @@ pub(super) fn parse_args(args: &[String]) -> Result<ConfigCommand, CliError> {
             let mut config_path = None;
             let mut json = false;
             let mut geodata_dirs = Vec::new();
+            let mut legacy_config = false;
             let mut flags = rest.iter();
             while let Some(flag) = flags.next() {
                 match flag.as_str() {
@@ -69,6 +73,7 @@ pub(super) fn parse_args(args: &[String]) -> Result<ConfigCommand, CliError> {
                         config_path = Some(PathBuf::from(path));
                     }
                     "--json" if !json => json = true,
+                    "--legacy-config" if !legacy_config => legacy_config = true,
                     "--geodata-dir" => {
                         let dir = flags
                             .next()
@@ -83,6 +88,7 @@ pub(super) fn parse_args(args: &[String]) -> Result<ConfigCommand, CliError> {
                 config_path: config_path.ok_or_else(invalid)?,
                 json,
                 geodata_dirs,
+                legacy_config,
             })
         }
         _ => Err(invalid()),
@@ -110,6 +116,7 @@ pub(super) fn run(command: ConfigCommand) -> Result<(), CliError> {
             config_path,
             json,
             geodata_dirs,
+            legacy_config,
         } => {
             let raw = if config_path == Path::new("-") {
                 let mut raw = String::new();
@@ -119,13 +126,19 @@ pub(super) fn run(command: ConfigCommand) -> Result<(), CliError> {
             };
             let (report, code) = match raw {
                 Ok(raw) => {
+                    let options = ParseOptions { legacy_config };
                     let report = if geodata_dirs.is_empty() {
-                        validate_xray_json_with_geodata_dirs(
+                        validate_xray_json_with_geodata_dirs_and_options(
                             &raw,
                             &geodata_dirs_for_config(&config_path),
+                            options,
                         )
                     } else {
-                        validate_xray_json_with_exclusive_geodata_dirs(&raw, &geodata_dirs)
+                        validate_xray_json_with_exclusive_geodata_dirs_and_options(
+                            &raw,
+                            &geodata_dirs,
+                            options,
+                        )
                     };
                     let code = u8::from(!report.valid);
                     (report, code)

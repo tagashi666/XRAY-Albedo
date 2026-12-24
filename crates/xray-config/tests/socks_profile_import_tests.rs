@@ -10,7 +10,7 @@ const FIXTURE: &str = include_str!("../../../tests/fixtures/profile-import/socks
 fn config(text: &str) -> Value {
     let imported = import_profile(ProfileFormat::Socks, text, None, &[]).unwrap();
     assert_eq!(imported.format, ProfileFormat::Socks);
-    let parsed = xray_config::parse_xray_json(&imported.config_json).unwrap();
+    let parsed = xray_config::parse_xray_json_legacy(&imported.config_json).unwrap();
     assert!(parsed.diagnostics.is_empty());
     serde_json::from_str(&imported.config_json).unwrap()
 }

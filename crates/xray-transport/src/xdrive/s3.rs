@@ -913,17 +913,24 @@ impl Storage for S3Storage {
         Ok(payload)
     }
 
-    /// The trailing `/` keeps `streams/abc` from deleting `streams/abcd`.
+    /// Session contents are listed first, then removed child-first; other
+    /// names delete just their object, as Xray-core v26.12.22 does.
     async fn delete(&self, name: &str) -> Result<(), StorageError> {
         let key = self.shared.object_key(name)?;
-        self.delete_object(&key).await?;
-        let mut children = Vec::new();
+        let Some(session) = name.strip_prefix("streams/") else {
+            return self.delete_object(&key).await;
+        };
+        if session.contains('/') {
+            return self.delete_object(&key).await;
+        }
+        let mut keys = vec![key.clone()];
         self.list_pages(&format!("{key}/"), "", |page| {
-            children.extend(page.keys.iter().cloned());
+            keys.extend(page.keys.iter().cloned());
         })
         .await?;
-        for child in children {
-            self.delete_object(&child).await?;
+        keys.sort();
+        for key in keys.into_iter().rev() {
+            self.delete_object(&key).await?;
         }
         Ok(())
     }

@@ -20,11 +20,10 @@ spec.loader.exec_module(module)
 module.verify_xray_core_checkout(Path(sys.argv[2]))
 PY
 
-# Xray-core v26.12.22 rewrote the XDRIVE slot wire protocol (XDRVSL07/08
-# selective acknowledgements) and its Google Drive backend. xray-rust keeps
-# the v26.10.31 WAL/slot implementation that the fixtures below pin, so the
-# legacy Go oracle replay and Google Drive slot live tests are not run here;
-# the local, S3 and template live paths still cross the pinned binary.
+# Xray-core v26.12.22's XDRIVE slot protocol (XDRVSL07/08), lazy rings and
+# Google Drive HTTP/3 backend are implemented here. The local, S3, template
+# and Google Drive live paths cross the pinned binary. The historical Go
+# oracle overlay still pins the old wire vectors and is not run.
 
 cd "$WORKSPACE_ROOT"
 cargo test --locked -p xray-proxy --lib go_url
@@ -54,7 +53,4 @@ env -u GOFLAGS -u GOEXPERIMENT GOENV=off GOWORK=off CGO_ENABLED=0 \
 XRAY_VLESS_FULL_BINARY="$TEST_ROOT/xray" XRAY_CORE_CHECKOUT="$CHECKOUT" \
   XDRIVE_STANDIN_BINARY="$TEST_ROOT/xdrive-standin" \
   cargo test --locked -p xray-core-rs --test local_xray_interop_tests xdrive:: \
-    -- --ignored --nocapture --test-threads=1 \
-    --skip xdrive_google_drive_meets_xray_in_slots \
-    --skip xdrive_google_drive_over_http3_through_a_noise_mask \
-    --skip xdrive_google_drive_over_http3_parrots_chrome
+    -- --ignored --nocapture --test-threads=1

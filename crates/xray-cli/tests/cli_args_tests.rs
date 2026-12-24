@@ -3,8 +3,9 @@ use std::{fs, net::SocketAddr, path::PathBuf};
 use tokio::sync::oneshot;
 use xray_cli::{
     format_bound_inbounds, format_config_warnings, load_config, load_config_with_diagnostics,
-    parse_cli_args, parse_tun_fd_env_from_pairs, parse_tun_runtime_options_env_from_pairs,
-    run_cli_with_shutdown, run_with_shutdown, CliArgs, CliError,
+    load_config_with_options, parse_cli_args, parse_tun_fd_env_from_pairs,
+    parse_tun_runtime_options_env_from_pairs, run_cli_with_shutdown, run_with_shutdown, CliArgs,
+    CliError,
 };
 use xray_config::Diagnostic;
 use xray_core_rs::{TunFdClosePolicy, TunFdPacketFormat, TunRuntimeOptions, TunRuntimeProfile};
@@ -16,7 +17,8 @@ fn parses_run_dash_config() {
     assert_eq!(
         args,
         CliArgs::Run {
-            config_path: PathBuf::from("client.json")
+            config_path: PathBuf::from("client.json"),
+            legacy_config: false,
         }
     );
 }
@@ -28,9 +30,42 @@ fn parses_run_double_dash_config() {
     assert_eq!(
         args,
         CliArgs::Run {
-            config_path: PathBuf::from("client.json")
+            config_path: PathBuf::from("client.json"),
+            legacy_config: false,
         }
     );
+}
+
+#[test]
+fn parses_run_with_explicit_legacy_config_option() {
+    let args = parse_cli_args([
+        "xray-rust",
+        "run",
+        "--legacy-config",
+        "--config",
+        "client.json",
+    ])
+    .unwrap();
+    assert_eq!(
+        args,
+        CliArgs::Run {
+            config_path: PathBuf::from("client.json"),
+            legacy_config: true,
+        }
+    );
+    let error = parse_cli_args([
+        "xray-rust",
+        "run",
+        "-config",
+        "client.json",
+        "--legacy-config",
+        "--legacy-config",
+    ])
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        CliError::InvalidArguments(message) if message.contains("usage:")
+    ));
 }
 
 #[test]
@@ -132,11 +167,8 @@ fn config_with_wildcard_listen_warning() -> &'static str {
         "tag": "proxy",
         "protocol": "vless",
         "settings": {
-          "vnext": [{
-            "address": "example.com",
-            "port": 443,
-            "users": [{ "id": "00010203-0405-0607-0809-0a0b0c0d0e0f" }]
-          }]
+          "address": "example.com", "port": 443,
+          "id": "00010203-0405-0607-0809-0a0b0c0d0e0f"
         },
         "streamSettings": {
           "network": "tcp",
@@ -240,15 +272,9 @@ async fn run_with_shutdown_starts_and_stops_core() {
               "tag": "proxy",
               "protocol": "vless",
               "settings": {
-                "vnext": [
-                  {
-                    "address": "127.0.0.1",
-                    "port": 443,
-                    "users": [
-                      { "id": "00010203-0405-0607-0809-0a0b0c0d0e0f", "encryption": "none" }
-                    ]
-                  }
-                ]
+                "address": "127.0.0.1", "port": 443,
+                "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+                "encryption": "none"
               },
               "streamSettings": { "network": "tcp" }
             }
@@ -266,6 +292,34 @@ async fn run_with_shutdown_starts_and_stops_core() {
     .await;
 
     assert!(result.is_ok(), "{result:?}");
+    let _ = fs::remove_dir_all(temp_dir);
+}
+
+#[test]
+fn load_config_is_strict_unless_legacy_is_explicitly_requested() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("xray-cli-strict-config-{}", std::process::id()));
+    fs::create_dir_all(&temp_dir).unwrap();
+    let config_path = temp_dir.join("legacy.json");
+    fs::write(
+        &config_path,
+        r#"{
+          "outbounds": [{
+            "protocol": "vless",
+            "settings": {"vnext": [{
+              "address": "127.0.0.1", "port": 443,
+              "users": [{"id": "00010203-0405-0607-0809-0a0b0c0d0e0f", "encryption": "none"}]
+            }]}
+          }]
+        }"#,
+    )
+    .unwrap();
+    let strict = load_config(&config_path).unwrap_err().to_string();
+    assert!(strict.contains("settings.vnext"), "{strict}");
+    assert!(strict.contains("has been removed"), "{strict}");
+    let legacy = load_config_with_options(&config_path, xray_config::ParseOptions::legacy())
+        .expect("explicit legacy opt-in");
+    assert_eq!(legacy.outbounds.len(), 1);
     let _ = fs::remove_dir_all(temp_dir);
 }
 

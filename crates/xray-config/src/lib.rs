@@ -65,8 +65,13 @@ pub use model::{
 };
 pub use model::{MasqueOutboundSettings, MasqueSettings, MasqueWarpSettings, MASQUE_DEFAULT_XMUX};
 pub use parser::{
-    parse_xray_json, parse_xray_json_with_exclusive_geodata_dirs, parse_xray_json_with_geodata_dir,
-    parse_xray_json_with_geodata_dirs, ConfigParseError, ParsedConfig, MAX_CONFIG_DOMAIN_MATCHERS,
+    parse_xray_json, parse_xray_json_legacy, parse_xray_json_legacy_with_exclusive_geodata_dirs,
+    parse_xray_json_legacy_with_geodata_dir, parse_xray_json_legacy_with_geodata_dirs,
+    parse_xray_json_with_exclusive_geodata_dirs,
+    parse_xray_json_with_exclusive_geodata_dirs_and_options, parse_xray_json_with_geodata_dir,
+    parse_xray_json_with_geodata_dirs, parse_xray_json_with_geodata_dirs_and_options,
+    parse_xray_json_with_options, ConfigParseError, ParseOptions, ParsedConfig,
+    MAX_CONFIG_DOMAIN_MATCHERS,
 };
 
 pub fn version() -> &'static str {

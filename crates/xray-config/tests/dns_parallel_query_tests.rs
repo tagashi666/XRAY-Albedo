@@ -2,11 +2,11 @@
 //! Xray-core v26.10.31's config builder writes it.
 
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, DiagnosticSeverity, DnsConfig, DEFAULT_DNS_POLICY_KEY};
+use xray_config::{parse_xray_json_legacy, DiagnosticSeverity, DnsConfig, DEFAULT_DNS_POLICY_KEY};
 
 fn dns(dns: Value) -> DnsConfig {
     let raw = json!({"dns": dns, "outbounds": [{"protocol": "freedom"}]}).to_string();
-    parse_xray_json(&raw)
+    parse_xray_json_legacy(&raw)
         .unwrap_or_else(|error| panic!("{raw} should parse: {:?}", error.diagnostics))
         .config
         .dns
@@ -27,7 +27,7 @@ fn parallel_query_is_a_boolean() {
     let raw =
         json!({"dns": {"enableParallelQuery": "yes"}, "outbounds": [{"protocol": "freedom"}]})
             .to_string();
-    let error = parse_xray_json(&raw).expect_err("a string is not a boolean");
+    let error = parse_xray_json_legacy(&raw).expect_err("a string is not a boolean");
     assert!(error.diagnostics.iter().any(|diagnostic| {
         diagnostic.severity == DiagnosticSeverity::Error
             && diagnostic.path.as_deref() == Some("$.dns.enableParallelQuery")

@@ -15,7 +15,9 @@
       "tag": "entry",
       "protocol": "freedom",
       "streamSettings": {
-        "sockopt": { "dialerProxy": "exit" }
+        "sockopt": {
+          "dialerProxy": "exit"
+        }
       }
     },
     {

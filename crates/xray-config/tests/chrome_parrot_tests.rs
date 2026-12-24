@@ -51,7 +51,14 @@ fn every_xray_verdict_is_ours() {
                     == Some(&Value::Bool(true));
                 assert_eq!(disabled, raw_disabled, "{name}");
                 if let Some(chrome_parrot) = case["chromeParrot"].as_bool() {
-                    if !matches!(outbound.stream.transport, StreamTransport::Masque(_)) {
+                    let xdrive_h3 = case["outbound"]["streamSettings"]["network"] == "xdrive"
+                        && case["outbound"]["streamSettings"]["tlsSettings"]["alpn"]
+                            == serde_json::json!(["h3"]);
+                    if matches!(outbound.stream.transport, StreamTransport::Masque(_)) {
+                        // MASQUE never dials ChromeParrot.
+                    } else if xdrive_h3 {
+                        assert!(!chrome_parrot, "{name}");
+                    } else {
                         assert_eq!(chrome_parrot, !disabled, "{name}");
                     }
                 }

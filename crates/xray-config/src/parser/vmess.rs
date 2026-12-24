@@ -12,6 +12,13 @@ impl Parser<'_> {
             return None;
         };
         self.reject_unknown_fields(settings, &root, &surface::VMESS);
+        if !self.legacy_config && settings.get("vnext").is_some() {
+            self.error(
+                format!("{root}.vnext"),
+                "The feature VMess outbound \"settings.vnext\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation.",
+            );
+            return None;
+        }
         let multiplex = self.parse_settings_multiplex(settings, &root);
         // As in Xray-core, a non-null `address` puts the server and its user
         // in `settings`, and `vnext` is not read.

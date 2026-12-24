@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, OutboundSettings};
+use xray_config::{parse_xray_json_legacy, OutboundSettings};
 
 fn profile(settings: Value) -> Value {
     json!({"outbounds":[{"protocol":"trojan","settings":settings,"streamSettings":{"security":"tls","tlsSettings":{"serverName":"example.test"}}}]})
@@ -10,8 +10,9 @@ fn server() -> Value {
 
 #[test]
 fn flattened_and_legacy_forms_normalize_with_redacted_credentials() {
-    let flat = parse_xray_json(&profile(server()).to_string()).unwrap();
-    let legacy = parse_xray_json(&profile(json!({"servers":[server()]})).to_string()).unwrap();
+    let flat = parse_xray_json_legacy(&profile(server()).to_string()).unwrap();
+    let legacy =
+        parse_xray_json_legacy(&profile(json!({"servers":[server()]})).to_string()).unwrap();
     assert_eq!(flat.config, legacy.config);
     let OutboundSettings::Trojan(settings) = &flat.config.outbounds[0].settings else {
         panic!("Trojan")
@@ -50,7 +51,7 @@ fn invalid_credentials_shapes_and_options_are_rejected_without_secrets() {
         cases.push(settings);
     }
     for settings in cases {
-        let error = parse_xray_json(&profile(settings).to_string()).unwrap_err();
+        let error = parse_xray_json_legacy(&profile(settings).to_string()).unwrap_err();
         assert!(!format!("{error:?}").contains("synthetic-trojan-test-secret"));
     }
 }
@@ -70,7 +71,7 @@ fn plaintext_policy_applies_after_both_settings_forms_are_normalized() {
                 .as_object_mut()
                 .unwrap()
                 .remove("streamSettings");
-            assert!(parse_xray_json(&value.to_string()).is_err());
+            assert!(parse_xray_json_legacy(&value.to_string()).is_err());
         }
         let settings = if legacy {
             json!({"servers":[server()]})
@@ -79,6 +80,6 @@ fn plaintext_policy_applies_after_both_settings_forms_are_normalized() {
         };
         let mut value = profile(settings);
         value["outbounds"][0]["streamSettings"]["tlsSettings"]["allowInsecure"] = json!(true);
-        assert!(parse_xray_json(&value.to_string()).is_err());
+        assert!(parse_xray_json_legacy(&value.to_string()).is_err());
     }
 }

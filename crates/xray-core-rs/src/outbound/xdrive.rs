@@ -156,6 +156,8 @@ fn h3_quic(settings: &XdriveSettings, stream: &StreamSettings) -> Result<H3QuicC
     let invalid = |error: CoreError| CoreError::InvalidXdriveConfiguration(error.to_string());
     let params = stream.quic_params.as_ref();
     let mut config = xhttp_h3_quic_config(params).map_err(invalid)?;
+    // Xray-core v26.12.22 disables ChromeParrot for XDRIVE HTTP/3 storages.
+    config.chrome_parrot = false;
     if params.is_none_or(|params| params.keep_alive_period_secs == 0) {
         let period = settings.xmux.h_keep_alive_period_secs;
         config.keep_alive_interval = (period > 0).then(|| Duration::from_secs(period as u64));
@@ -347,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn storages_over_http3_parrot_chrome_unless_disabled() {
+    fn storages_over_http3_disable_chrome_parrot() {
         // Xray-core's XDRIVE client: ChromeParrot = !DisableChromeParrot, on
         // without quicParams, and quic-go's pinned values with it.
         let quic_of = |quic: Option<serde_json::Value>| {
@@ -380,10 +382,11 @@ mod tests {
             };
             http_config(xdrive, stream).unwrap().h3.unwrap()
         };
-        assert!(quic_of(None).chrome_parrot);
-        assert!(quic_of(Some(serde_json::json!({}))).chrome_parrot);
-        assert!(quic_of(Some(serde_json::json!({"disableChromeParrot": false}))).chrome_parrot);
-        assert!(quic_of(Some(serde_json::json!({"disableChromeParrot": null}))).chrome_parrot);
+        // Xray-core v26.12.22 disables ChromeParrot for XDRIVE HTTP/3 storages.
+        assert!(!quic_of(None).chrome_parrot);
+        assert!(!quic_of(Some(serde_json::json!({}))).chrome_parrot);
+        assert!(!quic_of(Some(serde_json::json!({"disableChromeParrot": false}))).chrome_parrot);
+        assert!(!quic_of(Some(serde_json::json!({"disableChromeParrot": null}))).chrome_parrot);
         assert!(!quic_of(Some(serde_json::json!({"disableChromeParrot": true}))).chrome_parrot);
     }
 

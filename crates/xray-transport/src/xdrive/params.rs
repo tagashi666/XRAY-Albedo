@@ -96,22 +96,18 @@ impl Params {
     }
 }
 
-/// `paramsForStorage`: a storage of slots (Google Drive) takes defaults of
-/// its own for the numbers the configuration leaves at zero -- 64 slots a
-/// way, a 10 ms flush and polls of at most 200 ms -- since its concurrency
-/// and flush mean other things than the segment storages'.
+/// `paramsForStorage`: Drive slots use their own default ring depth and idle
+/// poll interval. Only WAL uses the configured flush interval.
 pub(crate) fn for_slot_store(tuning: &XdriveTuning) -> Params {
-    let mut tuning = *tuning;
-    if tuning.concurrency == 0 {
-        tuning.concurrency = 64;
-    }
-    if tuning.flush_interval_ms == 0 {
-        tuning.flush_interval_ms = 10;
-    }
-    if tuning.max_poll_interval_ms == 0 {
-        tuning.max_poll_interval_ms = 200;
-    }
-    Params::from_tuning(&tuning)
+    let mut params = Params::from_tuning(tuning);
+    params.concurrency = capped(tuning.concurrency, 64, MAX_CONCURRENCY);
+    let max_poll = if tuning.max_poll_interval_ms == 0 {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_millis(u64::from(tuning.max_poll_interval_ms))
+    };
+    params.max_poll_interval = params.min_poll_interval.max(max_poll);
+    params
 }
 
 #[cfg(test)]
@@ -139,7 +135,7 @@ mod tests {
     fn slot_stores_take_their_own_defaults_for_zero_only() {
         let params = for_slot_store(&XdriveTuning::default());
         assert_eq!(params.concurrency, 64);
-        assert_eq!(params.flush_interval, Duration::from_millis(10));
+        assert_eq!(params.flush_interval, Duration::from_millis(20));
         assert_eq!(params.max_poll_interval, Duration::from_millis(200));
         assert_eq!(params.min_poll_interval, Duration::from_millis(50));
         let params = for_slot_store(&XdriveTuning {

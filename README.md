@@ -60,8 +60,8 @@ macOS и Android.**
 | --- | --- | :---: | :---: | :---: | :---: | :---: |
 | **VLESS** | RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP (H1/H2/H3) | ✅ | ✅ RAW, gRPC, XHTTP | ✅ RAW¹ | ✅ | ✅² |
 | **VMess AEAD** | RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP | ✅ | ✅ RAW, gRPC, XHTTP | ➖ | ✅ | ✅² |
-| **Trojan** | RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP | ✅ | ✅ RAW, gRPC, XHTTP | ➖ | ✅ | ✅² |
-| **Shadowsocks** 2022, classic AEAD³ | RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP | ✅ | ✅ RAW, gRPC, XHTTP | ➖ | ✅ | ✅² |
+| **Trojan** | RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP | ✅ | ✅ RAW, gRPC, XHTTP | ➖ | ✅ | ❌ |
+| **Shadowsocks** 2022, classic AEAD³ | RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP | ✅ | ✅ RAW, gRPC, XHTTP | ➖ | ✅ | ❌ |
 | **Hysteria 2** | Собственный QUIC, Salamander, port hopping | QUIC | ➖ | ➖ | ✅ | ➖ |
 | **WireGuard** | Собственный UDP | ➖ | ➖ | ➖ | ✅ | ➖ |
 | **SOCKS5** | RAW, WebSocket, HTTPUpgrade, gRPC, XHTTP | ✅ | ✅ RAW, gRPC, XHTTP | ➖ | ✅ | ❌ |
@@ -71,9 +71,9 @@ macOS и Android.**
 ✅ поддерживается · ❌ не поддерживается · ➖ неприменимо.
 
 ¹ В прямом режиме по RAW с TLS или REALITY; на остальных транспортах Vision
-требует VLESS-шифрования, как в Xray. ² По XHTTP, а для VLESS с
-`xtls-rprx-vision` Mux переносит только UDP-потоки, как принимает
-закреплённый сервер Xray-core. ³ `aes-128-gcm`, `aes-256-gcm`,
+требует VLESS-шифрования, как в Xray. ² Включается через `settings.multiplex`
+у исходящих VLESS и VMess; устаревший верхнеуровневый `mux` принимается с
+предупреждением и игнорируется, как в Xray-core v26.12.22. ³ `aes-128-gcm`, `aes-256-gcm`,
 `chacha20-poly1305` и `xchacha20-poly1305` с алиасами Xray; потоковых шифров
 и `none` нет.
 
@@ -85,7 +85,7 @@ HTTP `CONNECT`, TUN через API пакетов или файловый дес
 проверками `observatory`, DoT/DoH/DoQ, fake IP и горячая замена политики
 маршрутизации.
 
-**Дополнительно:** uTLS-подобные ClientHello, VLESS-шифрование
+**Дополнительные возможности безопасности:** uTLS-подобные ClientHello, VLESS-шифрование
 (ML-KEM-768/X25519), фрагментация ClientHello, UDP-шум и port hopping для
 Hysteria 2 и XHTTP over HTTP/3.
 
@@ -240,11 +240,11 @@ macOS 27.2.1), медиана пяти прогонов на localhost, памя
 | Idle RSS, МиБ | **5.2** | 27.9 | 30.8 |
 | 1000 idle SOCKS-потоков, МиБ | **17.4** | 79.1 | 76.0 |
 | RSS с реальной geodata, МиБ | **8.9** | 34.5 | не поддерживается |
-| VLESS + REALITY + Vision, Гбит/с ↑ | **17.5** | 16.1 | — |
+| VLESS + REALITY + Vision (bulk), Гбит/с ↑ | **17.5** | 16.1 | — |
 | VLESS + REALITY + Vision CPU, мс/ГиБ | **470** | 640 | — |
 | UDP round trip, мкс | **28** | 40 | 29 |
-| TCP bulk через SOCKS, Гбит/с ↑ | 71.6 | 57.6 | **78.4** |
-| Переподключение (setup), мкс | 1 203 | **954** | 1 235 |
+| Обычный TCP bulk через SOCKS, Гбит/с ↑ | 71.6 | 57.6 | **78.4** |
+| Переподключение (burst setup), мкс | 1 203 | **954** | 1 235 |
 
 Ссылки на методику и исторические отчёты:
 [benchmarks](docs/benchmarks.md),

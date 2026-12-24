@@ -7,8 +7,12 @@ use std::{
 };
 
 use serde_json::{json, Value};
-use xray_config::tooling::{
-    configuration_contract, configuration_examples, validate_xray_json_with_exclusive_geodata_dirs,
+use xray_config::{
+    tooling::{
+        configuration_contract, configuration_examples,
+        validate_xray_json_with_exclusive_geodata_dirs_and_options,
+    },
+    ParseOptions,
 };
 
 #[path = "../../../tests/support/config_tooling.rs"]
@@ -87,10 +91,18 @@ fn contract_and_examples_are_available_without_startup() {
 
 #[test]
 fn fixture_reports_match_the_linked_parser_over_stdio() {
+    // The compatibility fixture corpus includes removed legacy outbound forms;
+    // pass --legacy-config explicitly. Strict default behavior is covered by
+    // legacy_forms_require_the_explicit_legacy_config_option and the
+    // strict-contract differential script.
     let cwd = Directory::new();
     for case in fixtures::cases() {
         let raw = case["config"].to_string();
-        let expected = validate_xray_json_with_exclusive_geodata_dirs(&raw, &[&cwd.0]);
+        let expected = validate_xray_json_with_exclusive_geodata_dirs_and_options(
+            &raw,
+            &[&cwd.0],
+            ParseOptions::legacy(),
+        );
         assert_eq!(
             expected.valid,
             case["accepted"].as_bool().unwrap(),
@@ -104,6 +116,7 @@ fn fixture_reports_match_the_linked_parser_over_stdio() {
                 "--config",
                 "-",
                 "--json",
+                "--legacy-config",
                 "--geodata-dir",
                 cwd.0.to_str().unwrap(),
             ],
@@ -208,6 +221,14 @@ fn malformed_options_fail_without_reading_stdin() {
         vec!["config", "check", "--config", "-", "--config", "-"],
         vec!["config", "check", "--config", "-", "--json", "--json"],
         vec!["config", "check", "--config", "-", "--geodata-dir"],
+        vec![
+            "config",
+            "check",
+            "--config",
+            "-",
+            "--legacy-config",
+            "--legacy-config",
+        ],
         vec!["config", "contract", "--typo"],
         vec!["config", "example", "unknown"],
     ] {
@@ -216,4 +237,74 @@ fn malformed_options_fail_without_reading_stdin() {
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr).contains("usage:"));
     }
+}
+
+#[test]
+fn legacy_forms_require_the_explicit_legacy_config_option() {
+    let cwd = Directory::new();
+    let raw = json!({
+        "outbounds": [{
+            "protocol": "vless",
+            "settings": {"vnext": [{
+                "address": "example.test",
+                "port": 443,
+                "users": [{
+                    "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+                    "encryption": "none"
+                }]
+            }]},
+            "streamSettings": {
+                "network": "raw",
+                "security": "tls",
+                "tlsSettings": {"serverName": "example.test"}
+            }
+        }]
+    })
+    .to_string();
+    let strict = report(
+        &run(&["config", "check", "--config", "-", "--json"], &raw, &cwd),
+        1,
+    );
+    assert_eq!(strict["valid"], false);
+    assert!(
+        strict["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["message"]
+                .as_str()
+                .unwrap()
+                .contains("The feature VLESS outbound \"settings.vnext\" has been removed")),
+        "{strict}"
+    );
+    let legacy = report(
+        &run(
+            &[
+                "config",
+                "check",
+                "--config",
+                "-",
+                "--json",
+                "--legacy-config",
+            ],
+            &raw,
+            &cwd,
+        ),
+        0,
+    );
+    assert_eq!(legacy["valid"], true, "{legacy}");
+    let output = run(
+        &[
+            "config",
+            "check",
+            "--config",
+            "-",
+            "--legacy-config",
+            "--legacy-config",
+        ],
+        &raw,
+        &cwd,
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("usage:"));
 }

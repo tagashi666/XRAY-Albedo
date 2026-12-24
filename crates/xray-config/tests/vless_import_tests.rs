@@ -7,7 +7,7 @@ const ENCRYPTION_KEY: &str = "lg4KZ0UKj0A31Ub9ujqmFfY18928RLo9VCOqY_6VNkk";
 
 fn import(link: &str) -> Result<Value, ImportError> {
     let profile = import_profile(ProfileFormat::Vless, link, None, &[])?;
-    assert!(xray_config::parse_xray_json(&profile.config_json).is_ok());
+    assert!(xray_config::parse_xray_json_legacy(&profile.config_json).is_ok());
     assert!(!format!("{profile:?}").contains(ID));
     Ok(serde_json::from_str(&profile.config_json).unwrap())
 }
@@ -17,7 +17,7 @@ fn proxy(config: &Value) -> &Value {
 }
 
 fn user(config: &Value) -> &Value {
-    &proxy(config)["settings"]["vnext"][0]["users"][0]
+    &proxy(config)["settings"]
 }
 
 fn stream(config: &Value) -> &Value {
@@ -40,12 +40,11 @@ fn vless_reality_vision_link_imports_with_name_and_flow() {
     let config: Value = serde_json::from_str(&profile.config_json).unwrap();
     let proxy = proxy(&config);
     assert_eq!(proxy["protocol"], "vless");
-    let server = &proxy["settings"]["vnext"][0];
-    assert_eq!(server["address"], "192.0.2.10");
-    assert_eq!(server["port"], 32134);
-    assert_eq!(user(&config)["id"], ID);
-    assert_eq!(user(&config)["encryption"], "none");
-    assert_eq!(user(&config)["flow"], "xtls-rprx-vision");
+    assert_eq!(proxy["settings"]["address"], "192.0.2.10");
+    assert_eq!(proxy["settings"]["port"], 32134);
+    assert_eq!(proxy["settings"]["id"], ID);
+    assert_eq!(proxy["settings"]["encryption"], "none");
+    assert_eq!(proxy["settings"]["flow"], "xtls-rprx-vision");
     let stream = &proxy["streamSettings"];
     assert_eq!(stream["security"], "reality");
     let reality = &stream["realitySettings"];
@@ -54,7 +53,7 @@ fn vless_reality_vision_link_imports_with_name_and_flow() {
     assert_eq!(reality["fingerprint"], "chrome");
     assert_eq!(reality["shortId"], "6a75829e");
     assert_eq!(reality["spiderX"], "/");
-    assert!(xray_config::parse_xray_json(&profile.config_json).is_ok());
+    assert!(xray_config::parse_xray_json_legacy(&profile.config_json).is_ok());
 }
 
 #[test]
@@ -64,10 +63,7 @@ fn vless_link_names_the_profile_after_the_endpoint_without_a_fragment() {
     assert_eq!(profile.name, "[2001:db8::10]:443");
     assert_eq!(profile.server_address, "2001:db8::10");
     let config = import(&link).unwrap();
-    assert_eq!(
-        proxy(&config)["settings"]["vnext"][0]["address"],
-        "2001:db8::10"
-    );
+    assert_eq!(proxy(&config)["settings"]["address"], "2001:db8::10");
     let named = import_profile(ProfileFormat::Vless, &link, Some("Override"), &[]).unwrap();
     assert_eq!(named.name, "Override");
 }
@@ -176,10 +172,10 @@ fn vless_xhttp_h3_imports_with_chrome_parrot_unless_fm_disables_it() {
 #[test]
 fn vless_flow_is_stored_with_the_user() {
     let config = import(&reality_link()).unwrap();
-    assert_eq!(
-        user(&config),
-        &serde_json::json!({"id": ID, "encryption": "none", "flow": "xtls-rprx-vision"})
-    );
+    let settings = &proxy(&config)["settings"];
+    assert_eq!(settings["id"], ID);
+    assert_eq!(settings["encryption"], "none");
+    assert_eq!(settings["flow"], "xtls-rprx-vision");
 }
 
 #[test]

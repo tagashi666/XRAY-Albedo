@@ -19,7 +19,7 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
     time::timeout,
 };
-use xray_config::parse_xray_json;
+use xray_config::parse_xray_json_legacy;
 use xray_core_rs::{Core, TunRuntimeOptions};
 use xray_transport::TransportDialer;
 
@@ -188,7 +188,7 @@ async fn a_phone_dials_the_server_its_dns_servers_name() {
                 "rules": [{"type": "field", "inboundTag": ["dns"], "outboundTag": "proxy"}]
             }
         });
-        let config = parse_xray_json(&config.to_string())
+        let config = parse_xray_json_legacy(&config.to_string())
             .expect("the configuration parses")
             .config;
         let dialer = TransportDialer::system()

@@ -18,7 +18,7 @@ async fn start(inbound: &str, sockopt: &str, dns: &str) -> Core {
                         "streamSettings": {{"sockopt": {sockopt}}}}}]
     }}"#
     );
-    let config = parse_xray_json(&raw)
+    let config = parse_xray_json_legacy(&raw)
         .unwrap_or_else(|error| panic!("{raw} should parse: {:?}", error.diagnostics))
         .config;
     let mut core = Core::new(config).unwrap();

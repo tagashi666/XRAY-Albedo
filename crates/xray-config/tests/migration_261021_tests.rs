@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, OutboundSettings};
+use xray_config::{parse_xray_json_legacy, OutboundSettings};
 
 fn hysteria() -> Value {
     serde_json::from_str(include_str!(
@@ -15,18 +15,18 @@ fn dialer_proxy_matches_legacy_and_rejects_conflicts() {
         "streamSettings":{"sockopt":{"dialerProxy":"exit"}}},
         {"tag":"exit","protocol":"freedom"}
     ]});
-    let parsed = parse_xray_json(&raw.to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&raw.to_string()).unwrap();
     assert!(parsed.diagnostics.is_empty());
     let edge = parsed.config.outbounds[0].proxy_settings.clone();
     assert_eq!(edge.as_ref().unwrap().tag, "exit");
     assert!(edge.as_ref().unwrap().transport_layer);
     raw["outbounds"][0]["proxySettings"] = json!({"tag":"exit","transportLayer":true});
-    assert!(parse_xray_json(&raw.to_string()).is_err());
+    assert!(parse_xray_json_legacy(&raw.to_string()).is_err());
     raw["outbounds"][0]
         .as_object_mut()
         .unwrap()
         .remove("streamSettings");
-    let parsed = parse_xray_json(&raw.to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&raw.to_string()).unwrap();
     assert_eq!(parsed.config.outbounds[0].proxy_settings, edge);
     assert!(parsed
         .diagnostics
@@ -43,7 +43,7 @@ fn null_proxy_settings_is_absent_as_in_xray() {
         "proxySettings":null,"streamSettings":{"sockopt":{"dialerProxy":"exit"}}},
         {"tag":"exit","protocol":"freedom"}
     ]});
-    let parsed = parse_xray_json(&raw.to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&raw.to_string()).unwrap();
     assert!(parsed.diagnostics.is_empty());
     assert_eq!(
         parsed.config.outbounds[0]
@@ -57,7 +57,7 @@ fn null_proxy_settings_is_absent_as_in_xray() {
         .as_object_mut()
         .unwrap()
         .remove("streamSettings");
-    let parsed = parse_xray_json(&raw.to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&raw.to_string()).unwrap();
     assert!(parsed.diagnostics.is_empty());
     assert!(parsed.config.outbounds[0].proxy_settings.is_none());
 }
@@ -68,10 +68,13 @@ fn udp_hop_mask_reads_every_xray_mode_and_remote_ips() {
     let settings = json!({"mode":"intervalRemote,intervalLocal","remotePorts":"443,8443-8444","interval":"10-5"});
     raw["outbounds"][0]["streamSettings"]["finalmask"]["udp"] =
         json!([{"type":"UDPHOP","settings":settings}]);
-    let parsed = parse_xray_json(&raw.to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&raw.to_string()).unwrap();
     assert!(parsed.diagnostics.is_empty());
     let hop = |raw: &Value| {
-        parse_xray_json(&raw.to_string()).unwrap().config.outbounds[0]
+        parse_xray_json_legacy(&raw.to_string())
+            .unwrap()
+            .config
+            .outbounds[0]
             .stream
             .quic_params
             .clone()
@@ -141,11 +144,14 @@ fn udp_hop_mask_reads_every_xray_mode_and_remote_ips() {
     ] {
         let mut invalid = raw.clone();
         invalid["outbounds"][0]["streamSettings"]["finalmask"]["udp"][0]["settings"][key] = bad;
-        assert!(parse_xray_json(&invalid.to_string()).is_err(), "{key}");
+        assert!(
+            parse_xray_json_legacy(&invalid.to_string()).is_err(),
+            "{key}"
+        );
     }
     raw["outbounds"][0]["streamSettings"]["finalmask"]["quicParams"]["udpHop"] =
         json!({"ports":443});
-    assert!(parse_xray_json(&raw.to_string()).is_err());
+    assert!(parse_xray_json_legacy(&raw.to_string()).is_err());
 }
 
 fn xhttp(alpn: Value, finalmask: Value) -> Value {
@@ -163,7 +169,7 @@ fn udp_hop_mask_hops_xhttp_over_h3_like_hysteria() {
         "remotePorts":"20000-20002","interval":"5-10"}});
     let parrot = json!({"disableChromeParrot":true});
     let raw = xhttp(json!(["h3"]), json!({"udp":[mask],"quicParams":parrot}));
-    let parsed = parse_xray_json(&raw.to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&raw.to_string()).unwrap();
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let hop = &parsed.config.outbounds[0]
         .stream
@@ -176,7 +182,7 @@ fn udp_hop_mask_hops_xhttp_over_h3_like_hysteria() {
     // Without exact h3 ALPN XHTTP runs over TCP, where there is nothing to hop.
     for alpn in [json!(["h2"]), json!(["h3", "h2"])] {
         let raw = xhttp(alpn.clone(), json!({"udp":[mask]}));
-        assert!(parse_xray_json(&raw.to_string()).is_err(), "{alpn}");
+        assert!(parse_xray_json_legacy(&raw.to_string()).is_err(), "{alpn}");
     }
 }
 
@@ -190,7 +196,7 @@ fn udp_hop_mask_is_last_as_xray_dials_it() {
     let with = |udp: Value| {
         let mut raw = hysteria();
         raw["outbounds"][0]["streamSettings"]["finalmask"] = json!({"udp":udp,"quicParams":parrot});
-        parse_xray_json(&raw.to_string())
+        parse_xray_json_legacy(&raw.to_string())
     };
     for udp in [
         json!([hop]),
@@ -224,7 +230,7 @@ fn udp_hop_mask_is_last_as_xray_dials_it() {
 #[test]
 fn legacy_udp_hop_hint_points_only_quic_carriers_at_the_udphop_mask() {
     let hint = |raw: &Value| -> String {
-        let parsed = parse_xray_json(&raw.to_string()).unwrap();
+        let parsed = parse_xray_json_legacy(&raw.to_string()).unwrap();
         let [message] = parsed
             .diagnostics
             .into_iter()
@@ -259,7 +265,7 @@ fn chrome_parrot_needs_no_acknowledgement_and_transport_switches_parse_as_go_boo
         .as_object_mut()
         .unwrap()
         .remove("finalmask");
-    let parsed = parse_xray_json(&raw.to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&raw.to_string()).unwrap();
     assert!(
         !parsed
             .diagnostics
@@ -277,7 +283,10 @@ fn chrome_parrot_needs_no_acknowledgement_and_transport_switches_parse_as_go_boo
     ] {
         let mut invalid = hysteria();
         invalid["outbounds"][0]["streamSettings"]["finalmask"]["quicParams"][key] = json!("true");
-        assert!(parse_xray_json(&invalid.to_string()).is_err(), "{key}");
+        assert!(
+            parse_xray_json_legacy(&invalid.to_string()).is_err(),
+            "{key}"
+        );
         for (value, expected) in [
             (Value::Null, false),
             (json!(false), false),
@@ -286,7 +295,7 @@ fn chrome_parrot_needs_no_acknowledgement_and_transport_switches_parse_as_go_boo
             let mut raw = hysteria();
             raw["outbounds"][0]["streamSettings"]["finalmask"]["quicParams"][key] = value;
             let parsed =
-                parse_xray_json(&raw.to_string()).unwrap_or_else(|e| panic!("{key}: {e:?}"));
+                parse_xray_json_legacy(&raw.to_string()).unwrap_or_else(|e| panic!("{key}: {e:?}"));
             let quic = parsed.config.outbounds[0]
                 .stream
                 .quic_params
@@ -316,13 +325,13 @@ fn wireguard_remote_dns_defaults_literals_and_legacy_diagnostic() {
     ] {
         let mut raw = raw.clone();
         raw["outbounds"][0]["settings"]["remoteDNS"] = value;
-        let parsed = parse_xray_json(&raw.to_string()).unwrap();
+        let parsed = parse_xray_json_legacy(&raw.to_string()).unwrap();
         let OutboundSettings::Wireguard(settings) = &parsed.config.outbounds[0].settings else {
             panic!()
         };
         assert_eq!(settings.remote_dns.len(), count);
         raw["outbounds"][0]["settings"]["domainStrategy"] = json!("ForceIPv4");
-        assert!(parse_xray_json(&raw.to_string())
+        assert!(parse_xray_json_legacy(&raw.to_string())
             .unwrap()
             .diagnostics
             .iter()
@@ -337,7 +346,7 @@ fn wireguard_remote_dns_defaults_literals_and_legacy_diagnostic() {
     ] {
         let mut raw = raw.clone();
         raw["outbounds"][0]["settings"]["remoteDNS"] = bad;
-        assert!(parse_xray_json(&raw.to_string()).is_err());
+        assert!(parse_xray_json_legacy(&raw.to_string()).is_err());
     }
 }
 
@@ -349,7 +358,10 @@ fn legacy_udp_hop_hops_both_ways_and_only_with_ports() {
         let mut raw = hysteria();
         raw["outbounds"][0]["streamSettings"]["finalmask"]["quicParams"] =
             json!({"udpHop": udp_hop, "disableChromeParrot": true});
-        let hop = parse_xray_json(&raw.to_string()).unwrap().config.outbounds[0]
+        let hop = parse_xray_json_legacy(&raw.to_string())
+            .unwrap()
+            .config
+            .outbounds[0]
             .stream
             .quic_params
             .clone()

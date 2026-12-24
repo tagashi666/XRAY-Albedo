@@ -52,7 +52,7 @@ async fn start_core_with_handshake(
         "outbounds": [waiting.outbound(listener.local_addr().unwrap().port())],
         "policy": {"levels": {"0": {"handshake": handshake_secs}}}
     });
-    let config = parse_xray_json(&profile.to_string()).unwrap().config;
+    let config = parse_xray_json_legacy(&profile.to_string()).unwrap().config;
     let mut core = Core::new(config).unwrap();
     core.start().await.unwrap();
     (core, listener)

@@ -187,11 +187,13 @@ async fn realm_introduces_xhttp_h3_to_xray() {
         "network":"xhttp","security":"tls",
         "tlsSettings":{"serverName":"example.com","alpn":["h3"]},
         "finalmask":{"udp":[realm(&rendezvous, name, stun, json!({}))]}}}]});
-    config.outbounds[0].stream.udp_realm =
-        parse_xray_json(&raw.to_string()).unwrap().config.outbounds[0]
-            .stream
-            .udp_realm
-            .clone();
+    config.outbounds[0].stream.udp_realm = parse_xray_json_legacy(&raw.to_string())
+        .unwrap()
+        .config
+        .outbounds[0]
+        .stream
+        .udp_realm
+        .clone();
     timeout(
         Duration::from_secs(120),
         run_local_xray_xhttp_interop_scenario(xray, config, XhttpMode::StreamOne),

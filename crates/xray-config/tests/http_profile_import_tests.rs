@@ -4,7 +4,7 @@ use xray_config::profile_import::{import_profile, import_request, ImportError, P
 fn config(text: &str) -> Value {
     let profile = import_profile(ProfileFormat::Http, text, None, &[]).unwrap();
     assert_eq!(profile.format, ProfileFormat::Http);
-    assert!(xray_config::parse_xray_json(&profile.config_json)
+    assert!(xray_config::parse_xray_json_legacy(&profile.config_json)
         .unwrap()
         .diagnostics
         .is_empty());

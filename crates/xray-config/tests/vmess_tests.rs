@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, OutboundSettings};
+use xray_config::{parse_xray_json_legacy, OutboundSettings};
 
 const ID: &str = "00112233-4455-6677-8899-aabbccddeeff";
 fn profile(settings: Value) -> Value {
@@ -17,8 +17,8 @@ fn server() -> Value {
 
 #[test]
 fn flattened_and_legacy_vmess_preserve_options_level_and_redact_uuid() {
-    let flat = parse_xray_json(&profile(server()).to_string()).unwrap();
-    let legacy = parse_xray_json(
+    let flat = parse_xray_json_legacy(&profile(server()).to_string()).unwrap();
+    let legacy = parse_xray_json_legacy(
         &profile(json!({"vnext":[{"address":"example.test","port":443,"users":[user()]}]}))
             .to_string(),
     )
@@ -55,7 +55,7 @@ fn vmess_security_and_alter_id_follow_xray_core() {
             let mut settings = server();
             settings["security"] = security.clone();
             settings["alterId"] = alter_id.clone();
-            let parsed = parse_xray_json(&profile(settings).to_string())
+            let parsed = parse_xray_json_legacy(&profile(settings).to_string())
                 .unwrap_or_else(|error| panic!("{security} {alter_id}: {error:?}"));
             let OutboundSettings::Vmess(vmess) = &parsed.config.outbounds[0].settings else {
                 panic!("VMess")
@@ -106,7 +106,7 @@ fn malformed_vmess_credentials_and_legacy_authentication_fail_closed() {
         cases.push(settings);
     }
     for settings in cases {
-        let error = parse_xray_json(&profile(settings).to_string()).unwrap_err();
+        let error = parse_xray_json_legacy(&profile(settings).to_string()).unwrap_err();
         let diagnostic = format!("{error:?}");
         assert!(!diagnostic.contains(ID) && !diagnostic.contains("synthetic-secret"));
     }

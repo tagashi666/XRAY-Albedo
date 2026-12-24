@@ -15,7 +15,7 @@ use tokio::time::Instant;
 
 use super::names;
 use super::params::Params;
-use super::slots::{make_ring, Ring, SlotStore};
+use super::slots::{make_lazy_ring, Ring, SlotProtocolStore};
 use super::storage::Storage;
 
 /// `spareCount`.
@@ -30,7 +30,7 @@ const SPARE_DEADLINE: Duration = Duration::from_secs(30);
 /// A ring made ahead of time, with the storage of its session.
 pub(crate) struct Spare {
     pub storage: Arc<dyn Storage>,
-    pub slots: Arc<dyn SlotStore>,
+    pub slots: Arc<dyn SlotProtocolStore>,
     pub session: String,
     pub ring: Ring,
     made: Instant,
@@ -41,7 +41,7 @@ pub(crate) struct Spare {
 pub(crate) type OpenStorage = Arc<
     dyn Fn() -> futures_util::future::BoxFuture<
             'static,
-            Option<(Arc<dyn Storage>, Arc<dyn SlotStore>)>,
+            Option<(Arc<dyn Storage>, Arc<dyn SlotProtocolStore>)>,
         > + Send
         + Sync,
 >;
@@ -148,7 +148,7 @@ impl Drop for SpareBox {
 impl Spare {
     pub(crate) fn new(
         storage: Arc<dyn Storage>,
-        slots: Arc<dyn SlotStore>,
+        slots: Arc<dyn SlotProtocolStore>,
         session: String,
         ring: Ring,
     ) -> Self {
@@ -200,7 +200,8 @@ async fn top_up(weak: &Weak<SpareBox>, open: &OpenStorage, params: &Params) -> b
             return false;
         };
         let session = names::new_session_id();
-        let made = tokio::time::timeout(SPARE_DEADLINE, make_ring(&slots, &session, params)).await;
+        let made =
+            tokio::time::timeout(SPARE_DEADLINE, make_lazy_ring(&slots, &session, params)).await;
         let ring = match made {
             Ok(Ok(ring)) => ring,
             _ => {
@@ -309,7 +310,7 @@ mod tests {
             Arc::new(move || {
                 opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let storage = Arc::clone(&deletes) as Arc<dyn Storage>;
-                let slots: Arc<dyn SlotStore> = Arc::new(MemorySlots::default());
+                let slots: Arc<dyn SlotProtocolStore> = Arc::new(MemorySlots::default());
                 Box::pin(async move { Some((storage, slots)) })
             })
         };

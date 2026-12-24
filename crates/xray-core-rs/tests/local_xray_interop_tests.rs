@@ -12,11 +12,12 @@ use rcgen::{generate_simple_self_signed, CertifiedKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout, Duration, Instant};
+use xray_config::parse_xray_json_legacy as parse_xray_json;
 use xray_config::{
-    parse_xray_json, CoreConfig, GrpcSettings, HttpUpgradeSettings, InboundConfig, InboundProtocol,
-    Network, OutboundConfig, OutboundSettings, RealitySettings, RealityShortId, RoutingBalancer,
-    RoutingBalancerStrategy, RoutingConfig, RoutingRule, RoutingRuleTarget, SocksInboundSettings,
-    StreamSecurity, StreamSettings, StreamTransport, TargetAddr, TlsSettings,
+    parse_xray_json_legacy, CoreConfig, GrpcSettings, HttpUpgradeSettings, InboundConfig,
+    InboundProtocol, Network, OutboundConfig, OutboundSettings, RealitySettings, RealityShortId,
+    RoutingBalancer, RoutingBalancerStrategy, RoutingConfig, RoutingRule, RoutingRuleTarget,
+    SocksInboundSettings, StreamSecurity, StreamSettings, StreamTransport, TargetAddr, TlsSettings,
     VlessOutboundSettings, VlessUser, WebSocketSettings, XhttpMode, XhttpSettings,
     XhttpUplinkDataPlacement, XhttpXmuxSettings,
 };
@@ -445,7 +446,7 @@ async fn run_local_xray_two_hop_proxy_chain_interop() {
         {"tag":"entry","protocol":"freedom","streamSettings":{"sockopt":{"dialerProxy":"middle"}}},
         middle, peer("exit", exit_server.addr)
     ]});
-    config.outbounds = parse_xray_json(&chain.to_string())
+    config.outbounds = parse_xray_json_legacy(&chain.to_string())
         .expect("v26.10.21 dialerProxy chain")
         .config
         .outbounds;
@@ -3098,7 +3099,7 @@ async fn rust_socks_client_reaches_target_through_remote_xhttp_profile() {
     const PROBE_PORT_ENV: &str = "XRAY_REMOTE_XHTTP_PROBE_PORT";
     const HOLD_TOKEN_ENV: &str = "XRAY_REMOTE_XHTTP_HOLD_TOKEN_FILE";
     let raw = read_owner_only_text_from_env(CONFIG_ENV);
-    let mut config = parse_xray_json(&raw)
+    let mut config = parse_xray_json_legacy(&raw)
         .unwrap_or_else(|error| panic!("parse {CONFIG_ENV}: {error}"))
         .config;
     let inbound = config
@@ -3359,11 +3360,13 @@ async fn run_local_xray_xhttp_interop_with(
     }
     if noise {
         let raw = serde_json::json!({"outbounds":[{"protocol":"freedom","streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"serverName":"example.com","alpn":["h3"]},"finalmask":{"udp":[{"type":"noise","settings":{"noise":[{"type":"str","packet":"synthetic","delay":2},{"rand":"16-24","delay":1},{"type":"exp","packet":"<b 16 fe ff><t><c><rc 3-5><rd 2><n><r 4-8>","delay":1}]}}]}}}]});
-        rust_config.outbounds[0].stream.udp_noise =
-            parse_xray_json(&raw.to_string()).unwrap().config.outbounds[0]
-                .stream
-                .udp_noise
-                .clone();
+        rust_config.outbounds[0].stream.udp_noise = parse_xray_json_legacy(&raw.to_string())
+            .unwrap()
+            .config
+            .outbounds[0]
+            .stream
+            .udp_noise
+            .clone();
     }
     if case.security == XhttpInteropSecurity::H2Reality {
         // The first REALITY contact may wait for the cover-origin detector.
@@ -4215,7 +4218,7 @@ async fn run_fragmented_xray_interop(reality: bool, legacy: bool, vision: bool) 
         outbounds.push(json!({"protocol":"freedom","tag":"fragment","settings":{"fragment":{"packets":"tlshello","length":11,"interval":1,"maxSplit":24}}}));
     }
     let raw = json!({"inbounds":[{"tag":"socks-in","listen":"127.0.0.1","port":0,"protocol":"socks","settings":{"auth":"noauth"}}],"outbounds":outbounds});
-    let config = parse_xray_json(&raw.to_string()).unwrap().config;
+    let config = parse_xray_json_legacy(&raw.to_string()).unwrap().config;
     let dialer = (!reality).then(|| rust_tls_core_config_and_dialer(&xray, flow).1);
     if vision {
         run_inner_tls_interop_scenario(xray, config, dialer).await;
@@ -4323,7 +4326,7 @@ async fn run_cut_writes_interop(
         "outbounds":[{"protocol":"vless","tag":"proxy","settings":{"vnext":[{"address":"127.0.0.1","port":relay.port(),
             "users":[{"id":TEST_UUID,"encryption":"none"}]}]},"streamSettings":stream}]
     });
-    let config = parse_xray_json(&raw.to_string()).unwrap().config;
+    let config = parse_xray_json_legacy(&raw.to_string()).unwrap().config;
     let mut core = if tls {
         Core::with_runtime_dependencies(
             config,
@@ -4504,7 +4507,7 @@ async fn udp_hop_xhttp_h3_keeps_a_flow_across_hops_to_xray() {
             "network":"xhttp","security":"tls","tlsSettings":{"serverName":"example.com","alpn":["h3"]},
             "finalmask":{"udp":[{"type":"udphop","settings":{"mode":"intervalLocal,intervalRemote",
                 "remotePorts":ports,"interval":"5-5"}}],"quicParams":{"disableChromeParrot":true}}}}]});
-        rust_config.outbounds[0].stream.quic_params = parse_xray_json(&raw.to_string())
+        rust_config.outbounds[0].stream.quic_params = parse_xray_json_legacy(&raw.to_string())
             .unwrap()
             .config
             .outbounds[0]
@@ -4672,7 +4675,7 @@ async fn xhttp_h3_bbr_profiles_interop() {
             let raw = serde_json::json!({"outbounds":[{"protocol":"freedom","streamSettings":{
                 "network":"xhttp","security":"tls","tlsSettings":{"serverName":"example.com","alpn":["h3"]},
                 "finalmask":{"quicParams":quic_params}}}]});
-            rust_config.outbounds[0].stream.quic_params = parse_xray_json(&raw.to_string())
+            rust_config.outbounds[0].stream.quic_params = parse_xray_json_legacy(&raw.to_string())
                 .unwrap()
                 .config
                 .outbounds[0]
@@ -4759,7 +4762,7 @@ async fn xhttp_h3_chrome_parrot_interop() {
                 let raw = serde_json::json!({"outbounds":[{"protocol":"freedom","streamSettings":{
                     "network":"xhttp","security":"tls","tlsSettings":{"serverName":"example.com","alpn":["h3"]},
                     "finalmask":{"quicParams":quic}}}]});
-                rust_config.outbounds[0].stream.quic_params = parse_xray_json(&raw.to_string())
+                rust_config.outbounds[0].stream.quic_params = parse_xray_json_legacy(&raw.to_string())
                     .unwrap()
                     .config
                     .outbounds[0]
@@ -4918,7 +4921,10 @@ async fn header_custom_udp_xhttp_h3_modes_and_noise_order() {
                 "network":"xhttp","security":"tls",
                 "tlsSettings":{"serverName":"example.com","alpn":["h3"]},
                 "finalmask":{"udp":masks}}}]});
-            let parsed = parse_xray_json(&raw.to_string()).unwrap().config.outbounds[0]
+            let parsed = parse_xray_json_legacy(&raw.to_string())
+                .unwrap()
+                .config
+                .outbounds[0]
                 .stream
                 .clone();
             config.outbounds[0].stream.udp_header_custom = parsed.udp_header_custom;

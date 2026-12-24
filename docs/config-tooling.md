@@ -34,6 +34,22 @@ geodata files are read on demand when the configuration references them.
 Runtime environment variables such as `XRAY_TUN_FD` and `XRAY_TUN_PROFILE` do
 not affect a parser check.
 
+Validation is **strict by default** against the frozen Xray-core v26.12.22
+contract: removed legacy fields (`VLESS`/`VMess` `settings.vnext`,
+`Trojan`/`HTTP`/`SOCKS` `settings.servers`, outbound `proxySettings`) fail with
+the reference removed-feature diagnostic. Shadowsocks `settings.servers` is
+always rejected, including under legacy opt-in. Pass `--legacy-config`
+explicitly to accept the supported removed forms for old profiles; the same
+choice is available to embedders through `ParseOptions::legacy()` or
+`validate_xray_json*_and_options`. Without that option, legacy profiles fail:
+
+```sh
+xray-rust config check --config old-profile.json --json
+# exit 1 with the removed-feature diagnostic
+xray-rust config check --config old-profile.json --json --legacy-config
+# explicit legacy opt-in for supported removed forms
+```
+
 Resource lookup defaults match `run`: the config directory, working directory,
 then executable directory, with duplicates removed. Stdin has no config
 directory. To isolate validation from ambient databases, supply one or more
@@ -120,7 +136,9 @@ from the stable C ABI.
 
 Rust integrations can call `xray_config::tooling::configuration_contract()` and
 `validate_xray_json`, `validate_xray_json_with_geodata_dirs`, or
-`validate_xray_json_with_exclusive_geodata_dirs`. An empty exclusive directory
+`validate_xray_json_with_exclusive_geodata_dirs` for strict validation. The
+`*_and_options` variants take `ParseOptions` (`ParseOptions::strict()` by
+default, `ParseOptions::legacy()` explicit opt-in). An empty exclusive directory
 list disables geodata search. These APIs return diagnostics and dispose of the
 parsed model without exposing it in a report.
 
@@ -135,8 +153,13 @@ minor version, capability bits or Swift/Kotlin projection.
 
 Ordinary CI runs the contract snapshot guard, shared accepted/rejected fixtures,
 an unknown-key mutation at every registered grammar node, existing VLESS/XHTTP
-oracle fixtures, and process-level CLI tests including geodata isolation and
-exit codes. It publishes the validated contract and this guide as an artifact;
+oracle fixtures, process-level CLI tests including geodata isolation and exit
+codes, and `scripts/check-strict-config-parity.sh` which builds the pinned
+Xray-core v26.12.22 and `xray-rust` binaries, compares every strict-contract
+fixture against live `xray run -test`, and runs the same fixture through
+`xray-rust config check` with and without explicit `--legacy-config`. Its
+differential log prints per-fixture strict matches and the legacy opt-in
+transition (`rust-default=error rust-legacy-opt-in=ok`). It publishes the validated contract and this guide as an artifact;
 both also ship in source archives. Reproduce the focused checks with:
 
 ```sh

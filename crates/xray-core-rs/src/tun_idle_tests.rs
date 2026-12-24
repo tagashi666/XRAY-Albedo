@@ -34,7 +34,7 @@ const TCP_ACK: u8 = 0x10;
 async fn started_core(outbound: &str) -> crate::Core {
     let raw =
         format!(r#"{{"inbounds":[{{"tag":"tun-in","protocol":"tun"}}],"outbounds":[{outbound}]}}"#);
-    let config = xray_config::parse_xray_json(&raw)
+    let config = xray_config::parse_xray_json_legacy(&raw)
         .expect("TUN config parses")
         .config;
     let mut core = crate::Core::new(config).expect("core builds");
@@ -71,7 +71,7 @@ async fn core_dialing(
     let raw = format!(
         r#"{{{extra}"inbounds":[{{"tag":"tun-in","protocol":"tun"}}],"outbounds":[{{"protocol":"freedom","tag":"direct"}}]}}"#
     );
-    let config = xray_config::parse_xray_json(&raw)
+    let config = xray_config::parse_xray_json_legacy(&raw)
         .expect("TUN config parses")
         .config;
     let dialer = TransportDialer::system()
@@ -549,7 +549,7 @@ fn dns_query(id: u16, name: &str) -> Vec<u8> {
 /// back for it, and forgetting it is not worth waking the loop.
 #[tokio::test(start_paused = true)]
 async fn kept_dns_route_choice_sets_no_timer() {
-    let config = xray_config::parse_xray_json(
+    let config = xray_config::parse_xray_json_legacy(
         r#"{
         "inbounds":[{"tag":"tun-in","protocol":"tun"}],
         "outbounds":[

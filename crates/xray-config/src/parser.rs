@@ -292,8 +292,40 @@ pub struct ConfigParseError {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParseOptions {
+    /// Accept nested legacy outbound forms removed by Xray-core v26.12.22:
+    /// VLESS/VMess `settings.vnext`, Trojan/SOCKS/HTTP
+    /// `settings.servers`, and outbound `proxySettings`.
+    ///
+    /// Off by default so the parser rejects the same removed forms as the
+    /// frozen Xray-core v26.12.22 reference.
+    pub legacy_config: bool,
+}
+
+impl ParseOptions {
+    pub const fn strict() -> Self {
+        Self {
+            legacy_config: false,
+        }
+    }
+
+    pub const fn legacy() -> Self {
+        Self {
+            legacy_config: true,
+        }
+    }
+}
+
 pub fn parse_xray_json(raw: &str) -> Result<ParsedConfig, ConfigParseError> {
-    parse_xray_json_with_loader(raw, GeodataLoader::default())
+    parse_xray_json_with_options(raw, ParseOptions::default())
+}
+
+pub fn parse_xray_json_with_options(
+    raw: &str,
+    options: ParseOptions,
+) -> Result<ParsedConfig, ConfigParseError> {
+    parse_xray_json_with_loader(raw, GeodataLoader::default(), options)
 }
 
 pub fn parse_xray_json_with_geodata_dir<P: AsRef<Path>>(
@@ -307,9 +339,18 @@ pub fn parse_xray_json_with_geodata_dirs<P: AsRef<Path>>(
     raw: &str,
     dirs: &[P],
 ) -> Result<ParsedConfig, ConfigParseError> {
+    parse_xray_json_with_geodata_dirs_and_options(raw, dirs, ParseOptions::default())
+}
+
+pub fn parse_xray_json_with_geodata_dirs_and_options<P: AsRef<Path>>(
+    raw: &str,
+    dirs: &[P],
+    options: ParseOptions,
+) -> Result<ParsedConfig, ConfigParseError> {
     parse_xray_json_with_loader(
         raw,
         GeodataLoader::from_dirs(geodata_dirs_with_defaults(dirs)),
+        options,
     )
 }
 
@@ -317,7 +358,54 @@ pub fn parse_xray_json_with_exclusive_geodata_dirs<P: AsRef<Path>>(
     raw: &str,
     dirs: &[P],
 ) -> Result<ParsedConfig, ConfigParseError> {
-    parse_xray_json_with_loader(raw, GeodataLoader::from_dirs(configured_geodata_dirs(dirs)))
+    parse_xray_json_with_exclusive_geodata_dirs_and_options(raw, dirs, ParseOptions::default())
+}
+
+pub fn parse_xray_json_with_exclusive_geodata_dirs_and_options<P: AsRef<Path>>(
+    raw: &str,
+    dirs: &[P],
+    options: ParseOptions,
+) -> Result<ParsedConfig, ConfigParseError> {
+    parse_xray_json_with_loader(
+        raw,
+        GeodataLoader::from_dirs(configured_geodata_dirs(dirs)),
+        options,
+    )
+}
+
+/// Compatibility entry point for configurations that predate Xray-core
+/// v26.12.22. Prefer `parse_xray_json` unless legacy configuration support is
+/// explicitly requested.
+pub fn parse_xray_json_legacy(raw: &str) -> Result<ParsedConfig, ConfigParseError> {
+    parse_xray_json_with_options(raw, ParseOptions::legacy())
+}
+
+/// Compatibility variant of `parse_xray_json_with_geodata_dir`.
+pub fn parse_xray_json_legacy_with_geodata_dir<P: AsRef<Path>>(
+    raw: &str,
+    dir: P,
+) -> Result<ParsedConfig, ConfigParseError> {
+    parse_xray_json_legacy_with_geodata_dirs(raw, &[dir])
+}
+
+/// Compatibility variant of `parse_xray_json_with_geodata_dirs`.
+pub fn parse_xray_json_legacy_with_geodata_dirs<P: AsRef<Path>>(
+    raw: &str,
+    geodata_dirs: &[P],
+) -> Result<ParsedConfig, ConfigParseError> {
+    parse_xray_json_with_geodata_dirs_and_options(raw, geodata_dirs, ParseOptions::legacy())
+}
+
+/// Compatibility variant of `parse_xray_json_with_exclusive_geodata_dirs`.
+pub fn parse_xray_json_legacy_with_exclusive_geodata_dirs<P: AsRef<Path>>(
+    raw: &str,
+    geodata_dirs: &[P],
+) -> Result<ParsedConfig, ConfigParseError> {
+    parse_xray_json_with_exclusive_geodata_dirs_and_options(
+        raw,
+        geodata_dirs,
+        ParseOptions::legacy(),
+    )
 }
 
 fn configured_geodata_dirs<P: AsRef<Path>>(dirs: &[P]) -> Vec<PathBuf> {
@@ -339,13 +427,34 @@ fn geodata_dirs_with_defaults<P: AsRef<Path>>(dirs: &[P]) -> Vec<PathBuf> {
 fn parse_xray_json_with_loader(
     raw: &str,
     geodata_loader: GeodataLoader,
+    options: ParseOptions,
 ) -> Result<ParsedConfig, ConfigParseError> {
-    parse_xray_json_with_loader_and_limits(raw, geodata_loader, DEFAULT_MATCHER_BUDGET_LIMITS)
+    parse_xray_json_with_loader_and_options(
+        raw,
+        geodata_loader,
+        options,
+        DEFAULT_MATCHER_BUDGET_LIMITS,
+    )
 }
 
+#[cfg(test)]
 fn parse_xray_json_with_loader_and_limits(
     raw: &str,
     geodata_loader: GeodataLoader,
+    matcher_budget_limits: MatcherBudgetLimits,
+) -> Result<ParsedConfig, ConfigParseError> {
+    parse_xray_json_with_loader_and_options(
+        raw,
+        geodata_loader,
+        ParseOptions::default(),
+        matcher_budget_limits,
+    )
+}
+
+fn parse_xray_json_with_loader_and_options(
+    raw: &str,
+    geodata_loader: GeodataLoader,
+    options: ParseOptions,
     matcher_budget_limits: MatcherBudgetLimits,
 ) -> Result<ParsedConfig, ConfigParseError> {
     // Xray-core strips comments from every local configuration before
@@ -364,6 +473,7 @@ fn parse_xray_json_with_loader_and_limits(
         matcher_budget: MatcherBudget::new(matcher_budget_limits),
         selector_budget: SelectorBudget::default(),
         parsing_xhttp_download: false,
+        legacy_config: options.legacy_config,
     };
     let config = parser.parse_config();
 
@@ -390,6 +500,7 @@ struct Parser<'a> {
     matcher_budget: MatcherBudget,
     selector_budget: SelectorBudget,
     parsing_xhttp_download: bool,
+    legacy_config: bool,
 }
 
 impl Parser<'_> {
@@ -1586,6 +1697,13 @@ impl Parser<'_> {
             .filter(|s| !s.is_empty());
         // Xray decodes JSON null into a nil *json.RawMessage, i.e. an absent field.
         let proxy = outbound.get("proxySettings").filter(|v| !v.is_null());
+        if !self.legacy_config && proxy.is_some() {
+            self.error(
+                format!("$.outbounds[{index}].proxySettings"),
+                "The feature outbound \"proxySettings\" has been removed and migrated to \"streamSettings.sockopt.dialerProxy\". Please update your config(s) according to release note and documentation.",
+            );
+            return None;
+        }
         if let Some(tag) = dialer {
             if proxy.is_some() {
                 self.error(
@@ -3353,6 +3471,7 @@ mod tests {
             matcher_budget: MatcherBudget::new(DEFAULT_MATCHER_BUDGET_LIMITS),
             selector_budget: SelectorBudget::default(),
             parsing_xhttp_download: false,
+            legacy_config: false,
         };
         let spec = format!("test{}", "@AdS".repeat(MAX_CONFIG_GEODATA_ATTR_FILTERS + 1));
 
@@ -3374,6 +3493,7 @@ mod tests {
             matcher_budget: MatcherBudget::new(DEFAULT_MATCHER_BUDGET_LIMITS),
             selector_budget: SelectorBudget::default(),
             parsing_xhttp_download: false,
+            legacy_config: false,
         };
         let attrs = (0..=MAX_CONFIG_GEODATA_ATTR_FILTERS)
             .map(|index| format!("attr{index}"))

@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use xray_config::{
-    parse_xray_json, HttpOutboundSettings, OutboundProtocol, OutboundSettings, StreamSecurity,
-    StreamTransport, TargetAddr,
+    parse_xray_json_legacy, HttpOutboundSettings, OutboundProtocol, OutboundSettings,
+    StreamSecurity, StreamTransport, TargetAddr,
 };
 use xray_proxy::outbound::HttpAccount;
 
@@ -21,7 +21,7 @@ fn legacy() -> Value {
 }
 
 fn settings(raw: &Value) -> HttpOutboundSettings {
-    let parsed = parse_xray_json(&raw.to_string()).expect("http outbound parses");
+    let parsed = parse_xray_json_legacy(&raw.to_string()).expect("http outbound parses");
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let outbound = &parsed.config.outbounds[0];
     assert_eq!(outbound.settings.protocol(), OutboundProtocol::Http);
@@ -33,7 +33,7 @@ fn settings(raw: &Value) -> HttpOutboundSettings {
 
 /// Asserts that parsing fails with an error at `path` and never echoes a credential.
 fn rejects_at(raw: &Value, path: &str) {
-    let error = parse_xray_json(&raw.to_string()).unwrap_err();
+    let error = parse_xray_json_legacy(&raw.to_string()).unwrap_err();
     let rendered = format!("{error:?}");
     assert!(
         error
@@ -301,7 +301,8 @@ fn stream_settings_accept_every_transport_and_its_security() {
         raw
     };
     let stream_of = |stream: Value| {
-        let parsed = parse_xray_json(&with_stream(stream).to_string()).expect("HTTP stream parses");
+        let parsed =
+            parse_xray_json_legacy(&with_stream(stream).to_string()).expect("HTTP stream parses");
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         parsed.config.outbounds[0].stream.clone()
     };
@@ -440,7 +441,7 @@ fn root_mux_is_ignored_and_chaining_is_accepted() {
     let mut raw = profile(flat());
     for mux in [json!({"enabled": true}), json!(42), json!(null)] {
         raw["outbounds"][0]["mux"] = mux;
-        let parsed = parse_xray_json(&raw.to_string()).expect("root mux is ignored");
+        let parsed = parse_xray_json_legacy(&raw.to_string()).expect("root mux is ignored");
         assert!(parsed.config.outbounds[0].mux.is_none());
         assert!(parsed
             .diagnostics
@@ -453,7 +454,7 @@ fn root_mux_is_ignored_and_chaining_is_accepted() {
             "proxySettings":{"tag":"exit","transportLayer":true}},
         {"tag":"exit","protocol":"socks","settings":{"address":"192.0.2.10","port":1080}}
     ]});
-    let parsed = parse_xray_json(&chained.to_string()).expect("chained HTTP parses");
+    let parsed = parse_xray_json_legacy(&chained.to_string()).expect("chained HTTP parses");
     assert_eq!(parsed.diagnostics.len(), 1);
     assert!(parsed.diagnostics[0]
         .message

@@ -2,7 +2,7 @@
 //! with them, from `tests/fixtures/xicmp/vectors.json`, which
 //! `tools/xicmp-oracle` records in the pinned checkout.
 use serde_json::{json, Value};
-use xray_config::parse_xray_json;
+use xray_config::parse_xray_json_legacy;
 
 fn vectors() -> Value {
     serde_json::from_str(include_str!("../../../tests/fixtures/xicmp/vectors.json")).unwrap()
@@ -21,14 +21,14 @@ fn kcp(masks: Value) -> String {
 }
 
 fn parse_xicmp(settings: Value) -> Result<xray_config::XicmpMask, Vec<String>> {
-    match parse_xray_json(&kcp(json!([{"type":"xicmp","settings":settings}]))) {
+    match parse_xray_json_legacy(&kcp(json!([{"type":"xicmp","settings":settings}]))) {
         Ok(parsed) => Ok(parsed.config.outbounds[0].stream.udp_xicmp.clone().unwrap()),
         Err(error) => Err(error.diagnostics.into_iter().map(|d| d.message).collect()),
     }
 }
 
 fn refused(text: &str, expected: &str) {
-    let errors: Vec<String> = parse_xray_json(text)
+    let errors: Vec<String> = parse_xray_json_legacy(text)
         .unwrap_err()
         .diagnostics
         .into_iter()
@@ -84,7 +84,7 @@ fn settings_read_as_xicmp_build_reads_them() {
         assert_eq!(mask.ips, ips, "{settings}");
     }
     // Absent settings read as `{}`.
-    let parsed = parse_xray_json(&kcp(json!([{"type":"xicmp"}]))).unwrap();
+    let parsed = parse_xray_json_legacy(&kcp(json!([{"type":"xicmp"}]))).unwrap();
     assert_eq!(
         parsed.config.outbounds[0].stream.udp_xicmp,
         Some(xray_config::XicmpMask::default())
@@ -95,7 +95,7 @@ fn settings_read_as_xicmp_build_reads_them() {
 fn xicmp_is_the_last_mask_and_runs_only_where_it_can() {
     let xicmp = json!({"type":"xicmp","settings":{"dgram":true}});
     let noise = json!({"type":"noise","settings":{"noise":[{"rand":"10-20"}]}});
-    parse_xray_json(&kcp(json!([
+    parse_xray_json_legacy(&kcp(json!([
         {"type":"mkcp-legacy","settings":{"value":"seed"}},
         noise.clone(),
         xicmp.clone()

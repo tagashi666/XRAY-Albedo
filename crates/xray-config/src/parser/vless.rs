@@ -39,6 +39,13 @@ impl Parser<'_> {
         }
         let empty = Value::Object(Default::default());
         let settings = settings.unwrap_or(&empty);
+        if !self.legacy_config && settings.get("vnext").is_some() {
+            self.error(
+                format!("{settings_path}.vnext"),
+                "The feature VLESS outbound \"settings.vnext\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation.",
+            );
+            return None;
+        }
         // Every field decodes, whichever form is read.
         let flat = self.check_vless_flattened_types(settings, &settings_path);
         let vnext = self.check_vless_vnext_types(settings, &settings_path);

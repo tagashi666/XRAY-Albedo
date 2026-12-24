@@ -6702,7 +6702,7 @@ mod tests {
           },
           "outbounds": [{ "protocol": "freedom", "tag": "direct" }]
         }"#;
-        let mut config = xray_config::parse_xray_json(raw)
+        let mut config = xray_config::parse_xray_json_legacy(raw)
             .expect("DNS IP policy should parse")
             .config;
 
@@ -6734,7 +6734,7 @@ mod tests {
           },
           "outbounds": [{ "protocol": "freedom", "tag": "direct" }]
         }"#;
-        let config = xray_config::parse_xray_json(raw)
+        let config = xray_config::parse_xray_json_legacy(raw)
             .expect("tagged DNS clients should parse")
             .config;
         let plan = DnsProxyPlan::from_config(&config).unwrap();
@@ -6777,7 +6777,7 @@ mod tests {
           },
           "outbounds": [{ "protocol": "freedom", "tag": "direct" }]
         }"#;
-        let config = xray_config::parse_xray_json(raw)
+        let config = xray_config::parse_xray_json_legacy(raw)
             .expect("mixed DNS transports should parse")
             .config;
         let plan = DnsProxyPlan::from_config(&config).unwrap();
@@ -6826,7 +6826,7 @@ mod tests {
           "dns": { "tag": "dns-route", "servers": ["localhost", "192.0.2.53"] },
           "outbounds": [{ "protocol": "freedom", "tag": "direct" }]
         }"#;
-        let config = xray_config::parse_xray_json(raw)
+        let config = xray_config::parse_xray_json_legacy(raw)
             .expect("localhost DNS server should parse")
             .config;
         let plan = DnsProxyPlan::from_config(&config).unwrap();

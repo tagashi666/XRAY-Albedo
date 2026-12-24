@@ -1657,7 +1657,7 @@ mod tests {
                 raw["dns"]["fakeIp"] =
                     serde_json::json!({"enabled": true, "ipv4Pool": "198.18.0.0/15"});
             }
-            let config = xray_config::parse_xray_json(&raw.to_string())
+            let config = xray_config::parse_xray_json_legacy(&raw.to_string())
                 .unwrap()
                 .config;
             let core = if injected {

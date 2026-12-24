@@ -296,9 +296,9 @@ async fn s3_deletes_an_object_and_what_lies_under_it() {
     assert_eq!(
         deleted,
         [
-            "/b/root/streams/s",
+            "/b/root/streams/s/s2c/2.end",
             "/b/root/streams/s/c2s/1.seg",
-            "/b/root/streams/s/s2c/2.end"
+            "/b/root/streams/s"
         ]
     );
 }

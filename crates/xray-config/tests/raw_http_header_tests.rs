@@ -2,7 +2,7 @@
 //! `Authenticator` read it.
 
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, DiagnosticSeverity, RawHttpHeader, StreamTransport};
+use xray_config::{parse_xray_json_legacy, DiagnosticSeverity, RawHttpHeader, StreamTransport};
 
 fn vless(stream: Value) -> Value {
     json!({"outbounds": [{
@@ -19,13 +19,13 @@ fn vless(stream: Value) -> Value {
 
 fn header_of(raw: &Value) -> Option<RawHttpHeader> {
     let parsed =
-        parse_xray_json(&raw.to_string()).unwrap_or_else(|error| panic!("{raw}: {error:?}"));
+        parse_xray_json_legacy(&raw.to_string()).unwrap_or_else(|error| panic!("{raw}: {error:?}"));
     let stream = &parsed.config.outbounds[0].stream;
     stream.raw_http_header.clone()
 }
 
 fn error_paths(raw: &Value) -> Vec<String> {
-    parse_xray_json(&raw.to_string())
+    parse_xray_json_legacy(&raw.to_string())
         .expect_err("config must be refused")
         .diagnostics
         .into_iter()
@@ -116,7 +116,7 @@ fn an_http_header_on_another_transport_is_inert() {
         "network": "ws",
         "tcpSettings": {"header": {"type": "http"}}
     }));
-    let parsed = parse_xray_json(&raw.to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&raw.to_string()).unwrap();
     let stream = &parsed.config.outbounds[0].stream;
     assert!(matches!(stream.transport, StreamTransport::WebSocket(_)));
     assert_eq!(stream.raw_http_header, None);
@@ -201,6 +201,9 @@ fn freedom_and_dns_outbounds_refuse_the_header_they_would_not_send() {
             "settings": settings,
             "streamSettings": {"tcpSettings": {"header": {"type": "none"}}}
         }]});
-        assert!(parse_xray_json(&raw.to_string()).is_ok(), "{protocol}");
+        assert!(
+            parse_xray_json_legacy(&raw.to_string()).is_ok(),
+            "{protocol}"
+        );
     }
 }

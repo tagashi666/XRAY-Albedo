@@ -1,5 +1,7 @@
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, Network, OutboundSettings, StreamSecurity, StreamTransport};
+use xray_config::{
+    parse_xray_json_legacy, Network, OutboundSettings, StreamSecurity, StreamTransport,
+};
 
 fn example() -> Value {
     serde_json::from_str(include_str!(
@@ -16,7 +18,7 @@ fn hysteria2_canonical_profile_and_method_alias() {
             value["outbounds"][0]["streamSettings"]["method"] = json!("hysteria");
             value["outbounds"][0]["streamSettings"]["network"] = json!("raw");
         }
-        let parsed = parse_xray_json(&value.to_string()).unwrap();
+        let parsed = parse_xray_json_legacy(&value.to_string()).unwrap();
         assert!(parsed.diagnostics.is_empty());
         let outbound = &parsed.config.outbounds[0];
         assert_eq!(outbound.stream.network, Network::Udp);
@@ -67,7 +69,7 @@ fn hysteria2_rejects_unsupported_or_inconsistent_settings_without_exposing_auth(
     ] {
         let mut value = example();
         *value.pointer_mut(path).unwrap() = replacement;
-        let error = parse_xray_json(&value.to_string()).unwrap_err();
+        let error = parse_xray_json_legacy(&value.to_string()).unwrap_err();
         assert!(
             !format!("{error:?}").contains("synthetic-example-auth"),
             "{path}"
@@ -111,7 +113,7 @@ fn hysteria2_rejects_unsupported_or_inconsistent_settings_without_exposing_auth(
         let mut config = example();
         config.pointer_mut(parent).unwrap()[key] = value;
         assert!(
-            parse_xray_json(&config.to_string()).is_err(),
+            parse_xray_json_legacy(&config.to_string()).is_err(),
             "accepted {parent}/{key}"
         );
     }
@@ -128,7 +130,8 @@ fn hysteria2_takes_socket_options_for_its_quic_socket() {
         "happyEyeballs": {"tryDelayMs": 250},
         "domainStrategy": "UseIPv4"
     });
-    let parsed = parse_xray_json(&config.to_string()).expect("Hysteria socket options parse");
+    let parsed =
+        parse_xray_json_legacy(&config.to_string()).expect("Hysteria socket options parse");
     let options = parsed.config.outbounds[0]
         .stream
         .socket_options
@@ -151,7 +154,7 @@ fn hysteria2_ignores_a_known_fingerprint_with_a_warning() {
     for fingerprint in ["chrome", "Firefox", "random"] {
         let mut config = example();
         config["outbounds"][0]["streamSettings"]["tlsSettings"]["fingerprint"] = json!(fingerprint);
-        let parsed = parse_xray_json(&config.to_string())
+        let parsed = parse_xray_json_legacy(&config.to_string())
             .unwrap_or_else(|error| panic!("{fingerprint}: {error:?}"));
         let StreamSecurity::Tls(tls) = &parsed.config.outbounds[0].stream.security else {
             panic!("expected tls security");
@@ -177,13 +180,13 @@ fn hysteria2_omitted_alpn_and_empty_fingerprint_use_h3_without_shaping() {
         .unwrap();
     tls.remove("alpn");
     tls.insert("fingerprint".into(), json!(""));
-    assert!(parse_xray_json(&config.to_string()).is_ok());
+    assert!(parse_xray_json_legacy(&config.to_string()).is_ok());
     config["outbounds"][0]["protocol"] = json!("freedom");
     config["outbounds"][0]
         .as_object_mut()
         .unwrap()
         .remove("settings");
-    assert!(parse_xray_json(&config.to_string()).is_err());
+    assert!(parse_xray_json_legacy(&config.to_string()).is_err());
 }
 
 #[test]
@@ -193,7 +196,7 @@ fn hysteria_salamander_hopping_and_fail_closed_masks() {
         "udp":[{"type":"salamander","settings":{"password":"synthetic-secret"}}],
         "quicParams":{"udpHop":{"ports":"8443,9000-9002", "interval":"5-8"}}
     });
-    let parsed = parse_xray_json(&config.to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&config.to_string()).unwrap();
     let stream = &parsed.config.outbounds[0].stream;
     let StreamTransport::Hysteria(settings) = &stream.transport else {
         panic!()
@@ -217,7 +220,7 @@ fn hysteria_salamander_hopping_and_fail_closed_masks() {
     ] {
         let mut invalid = config.clone();
         invalid["outbounds"][0]["streamSettings"]["finalmask"]["udp"] = mask;
-        let error = parse_xray_json(&invalid.to_string()).unwrap_err();
+        let error = parse_xray_json_legacy(&invalid.to_string()).unwrap_err();
         assert!(!format!("{error:?}").contains("synthetic-secret"));
     }
     for quic in [
@@ -228,11 +231,11 @@ fn hysteria_salamander_hopping_and_fail_closed_masks() {
     ] {
         let mut invalid = config.clone();
         invalid["outbounds"][0]["streamSettings"]["finalmask"]["quicParams"] = quic;
-        assert!(parse_xray_json(&invalid.to_string()).is_err());
+        assert!(parse_xray_json_legacy(&invalid.to_string()).is_err());
     }
     config["outbounds"][0]["streamSettings"]["method"] = json!("HYSTERIA");
     config["outbounds"][0]["streamSettings"]["network"] = json!("raw");
-    assert!(parse_xray_json(&config.to_string()).is_ok());
+    assert!(parse_xray_json_legacy(&config.to_string()).is_ok());
 }
 
 #[test]
@@ -242,7 +245,7 @@ fn salamander_packet_size_selects_gecko_like_xray() {
         config["outbounds"][0]["streamSettings"]["finalmask"] = json!({
             "udp":[{"type":"salamander","settings":{"password":"synthetic-secret","packetSize":size}}]
         });
-        parse_xray_json(&config.to_string()).map(|parsed| {
+        parse_xray_json_legacy(&config.to_string()).map(|parsed| {
             let StreamTransport::Hysteria(settings) = &parsed.config.outbounds[0].stream.transport
             else {
                 panic!()

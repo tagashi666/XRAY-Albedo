@@ -924,8 +924,8 @@ async fn xdrive_google_drive_meets_xray_in_slots() {
     let proxy = client.inbound_addr(Some("socks-in")).unwrap();
     carry(server, || drive.requests(), proxy, tcp_port, udp_port).await;
     client.stop().await.unwrap();
-    // Xray-core's server took the sessions this client announced in rings
-    // of eight slots each way.
+    // Xray-core's server took the sessions this client announced in lazy
+    // rings each way.
     let slotted = server.logs().matches(" slots").count();
     assert!(slotted > by_xray, "no session in slots: {}", server.logs());
     for (what, parts) in [
@@ -935,7 +935,7 @@ async fn xdrive_google_drive_meets_xray_in_slots() {
         ),
         (
             "slots made",
-            vec!["HTTP/2.0 POST www.googleapis.com /drive/v3/files?fields=id 200"],
+            vec!["HTTP/2.0 POST www.googleapis.com /drive/v3/files?fields=id&supportsAllDrives=true 200"],
         ),
         (
             "slots written",
@@ -987,7 +987,7 @@ async fn xdrive_google_drive_over_http3_through_a_noise_mask() {
         ),
         (
             "slots written over HTTP/3",
-            ["HTTP/3.0 PATCH www.googleapis.com /drive/v3/files/"].as_slice(),
+            ["HTTP/3.0 POST www.googleapis.com /drive/v3/files?fields=id"].as_slice(),
         ),
         (
             "slots read over HTTP/3",
@@ -1111,15 +1111,13 @@ impl Drop for NatRelay {
     }
 }
 
-/// ChromeParrot on storages over HTTP/3, as Xray-core's XDRIVE client sets
-/// it, `!disableChromeParrot` with zero-length connection IDs. Through a
-/// relay in front of the Drive stand-in, Xray-core's own client and then
-/// this one send Chrome's first flight on every QUIC connection by default,
-/// and this one the stock flight with `disableChromeParrot: true`.
+/// Xray-core v26.12.22 disables ChromeParrot on XDRIVE HTTP/3 storages.
+/// Through a relay in front of the Drive stand-in, Xray-core's own client
+/// and this one send the stock QUIC first flight.
 #[tokio::test]
 #[ignore = "requires a pinned Xray-core; run check-xdrive-interop.sh"]
 async fn xdrive_google_drive_over_http3_parrots_chrome() {
-    use super::chrome_parrot_wire::{assert_chrome_first_flight, assert_stock_first_flight};
+    use super::chrome_parrot_wire::assert_stock_first_flight;
     let drive = start_drive().await;
     let server_stream = drive_stream(&drive, json!({}));
     let session = start_server_with(false, move |_| server_stream).await;
@@ -1143,12 +1141,9 @@ async fn xdrive_google_drive_over_http3_parrots_chrome() {
         "Xray-core's client: no QUIC connection"
     );
     for flight in &flights {
-        assert_chrome_first_flight(flight, b"h3");
+        assert_stock_first_flight(flight);
     }
-    for (quic, chrome_parrot) in [
-        (None, true),
-        (Some(json!({"disableChromeParrot": true})), false),
-    ] {
+    for quic in [None, Some(json!({"disableChromeParrot": true}))] {
         let mut client = core(client_config_with(&session, through_relay(quic.clone()))).await;
         let proxy = client.inbound_addr(Some("socks-in")).unwrap();
         carry(server, || drive.requests(), proxy, tcp_port, udp_port).await;
@@ -1161,11 +1156,7 @@ async fn xdrive_google_drive_over_http3_parrots_chrome() {
             flights.len()
         );
         for flight in &flights {
-            if chrome_parrot {
-                assert_chrome_first_flight(flight, b"h3");
-            } else {
-                assert_stock_first_flight(flight);
-            }
+            assert_stock_first_flight(flight);
         }
     }
     let over_http3 = drive.served(&["HTTP/3.0 PATCH www.googleapis.com /drive/v3/files/"]);

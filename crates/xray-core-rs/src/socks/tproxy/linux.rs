@@ -471,7 +471,7 @@ mod tests {
                      "ip": [original_ip], "port": original_port, "outboundTag": "listener"}
                 ]}
             });
-            let parsed = xray_config::parse_xray_json(&config.to_string()).unwrap();
+            let parsed = xray_config::parse_xray_json_legacy(&config.to_string()).unwrap();
             let core = crate::Core::new(parsed.config).unwrap();
             let context = Context {
                 inbound_tag: Some("transparent".into()),

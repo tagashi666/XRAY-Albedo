@@ -2678,9 +2678,7 @@
      }
     }
    },
-   "xray": "common/errors: The feature VLESS outbound \"settings.vnext\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation.",
-   "ours": "ok",
-   "why": "Deliberate compatibility extension: xray-rust still accepts legacy VLESS settings.vnext"
+   "xray": "common/errors: The feature VLESS outbound \"settings.vnext\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation."
   },
   {
    "name": "mux",

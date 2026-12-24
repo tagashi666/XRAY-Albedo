@@ -91,7 +91,7 @@ async fn full_xray_encrypted_raw_tls_reality() {
                     }
                 };
                 let json = serde_json::json!({"outbounds":[{"protocol":"vless", "settings":{"vnext":[{"address":"127.0.0.1", "port":xray.addr.port(), "users":[{"id":TEST_UUID, "encryption":encryption}]}]}, "streamSettings":stream_settings}]});
-                let config = parse_xray_json(&json.to_string()).unwrap().config;
+                let config = parse_xray_json_legacy(&json.to_string()).unwrap().config;
                 let TcpOutbound::Vless(outbound) = OutboundRouter::new(Arc::new(config))
                     .select_tcp_outbound()
                     .unwrap()
@@ -201,7 +201,7 @@ async fn full_xray_encrypted_reality_mldsa65_vision_profiles() {
                 "serverName":"encryption-oracle.test","fingerprint":fingerprint,
                 "publicKey":REALITY_PUBLIC_KEY_BASE64,"shortId":REALITY_SHORT_ID_HEX,
                 "mldsa65Verify":key}}}]});
-        let config = parse_xray_json(&config.to_string()).unwrap().config;
+        let config = parse_xray_json_legacy(&config.to_string()).unwrap().config;
         let TcpOutbound::Vless(outbound) = OutboundRouter::new(Arc::new(config))
             .select_tcp_outbound()
             .unwrap()
@@ -397,7 +397,7 @@ impl FullMatrix {
             }
         }
         let config = serde_json::json!({"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":xray.addr.port(),"users":[{"id":TEST_UUID,"encryption":encryption,"flow":flow.unwrap_or("")}]}]},"streamSettings":stream}]});
-        let parsed = parse_xray_json(&config.to_string()).unwrap();
+        let parsed = parse_xray_json_legacy(&config.to_string()).unwrap();
         let TcpOutbound::Vless(outbound) = OutboundRouter::new(Arc::new(parsed.config))
             .select_tcp_outbound()
             .unwrap()

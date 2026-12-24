@@ -2340,9 +2340,14 @@ close an untested compatibility item.
 
 ## v26.12.22 sync gaps
 
-- Legacy nested outbound shapes (`settings.servers`, `settings.vnext`) remain
-  accepted here as compatibility extensions; Xray-core v26.12.22 rejects them.
-  Legacy top-level `mux` is ignored with the same warning as v26.12.22.
+- Strict config validation now matches Xray-core v26.12.22 by default:
+  removed nested outbound shapes (`settings.servers`, `settings.vnext`, and
+  `proxySettings`) are rejected with the pinned removed-feature diagnostics.
+  Explicit legacy opt-in (`ParseOptions::legacy()` / CLI `--legacy-config`)
+  accepts the supported forms for old profiles; Shadowsocks `settings.servers`
+  stays rejected. Legacy top-level `mux` is ignored with the same warning as
+  v26.12.22. Known unknown-field acceptance differences and the planned
+  runtime gaps are tracked in the [parity matrix](parity-matrix.md).
 - XMC v26.12.22 padding/channel/protocol/Yggdrasil settings are parsed and
   validated but the runtime still uses the legacy xmc login. TURN finalmask is
   not implemented. XDNS `alphabet`, proxy-protocol TCP headers, decimal

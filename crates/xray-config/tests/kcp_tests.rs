@@ -2,7 +2,7 @@
 //! reads them.
 use serde_json::{json, Value};
 use xray_config::{
-    parse_xray_json, DiagnosticSeverity, KcpHeader, KcpMask, KcpSettings, StreamSecurity,
+    parse_xray_json_legacy, DiagnosticSeverity, KcpHeader, KcpMask, KcpSettings, StreamSecurity,
     StreamTransport,
 };
 
@@ -16,7 +16,7 @@ fn outbound(stream: Value) -> Value {
 }
 
 fn kcp(stream: Value) -> KcpSettings {
-    let parsed = parse_xray_json(&outbound(stream).to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&outbound(stream).to_string()).unwrap();
     match &parsed.config.outbounds[0].stream.transport {
         StreamTransport::Kcp(kcp) => kcp.clone(),
         other => panic!("not mKCP: {other:?}"),
@@ -24,7 +24,7 @@ fn kcp(stream: Value) -> KcpSettings {
 }
 
 fn errors(stream: Value) -> Vec<String> {
-    parse_xray_json(&outbound(stream).to_string())
+    parse_xray_json_legacy(&outbound(stream).to_string())
         .err()
         .map(|error| {
             error
@@ -44,7 +44,7 @@ fn errors(stream: Value) -> Vec<String> {
 }
 
 fn warnings(stream: Value) -> Vec<String> {
-    parse_xray_json(&outbound(stream).to_string())
+    parse_xray_json_legacy(&outbound(stream).to_string())
         .unwrap()
         .diagnostics
         .into_iter()
@@ -223,7 +223,7 @@ fn kcp_settings_under_another_network_are_still_checked() {
 
 #[test]
 fn tls_rides_on_mkcp_and_reality_does_not() {
-    let parsed = parse_xray_json(
+    let parsed = parse_xray_json_legacy(
         &outbound(json!({"network": "kcp", "security": "tls",
             "tlsSettings": {"serverName": "server.example"}}))
         .to_string(),
@@ -346,7 +346,7 @@ fn masks_keep_their_array_order_around_noise() {
         {"type": "mkcp-legacy"},
         {"type": "mkcp-legacy", "settings": {"header": "srtp"}},
     ]}});
-    let parsed = parse_xray_json(&outbound(stream).to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&outbound(stream).to_string()).unwrap();
     let outbound = &parsed.config.outbounds[0];
     let StreamTransport::Kcp(kcp) = &outbound.stream.transport else {
         panic!("not mKCP");
@@ -412,7 +412,7 @@ fn salamander_takes_its_place_among_mkcp_masks() {
             KcpMask::Noise
         ]
     );
-    let parsed = parse_xray_json(&outbound(stream).to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&outbound(stream).to_string()).unwrap();
     let salamander = parsed.config.outbounds[0]
         .stream
         .udp_salamander

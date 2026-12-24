@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, FragmentRange, NoiseSegment};
+use xray_config::{parse_xray_json_legacy, FragmentRange, NoiseSegment};
 fn profile(noise: Value) -> Value {
     json!({"outbounds":[{"protocol":"hysteria","settings":{"version":2,"address":"example.com","port":443},
         "streamSettings":{"network":"hysteria","security":"tls","tlsSettings":{"serverName":"example.com"},
@@ -11,7 +11,10 @@ fn encodings_ranges_and_order_match_pinned_xray() {
         json!({"reset":"20-10","noise":[{"rand":"24-16","randRange":"9-7","delay":"2-1"},
         {"type":"str","packet":" hi "}, {"type":"base64","packet":"AAEC"}, {"type":"hex","packet":"00ff"}, {"packet":[0,128,255]}]}),
     );
-    let n = parse_xray_json(&p.to_string()).unwrap().config.outbounds[0]
+    let n = parse_xray_json_legacy(&p.to_string())
+        .unwrap()
+        .config
+        .outbounds[0]
         .stream
         .udp_noise
         .clone()
@@ -28,7 +31,10 @@ fn encodings_ranges_and_order_match_pinned_xray() {
         .unwrap();
     masks.push(json!({"type":"salamander","settings":{"password":"synthetic"}}));
     assert!(
-        parse_xray_json(&p.to_string()).unwrap().config.outbounds[0]
+        parse_xray_json_legacy(&p.to_string())
+            .unwrap()
+            .config
+            .outbounds[0]
             .stream
             .udp_noise
             .as_ref()
@@ -40,7 +46,10 @@ fn encodings_ranges_and_order_match_pinned_xray() {
         .unwrap()
         .reverse();
     assert!(
-        !parse_xray_json(&p.to_string()).unwrap().config.outbounds[0]
+        !parse_xray_json_legacy(&p.to_string())
+            .unwrap()
+            .config
+            .outbounds[0]
             .stream
             .udp_noise
             .as_ref()
@@ -65,7 +74,7 @@ fn malformed_and_unbounded_noise_is_rejected() {
         json!({"unknown":true}),
     ] {
         assert!(
-            parse_xray_json(&profile(n.clone()).to_string()).is_err(),
+            parse_xray_json_legacy(&profile(n.clone()).to_string()).is_err(),
             "{n}"
         );
     }
@@ -77,11 +86,14 @@ fn exact_h3_only_and_no_change_when_absent() {
     p["outbounds"][0] = json!({"protocol":"vless",
         "settings":{"address":"example.com","port":443,"id":"27848739-7e62-4138-9fd3-098a63964b6b","encryption":"none"},
         "streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"serverName":"example.com","alpn":["h3"]},"finalmask":p["outbounds"][0]["streamSettings"]["finalmask"]}});
-    assert!(parse_xray_json(&p.to_string()).is_ok());
+    assert!(parse_xray_json_legacy(&p.to_string()).is_ok());
     p["outbounds"][0]["streamSettings"]["tlsSettings"]["alpn"] = json!(["h2"]);
-    assert!(parse_xray_json(&p.to_string()).is_err());
+    assert!(parse_xray_json_legacy(&p.to_string()).is_err());
     p["outbounds"][0]["streamSettings"]["finalmask"] = Value::Null;
-    assert!(parse_xray_json(&p.to_string()).unwrap().config.outbounds[0]
+    assert!(parse_xray_json_legacy(&p.to_string())
+        .unwrap()
+        .config
+        .outbounds[0]
         .stream
         .udp_noise
         .is_none());
@@ -128,7 +140,7 @@ fn exp_packets_read_as_xray_core_reads_them() {
         if let Some(rand) = case.get("rand") {
             item["rand"] = rand.clone();
         }
-        let parsed = parse_xray_json(&profile(json!({"noise": [item]})).to_string());
+        let parsed = parse_xray_json_legacy(&profile(json!({"noise": [item]})).to_string());
         let Some(expected) = case.get("segments") else {
             assert!(parsed.is_err(), "Xray-core refuses {case}");
             continue;
@@ -152,7 +164,7 @@ fn exp_packets_read_as_xray_core_reads_them() {
 
 #[test]
 fn exp_items_keep_their_bounds_and_scripts_wait_for_lua() {
-    let parse = |noise: Value| parse_xray_json(&profile(noise).to_string());
+    let parse = |noise: Value| parse_xray_json_legacy(&profile(noise).to_string());
     // The type is read in any case, and a delay still follows the packet.
     let parsed =
         parse(json!({"noise":[{"type":"ExP","packet":"<b 01><c>","delay":"5-1"}]})).unwrap();
@@ -200,7 +212,7 @@ fn salamander_and_gecko_reach_every_quic_carrier() {
         {"type":"noise","settings":{"noise":[{"rand":4}]}},
         {"type":"salamander","settings":{"password":"synthetic","packetSize":"1200-512"}},
     ]);
-    let parsed = parse_xray_json(&xhttp(masks.clone()).to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&xhttp(masks.clone()).to_string()).unwrap();
     let stream = &parsed.config.outbounds[0].stream;
     let salamander = stream.udp_salamander.as_ref().unwrap();
     assert_eq!(salamander.password.as_str(), "synthetic");
@@ -216,7 +228,7 @@ fn salamander_and_gecko_reach_every_quic_carrier() {
     let masque = json!({"outbounds":[{"protocol":"masque","settings":{"address":"masque.example","port":443},
         "streamSettings":{"network":"masque","security":"tls","tlsSettings":{"serverName":"masque.example"},
             "finalmask":{"udp":[{"type":"salamander","settings":{"password":"synthetic"}}]}}}]});
-    let parsed = parse_xray_json(&masque.to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&masque.to_string()).unwrap();
     assert!(parsed.config.outbounds[0].stream.udp_salamander.is_some());
 
     // Hysteria keeps its own.
@@ -226,13 +238,13 @@ fn salamander_and_gecko_reach_every_quic_carrier() {
         .as_array_mut()
         .unwrap()
         .push(json!({"type":"salamander","settings":{"password":"synthetic"}}));
-    let parsed = parse_xray_json(&with_salamander.to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&with_salamander.to_string()).unwrap();
     assert!(parsed.config.outbounds[0].stream.udp_salamander.is_none());
 
     // XHTTP over HTTP/2 and a raw TCP carrier have no datagrams to mask.
     let mut h2 = xhttp(json!([{"type":"salamander","settings":{"password":"synthetic"}}]));
     h2["outbounds"][0]["streamSettings"]["tlsSettings"]["alpn"] = json!(["h2"]);
-    let error = parse_xray_json(&h2.to_string()).unwrap_err();
+    let error = parse_xray_json_legacy(&h2.to_string()).unwrap_err();
     assert!(
         error
             .diagnostics

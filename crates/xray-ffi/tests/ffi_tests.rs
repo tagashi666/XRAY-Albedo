@@ -3788,7 +3788,7 @@ fn ffi_config_errors_do_not_echo_vless_credentials() {
           "inbounds": [{{"protocol":"socks","listen":"127.0.0.1","port":1080}}],
           "outbounds": [{{
             "protocol":"vless",
-            "settings":{{"vnext":[{{"address":"example.test","port":443,"users":[{{"id":"{SECRET_UUID}","encryption":"none"}}]}}]}},
+            "settings":{{"address":"example.test","port":443,"id":"{SECRET_UUID}","encryption":"none"}},
             "streamSettings":{{"network":"unsupported"}}
           }}]
         }}"#
@@ -3835,7 +3835,7 @@ fn ffi_accepts_bounded_vless_encryption_and_redacts_rejected_values() {
     ] {
         let mut err = std::ptr::null_mut();
         let core = unsafe { xray_core_new(&mut err) };
-        let raw = CString::new(format!(r#"{{"outbounds":[{{"protocol":"vless","settings":{{"vnext":[{{"address":"example.test","port":443,"users":[{{"id":"00010203-0405-0607-0809-0a0b0c0d0e0f","encryption":"{encryption}"}}]}}]}}}}]}}"#)).unwrap();
+        let raw = CString::new(format!(r#"{{"outbounds":[{{"protocol":"vless","settings":{{"address":"example.test","port":443,"id":"00010203-0405-0607-0809-0a0b0c0d0e0f","encryption":"{encryption}"}}}}]}}"#)).unwrap();
         assert_eq!(
             unsafe { xray_core_load_config_json(core, raw.as_ptr(), &mut err) },
             expected
@@ -4062,15 +4062,9 @@ fn client_config_with_ephemeral_socks_port() -> String {
           "tag": "proxy",
           "protocol": "vless",
           "settings": {
-            "vnext": [
-              {
-                "address": "127.0.0.1",
-                "port": 1,
-                "users": [
-                  { "id": "00010203-0405-0607-0809-0a0b0c0d0e0f" }
-                ]
-              }
-            ]
+            "address": "127.0.0.1",
+            "port": 1,
+            "id": "00010203-0405-0607-0809-0a0b0c0d0e0f"
           },
           "streamSettings": { "network": "tcp", "security": "none" }
         }
@@ -4199,15 +4193,9 @@ fn config_with_wildcard_listen_warning() -> String {
           "tag": "proxy",
           "protocol": "vless",
           "settings": {
-            "vnext": [
-              {
-                "address": "example.com",
-                "port": 443,
-                "users": [
-                  { "id": "00010203-0405-0607-0809-0a0b0c0d0e0f" }
-                ]
-              }
-            ]
+            "address": "example.com",
+            "port": 443,
+            "id": "00010203-0405-0607-0809-0a0b0c0d0e0f"
           },
           "streamSettings": {
             "network": "tcp",

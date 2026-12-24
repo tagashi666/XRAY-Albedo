@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use xray_config::parse_xray_json;
+use xray_config::parse_xray_json_legacy;
 
 fn config(stream: Value) -> String {
     json!({"outbounds":[{"tag":"proxy","protocol":"vless",
@@ -17,7 +17,7 @@ fn tcp(masks: Value) -> String {
 }
 
 fn errors(text: &str) -> Vec<String> {
-    parse_xray_json(text)
+    parse_xray_json_legacy(text)
         .unwrap_err()
         .diagnostics
         .into_iter()
@@ -36,7 +36,7 @@ fn xmc(settings: Value) -> String {
 
 #[test]
 fn settings_read_as_xmc_build_reads_them() {
-    let parsed = parse_xray_json(&xmc(json!({"hostname":"mc.example.com",
+    let parsed = parse_xray_json_legacy(&xmc(json!({"hostname":"mc.example.com",
         "password":"secret","profiles":[profile(), brace_profile()]})))
     .unwrap();
     let mask = parsed.config.outbounds[0].stream.tcp_xmc.clone().unwrap();
@@ -51,7 +51,7 @@ fn settings_read_as_xmc_build_reads_them() {
     assert_eq!(mask.profiles[1].uuid, [0xab; 16]);
     assert!(!format!("{mask:?}").contains("secret"));
     // A null host name is empty: the handshake then names the server's IP.
-    let parsed = parse_xray_json(&xmc(
+    let parsed = parse_xray_json_legacy(&xmc(
         json!({"hostname":null,"password":"secret","profiles":[profile()]}),
     ))
     .unwrap();
@@ -83,7 +83,7 @@ fn uuids_read_as_google_uuid_reads_them() {
         let mut steve = profile();
         steve["uuid"] = json!(uuid);
         let parsed =
-            parse_xray_json(&xmc(json!({"password":"secret","profiles":[steve]}))).unwrap();
+            parse_xray_json_legacy(&xmc(json!({"password":"secret","profiles":[steve]}))).unwrap();
         let mask = parsed.config.outbounds[0].stream.tcp_xmc.clone().unwrap();
         assert_eq!(mask.profiles[0].uuid, id, "{uuid}");
     }
@@ -163,7 +163,9 @@ fn incomplete_settings_are_refused_as_xray_core_refuses_them() {
 #[test]
 fn a_password_too_long_to_send_is_refused() {
     let longest = "p".repeat(113);
-    assert!(parse_xray_json(&xmc(json!({"password":longest,"profiles":[profile()]}))).is_ok());
+    assert!(
+        parse_xray_json_legacy(&xmc(json!({"password":longest,"profiles":[profile()]}))).is_ok()
+    );
     // 113 bytes in Cyrillic letters of two bytes each is 56 letters and one byte too many.
     let too_long = "п".repeat(57);
     assert!(
@@ -179,7 +181,7 @@ fn xmc_is_the_last_tcp_mask() {
     let fragment = json!({"type":"fragment","settings":{"packets":"tlshello","length":"100-200","delay":"10-20"}});
     let xmc = json!({"type":"xmc","settings":{"password":"secret","profiles":[profile()]}});
     let sudoku = json!({"type":"sudoku","settings":{"password":"secret"}});
-    let parsed = parse_xray_json(&tcp(json!([fragment, header, xmc]))).unwrap();
+    let parsed = parse_xray_json_legacy(&tcp(json!([fragment, header, xmc]))).unwrap();
     let stream = &parsed.config.outbounds[0].stream;
     assert!(stream.tcp_fragment.is_some());
     assert!(stream.tcp_header_custom.is_some());
@@ -213,7 +215,7 @@ fn reality_cannot_run_over_xmc() {
 
 #[test]
 fn v261222_xmc_padding_channels_protocol_and_yggdrasil_are_read() {
-    let parsed = parse_xray_json(&xmc(json!({
+    let parsed = parse_xray_json_legacy(&xmc(json!({
         "hostname":"mc.example.com",
         "password":"legacy",
         "profiles":[profile()],
@@ -229,7 +231,7 @@ fn v261222_xmc_padding_channels_protocol_and_yggdrasil_are_read() {
     assert_eq!(mask.padding_channel, "custom:pad");
     assert_eq!(mask.protocol_version, 777);
 
-    let parsed = parse_xray_json(&xmc(json!({
+    let parsed = parse_xray_json_legacy(&xmc(json!({
         "yggdrasil": {
             "api": "https://skin.example/api/yggdrasil/",
             "username": "user",
@@ -244,7 +246,7 @@ fn v261222_xmc_padding_channels_protocol_and_yggdrasil_are_read() {
     assert_eq!(ygg.api, "https://skin.example/api/yggdrasil");
     assert_eq!(ygg.allow.len(), 1);
 
-    let parsed = parse_xray_json(&xmc(json!({
+    let parsed = parse_xray_json_legacy(&xmc(json!({
         "password":"secret",
         "profiles":[profile()],
         "paddings":[{"length":"1-8","direction":"c2s","delay":"0-5"}]
@@ -259,6 +261,6 @@ fn v261222_xmc_padding_channels_protocol_and_yggdrasil_are_read() {
         json!({"password":"secret","profiles":[profile()],"dataChannel":"minecraft:data"}),
         json!({"profiles":[profile()],"yggdrasil":{"api":"https://x.example","username":"u"}}),
     ] {
-        assert!(parse_xray_json(&xmc(bad.clone())).is_err(), "{bad}");
+        assert!(parse_xray_json_legacy(&xmc(bad.clone())).is_err(), "{bad}");
     }
 }

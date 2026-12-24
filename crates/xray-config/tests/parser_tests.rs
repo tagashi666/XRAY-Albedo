@@ -7,21 +7,22 @@ use std::{
 
 use prost::Message;
 use xray_config::{
-    parse_xray_json, parse_xray_json_with_geodata_dirs, DiagnosticSeverity, DnsFakeIpConfig,
-    DnsHostTarget, DnsIpFilter, DnsNameServerConfig, DnsOutboundRuleAction, DnsOutboundSettings,
-    DnsQueryStrategy, DnsServerConfig, DnsServerEndpoint, DnsServerTransport, DomainMatcherSet,
-    HappyEyeballsSettings, InboundProtocol, IpCidr, Network, OutboundSettings, QuicBbrProfile,
-    QuicCongestion, QuicIntervalRange, QuicParamsSettings, QuicUdpHopSettings, RealityShortId,
-    RoutingDomainStrategy, RoutingRuleTarget, SniffingDestination, SocksInboundSettings,
-    StreamSecurity, StreamTransport, TargetAddr, XhttpMode, XhttpPaddingMethod,
-    XhttpPaddingPlacement, XhttpPlacement, XhttpRange, XhttpSettings, XhttpUplinkDataPlacement,
+    parse_xray_json_legacy, parse_xray_json_legacy_with_geodata_dirs, DiagnosticSeverity,
+    DnsFakeIpConfig, DnsHostTarget, DnsIpFilter, DnsNameServerConfig, DnsOutboundRuleAction,
+    DnsOutboundSettings, DnsQueryStrategy, DnsServerConfig, DnsServerEndpoint, DnsServerTransport,
+    DomainMatcherSet, HappyEyeballsSettings, InboundProtocol, IpCidr, Network, OutboundSettings,
+    QuicBbrProfile, QuicCongestion, QuicIntervalRange, QuicParamsSettings, QuicUdpHopSettings,
+    RealityShortId, RoutingDomainStrategy, RoutingRuleTarget, SniffingDestination,
+    SocksInboundSettings, StreamSecurity, StreamTransport, TargetAddr, XhttpMode,
+    XhttpPaddingMethod, XhttpPaddingPlacement, XhttpPlacement, XhttpRange, XhttpSettings,
+    XhttpUplinkDataPlacement,
 };
 use xray_proxy::inbound::{SocksAccount, SocksInboundAuth};
 
 #[test]
 fn parses_vless_reality_vision_subset() {
     let raw = include_str!("../../../tests/fixtures/configs/vless_reality_vision.json");
-    let parsed = parse_xray_json(raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("config should parse");
 
     assert_eq!(parsed.config.inbounds.len(), 2);
     assert_eq!(parsed.config.outbounds.len(), 1);
@@ -64,7 +65,7 @@ fn parses_reality_mldsa65_verify_key() {
         valid_public_key()
     ));
 
-    let parsed = parse_xray_json(&raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("config should parse");
     let StreamSecurity::Reality(reality) = &parsed.config.outbounds[0].stream.security else {
         panic!("expected reality security");
     };
@@ -73,7 +74,7 @@ fn parses_reality_mldsa65_verify_key() {
 }
 
 fn reality_settings_of(raw: &str) -> xray_config::RealitySettings {
-    let parsed = parse_xray_json(raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("config should parse");
     let StreamSecurity::Reality(reality) = &parsed.config.outbounds[0].stream.security else {
         panic!("expected reality security");
     };
@@ -187,7 +188,7 @@ fn parses_mobile_vless_reality_vision_split_routing_fixture() {
     let raw = include_str!(
         "../../../tests/fixtures/configs/mobile_vless_reality_vision_split_routing.json"
     );
-    let parsed = parse_xray_json(raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("config should parse");
 
     assert_eq!(parsed.config.inbounds.len(), 3);
     assert_eq!(parsed.config.inbounds[0].tag.as_deref(), Some("tun-in"));
@@ -213,7 +214,7 @@ fn parses_mobile_vless_reality_vision_split_routing_fixture() {
 fn parses_mobile_vless_xhttp_packet_up_legacy_extra_fixture() {
     let raw =
         include_str!("../../../tests/fixtures/configs/vless_xhttp_packet_up_legacy_extra.json");
-    let parsed = parse_xray_json(raw).expect("XHTTP mobile config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("XHTTP mobile config should parse");
 
     assert_eq!(parsed.config.inbounds.len(), 1);
     assert_eq!(parsed.config.inbounds[0].protocol, InboundProtocol::Tun);
@@ -261,13 +262,13 @@ fn rejects_reality_spider_x_without_leading_slash_like_xray_core() {
     }
     // Xray-core reads an empty spiderX as `/`.
     let empty = raw.replace(r#""/spider""#, r#""""#);
-    parse_xray_json(&empty).expect("empty spiderX should parse");
+    parse_xray_json_legacy(&empty).expect("empty spiderX should parse");
 }
 
 #[test]
 fn parses_apple_importer_vless_xhttp_reality_fields_and_extra() {
     let raw = include_str!("../../../tests/fixtures/configs/vless_xhttp_reality_importer.json");
-    let parsed = parse_xray_json(raw).expect("Apple XHTTP+REALITY config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("Apple XHTTP+REALITY config should parse");
     let outbound = &parsed.config.outbounds[0];
 
     let StreamSecurity::Reality(reality) = &outbound.stream.security else {
@@ -315,7 +316,7 @@ fn unsupported_modern_tls_fields_fail_closed_on_apple_xhttp_shape() {
         tls_settings.remove("allowInsecure");
         tls_settings.insert(key.to_owned(), serde_json::Value::String(value.to_owned()));
 
-        let error = match parse_xray_json(&candidate.to_string()) {
+        let error = match parse_xray_json_legacy(&candidate.to_string()) {
             Ok(_) => panic!("unsupported TLS field {key} must fail closed"),
             Err(error) => error,
         };
@@ -346,7 +347,7 @@ fn parses_tun_inbound_without_port_as_packet_boundary_inbound() {
         ]
     }"#;
 
-    let parsed = parse_xray_json(raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("config should parse");
 
     assert_eq!(parsed.config.inbounds[0].port, 0);
     assert!(parsed.diagnostics.is_empty());
@@ -372,7 +373,7 @@ fn inbound_port_takes_a_numeric_string_like_xray_core() {
         (r#""65535""#, 65535),
         ("1080", 1080),
     ] {
-        let parsed = parse_xray_json(&socks_inbound_with_port(port))
+        let parsed = parse_xray_json_legacy(&socks_inbound_with_port(port))
             .unwrap_or_else(|error| panic!("{port}: {error:?}"));
         assert_eq!(parsed.config.inbounds[0].port, expected, "{port}");
     }
@@ -392,7 +393,7 @@ fn rejects_inbound_port_lists_ranges_env_and_malformed_strings() {
         (r#""+1080""#, "invalid inbound port"),
         (r#""1080.0""#, "invalid inbound port"),
     ] {
-        let error = parse_xray_json(&socks_inbound_with_port(port)).unwrap_err();
+        let error = parse_xray_json_legacy(&socks_inbound_with_port(port)).unwrap_err();
         let diagnostic = error
             .diagnostics
             .iter()
@@ -488,7 +489,7 @@ fn parses_the_config_the_apple_vless_url_importer_generates() {
       }
     }"#;
 
-    let parsed = parse_xray_json(raw).expect("importer config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("importer config should parse");
 
     let sniffing = parsed.config.inbounds[0]
         .sniffing
@@ -516,7 +517,7 @@ fn parses_xray_core_reality_split_routing_fixture() {
     let raw =
         include_str!("../../../tests/fixtures/configs/xray_core_reality_split_routing_full.json");
 
-    let parsed = parse_xray_json(raw).expect("fixture accepted by xray-core should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("fixture accepted by xray-core should parse");
 
     assert_eq!(
         parsed.config.routing.domain_strategy,
@@ -548,7 +549,8 @@ fn parses_xray_core_v05_phase2_oracle_fixture() {
     // pinned v26.7.28 `xray run -test -format json` binary before exercising
     // the Rust semantic model below.
     let raw = include_str!("../../../tests/fixtures/configs/v05_phase2_oracle.json");
-    let parsed = parse_xray_json(raw).expect("Phase 2 fixture accepted by Xray-core should parse");
+    let parsed =
+        parse_xray_json_legacy(raw).expect("Phase 2 fixture accepted by Xray-core should parse");
 
     let entry = &parsed.config.outbounds[0];
     let proxy = entry
@@ -610,7 +612,7 @@ fn sets_default_outbound_tag_to_first_outbound_tag() {
         "02030405",
     );
 
-    let parsed = parse_xray_json(&raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("config should parse");
 
     assert_eq!(parsed.config.default_outbound_tag.as_deref(), Some("proxy"));
 }
@@ -624,7 +626,7 @@ fn parses_freedom_outbound_as_direct_tcp_default() {
         ]
     }"#;
 
-    let parsed = parse_xray_json(raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("config should parse");
 
     assert_eq!(
         parsed.config.default_outbound_tag.as_deref(),
@@ -660,7 +662,7 @@ fn parses_xray_dns_outbound_rules_rewrite_and_user_level() {
         }"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("dns outbound should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("dns outbound should parse");
     let OutboundSettings::Dns(settings) = &parsed.config.outbounds[0].settings else {
         panic!("expected dns outbound");
     };
@@ -693,7 +695,8 @@ fn dns_outbound_non_empty_legacy_network_shadows_canonical_semantic_errors() {
             r#"{{ "rewriteNetwork": "{canonical}", "network": "tcp" }}"#,
         ));
 
-        let parsed = parse_xray_json(&raw).expect("legacy network must shadow canonical value");
+        let parsed =
+            parse_xray_json_legacy(&raw).expect("legacy network must shadow canonical value");
         let OutboundSettings::Dns(settings) = &parsed.config.outbounds[0].settings else {
             panic!("expected dns outbound");
         };
@@ -710,7 +713,8 @@ fn dns_outbound_empty_or_null_legacy_network_does_not_shadow_canonical_value() {
             r#"{{ "rewriteNetwork": "udp", "network": {legacy} }}"#,
         ));
 
-        let parsed = parse_xray_json(&raw).expect("empty legacy network must not shadow canonical");
+        let parsed =
+            parse_xray_json_legacy(&raw).expect("empty legacy network must not shadow canonical");
         let OutboundSettings::Dns(settings) = &parsed.config.outbounds[0].settings else {
             panic!("expected dns outbound");
         };
@@ -732,7 +736,8 @@ fn dns_outbound_legacy_address_shadows_canonical_env_and_empty_values() {
             r#"{{ "rewriteAddress": {canonical}, "address": "192.0.2.53" }}"#,
         ));
 
-        let parsed = parse_xray_json(&raw).expect("legacy address must shadow canonical value");
+        let parsed =
+            parse_xray_json_legacy(&raw).expect("legacy address must shadow canonical value");
         let OutboundSettings::Dns(settings) = &parsed.config.outbounds[0].settings else {
             panic!("expected dns outbound");
         };
@@ -750,7 +755,8 @@ fn dns_outbound_null_legacy_address_does_not_shadow_canonical_value() {
     let raw =
         raw_with_dns_outbound_settings(r#"{ "rewriteAddress": "192.0.2.53", "address": null }"#);
 
-    let parsed = parse_xray_json(&raw).expect("null legacy address must not shadow canonical");
+    let parsed =
+        parse_xray_json_legacy(&raw).expect("null legacy address must not shadow canonical");
     let OutboundSettings::Dns(settings) = &parsed.config.outbounds[0].settings else {
         panic!("expected dns outbound");
     };
@@ -799,7 +805,7 @@ fn omitted_or_null_dns_outbound_settings_use_xray_defaults() {
             }}"#
         );
 
-        let parsed = parse_xray_json(&raw).expect("default dns outbound should parse");
+        let parsed = parse_xray_json_legacy(&raw).expect("default dns outbound should parse");
         let OutboundSettings::Dns(settings) = &parsed.config.outbounds[0].settings else {
             panic!("expected dns outbound");
         };
@@ -809,11 +815,11 @@ fn omitted_or_null_dns_outbound_settings_use_xray_defaults() {
 
 #[test]
 fn dns_outbound_numeric_zero_qtype_is_wildcard_but_string_zero_is_type_zero() {
-    let numeric = parse_xray_json(&raw_with_dns_outbound_settings(
+    let numeric = parse_xray_json_legacy(&raw_with_dns_outbound_settings(
         r#"{ "rules": [{ "action": "direct", "qType": 0 }] }"#,
     ))
     .expect("numeric zero should parse");
-    let string = parse_xray_json(&raw_with_dns_outbound_settings(
+    let string = parse_xray_json_legacy(&raw_with_dns_outbound_settings(
         r#"{ "rules": [{ "action": "direct", "qType": "0" }] }"#,
     ))
     .expect("string zero should parse");
@@ -840,7 +846,7 @@ fn dns_outbound_numeric_zero_qtype_is_wildcard_but_string_zero_is_type_zero() {
 
 #[test]
 fn parses_canonical_dns_outbound_return_qtype_and_rcode() {
-    let parsed = parse_xray_json(&raw_with_dns_outbound_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_dns_outbound_settings(
         r#"{
           "rules": [{
             "action": "ReTuRn",
@@ -866,7 +872,7 @@ fn parses_canonical_dns_outbound_return_qtype_and_rcode() {
 
 #[test]
 fn dns_outbound_lowercase_qtype_and_reject_remain_warned_aliases() {
-    let parsed = parse_xray_json(&raw_with_dns_outbound_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_dns_outbound_settings(
         r#"{ "rules": [{ "action": "Reject", "qtype": 65 }] }"#,
     ))
     .expect("unambiguous legacy aliases should parse");
@@ -885,7 +891,7 @@ fn dns_outbound_lowercase_qtype_and_reject_remain_warned_aliases() {
 
 #[test]
 fn dns_outbound_reject_alias_allows_explicit_rcode_override() {
-    let parsed = parse_xray_json(&raw_with_dns_outbound_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_dns_outbound_settings(
         r#"{ "rules": [{ "action": "Reject", "rCode": 2 }] }"#,
     ))
     .expect("explicit rCode should disambiguate the legacy action");
@@ -910,7 +916,7 @@ fn rejects_mixed_canonical_and_legacy_dns_qtype_spellings() {
 fn normalizes_legacy_dns_outbound_policy_with_deprecation_warning() {
     let raw = raw_with_dns_outbound_settings(r#"{ "nonIPQuery": "skip", "blockTypes": [65, 28] }"#);
 
-    let parsed = parse_xray_json(&raw).expect("legacy dns outbound should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("legacy dns outbound should parse");
     let OutboundSettings::Dns(settings) = &parsed.config.outbounds[0].settings else {
         panic!("expected dns outbound");
     };
@@ -934,7 +940,7 @@ fn normalizes_legacy_dns_outbound_policy_with_deprecation_warning() {
 
 #[test]
 fn legacy_dns_outbound_reject_mode_maps_to_return_refused() {
-    let parsed = parse_xray_json(&raw_with_dns_outbound_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_dns_outbound_settings(
         r#"{ "nonIPQuery": "reject", "blockTypes": [65] }"#,
     ))
     .expect("legacy reject policy should parse");
@@ -1020,7 +1026,8 @@ fn rejects_invalid_dns_outbound_fields_with_precise_paths() {
 fn rejects_dns_outbound_rewrite_address_environment_reference_explicitly() {
     let raw = raw_with_dns_outbound_settings(r#"{ "rewriteAddress": "env:DNS_SERVER" }"#);
 
-    let error = parse_xray_json(&raw).expect_err("DNS rewrite env references are unsupported");
+    let error =
+        parse_xray_json_legacy(&raw).expect_err("DNS rewrite env references are unsupported");
 
     assert_eq!(error.diagnostics.len(), 1);
     assert_eq!(
@@ -1061,7 +1068,7 @@ fn parses_socks_inbound_with_udp_enabled() {
         ]
     }"#;
 
-    let parsed = parse_xray_json(raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("config should parse");
 
     assert_eq!(
         parsed.config.inbounds[0].protocol,
@@ -1094,7 +1101,7 @@ fn parses_socks_inbound_password_accounts_without_leaking_them() {
         ]
     }"#;
 
-    let parsed = parse_xray_json(raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("config should parse");
 
     assert_eq!(
         parsed.config.inbounds[0].protocol,
@@ -1137,7 +1144,8 @@ fn parses_socks_inbound_udp_flag_and_keeps_absent_udp_enabled() {
         ),
         (format!(r#""settings": {{ {password} }}"#), true, true),
     ] {
-        let parsed = parse_xray_json(&raw_with_inbound_extra(&extra)).expect("config should parse");
+        let parsed =
+            parse_xray_json_legacy(&raw_with_inbound_extra(&extra)).expect("config should parse");
 
         let InboundProtocol::Socks(socks) = &parsed.config.inbounds[0].protocol else {
             panic!("expected a socks inbound for {extra}");
@@ -1164,8 +1172,8 @@ fn parses_socks_inbound_udp_relay_ip() {
         (r#""ip": null"#, None),
         ("", None),
     ] {
-        let parsed =
-            parse_xray_json(&raw_with_socks_settings(settings)).expect("config should parse");
+        let parsed = parse_xray_json_legacy(&raw_with_socks_settings(settings))
+            .expect("config should parse");
         let InboundProtocol::Socks(socks) = &parsed.config.inbounds[0].protocol else {
             panic!("expected a socks inbound for {settings}");
         };
@@ -1241,7 +1249,7 @@ fn parses_dns_fake_ip_ipv4_pool() {
         ]
     }"#;
 
-    let parsed = parse_xray_json(raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("config should parse");
 
     assert_eq!(
         parsed.config.dns.fake_ip,
@@ -1268,7 +1276,7 @@ fn parses_explicit_dns_fake_ip_pool_size() {
         "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
     }"#;
 
-    let parsed = parse_xray_json(raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("config should parse");
 
     assert_eq!(parsed.config.dns.fake_ip.unwrap().pool_size, 4_096);
 }
@@ -1286,7 +1294,7 @@ fn defaults_dns_fake_ip_pool_size_to_usable_address_count_for_small_pool() {
         "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
     }"#;
 
-    let parsed = parse_xray_json(raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("config should parse");
 
     assert_eq!(parsed.config.dns.fake_ip.unwrap().pool_size, 1);
 }
@@ -1383,7 +1391,7 @@ fn freedom_redirect_parses_and_a_malformed_one_reports_its_path() {
         ]
     }"#;
 
-    let parsed = parse_xray_json(raw).expect("redirect should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("redirect should parse");
     let OutboundSettings::Freedom(settings) = &parsed.config.outbounds[0].settings else {
         panic!("freedom parses to freedom");
     };
@@ -1399,7 +1407,7 @@ fn freedom_redirect_parses_and_a_malformed_one_reports_its_path() {
 fn parses_ip_if_non_match_routing_domain_strategy() {
     let raw = raw_with_routing(r#""domainStrategy": "IPIfNonMatch""#);
 
-    let parsed = parse_xray_json(&raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("config should parse");
 
     assert_eq!(
         parsed.config.routing.domain_strategy,
@@ -1411,7 +1419,7 @@ fn parses_ip_if_non_match_routing_domain_strategy() {
 fn parses_ip_on_demand_routing_domain_strategy() {
     let raw = raw_with_routing(r#""domainStrategy": "IPOnDemand""#);
 
-    let parsed = parse_xray_json(&raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("config should parse");
     assert_eq!(
         parsed.config.routing.domain_strategy,
         RoutingDomainStrategy::IpOnDemand
@@ -1436,7 +1444,8 @@ fn routing_domain_strategy_ignores_case_and_reads_unknown_as_as_is() {
         (r#""UseIPv4""#, RoutingDomainStrategy::AsIs, true),
     ] {
         let raw = raw_with_routing(&format!(r#""domainStrategy": {strategy}"#));
-        let parsed = parse_xray_json(&raw).unwrap_or_else(|error| panic!("{strategy}: {error:?}"));
+        let parsed =
+            parse_xray_json_legacy(&raw).unwrap_or_else(|error| panic!("{strategy}: {error:?}"));
         assert_eq!(
             parsed.config.routing.domain_strategy, expected,
             "{strategy}"
@@ -1466,7 +1475,7 @@ fn parses_field_routing_rule_with_inbound_tag() {
         }]"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("config should parse");
 
     assert_eq!(parsed.config.routing.rules.len(), 1);
     assert_eq!(
@@ -1492,7 +1501,7 @@ fn parses_xray_routing_network_and_port_selectors() {
         }]"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("network and port routing should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("network and port routing should parse");
     let rule = &parsed.config.routing.rules[0];
 
     assert_eq!(rule.networks, Some(vec![Network::Udp, Network::Tcp]));
@@ -1514,7 +1523,7 @@ fn parses_routing_network_array_and_numeric_port() {
         }]"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("routing selectors should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("routing selectors should parse");
     let rule = &parsed.config.routing.rules[0];
 
     assert_eq!(rule.networks, Some(vec![Network::Udp]));
@@ -1558,7 +1567,7 @@ fn parses_field_routing_rule_with_rule_tag() {
         }]"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("config should parse");
 
     assert_eq!(parsed.config.routing.rules.len(), 1);
 }
@@ -1573,7 +1582,7 @@ fn accepts_routing_rule_with_missing_outbound_tag_reference() {
         }]"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("config should parse");
 
     assert_eq!(
         parsed.config.routing.rules[0].target,
@@ -1591,7 +1600,7 @@ fn parses_field_routing_rule_with_domain_suffix() {
         }]"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("config should parse");
 
     assert_eq!(parsed.config.routing.rules.len(), 1);
     assert!(parsed.config.routing.rules[0].matches_domain(Some("api.example.com")));
@@ -1610,7 +1619,7 @@ fn parses_field_routing_rule_with_plain_keyword_domain_and_domains_alias() {
         }]"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("config should parse");
 
     assert_eq!(parsed.config.routing.rules.len(), 1);
     // As in Xray-core, `domains` replaces `domain` when both are given.
@@ -1630,7 +1639,7 @@ fn parses_field_routing_ip_matchers() {
         }]"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("config should parse");
 
     assert_eq!(parsed.config.routing.rules.len(), 1);
     assert!(
@@ -1661,7 +1670,7 @@ fn routing_geoip_private_matches_xray_core_private_set() {
         }]"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("config should parse");
     let rule = &parsed.config.routing.rules[0];
 
     for address in [
@@ -1703,7 +1712,7 @@ fn parses_field_routing_inverse_ip_matchers() {
         }]"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("config should parse");
 
     assert_eq!(parsed.config.routing.rules.len(), 1);
     assert!(parsed.config.routing.rules[0].matches_ip(Some(&IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)))));
@@ -1738,7 +1747,7 @@ fn a_geosite_selection_without_domains_matches_nothing() {
     );
 
     let parsed =
-        parse_xray_json_with_geodata_dirs(&raw, &[asset_dir]).expect("config should parse");
+        parse_xray_json_legacy_with_geodata_dirs(&raw, &[asset_dir]).expect("config should parse");
 
     // Xray-core keeps the condition, so the rule matches no domain rather
     // than every one.
@@ -1779,7 +1788,7 @@ fn large_geosite_categories_fit_the_domain_matcher_budget() {
         r#""rules": [{"domain": ["geosite:ads"], "outboundTag": "proxy"},
                      {"domain": ["geosite:cn"], "outboundTag": "proxy"}]"#,
     );
-    let parsed = parse_xray_json_with_geodata_dirs(&raw, std::slice::from_ref(&asset_dir))
+    let parsed = parse_xray_json_legacy_with_geodata_dirs(&raw, std::slice::from_ref(&asset_dir))
         .expect("both categories should load");
     let ads = &parsed.config.routing.rules[0];
     assert!(ads.matches_domain(Some("ads203232.example")));
@@ -1790,7 +1799,7 @@ fn large_geosite_categories_fit_the_domain_matcher_budget() {
 
     let raw =
         raw_with_routing(r#""rules": [{"domain": ["geosite:too-many"], "outboundTag": "proxy"}]"#);
-    let error = parse_xray_json_with_geodata_dirs(&raw, std::slice::from_ref(&asset_dir))
+    let error = parse_xray_json_legacy_with_geodata_dirs(&raw, std::slice::from_ref(&asset_dir))
         .expect_err("an entry beyond the limit should be refused");
     let message = &error.diagnostics[0].message;
     assert!(
@@ -1829,7 +1838,8 @@ fn dns_geosite_selections_without_domains_match_nothing() {
         }]
     }"#;
 
-    let parsed = parse_xray_json_with_geodata_dirs(raw, &[asset_dir]).expect("config should parse");
+    let parsed =
+        parse_xray_json_legacy_with_geodata_dirs(raw, &[asset_dir]).expect("config should parse");
 
     let DnsServerConfig::Policy(empty) = &parsed.config.dns.servers[0] else {
         panic!("expected a policy server");
@@ -1902,7 +1912,7 @@ fn parses_geosite_and_geoip_dat_routing_matchers() {
     );
 
     let parsed =
-        parse_xray_json_with_geodata_dirs(&raw, &[asset_dir]).expect("config should parse");
+        parse_xray_json_legacy_with_geodata_dirs(&raw, &[asset_dir]).expect("config should parse");
 
     let all_site_rule = &parsed.config.routing.rules[0];
     assert!(all_site_rule.matches_domain(Some("cdn-sample.test")));
@@ -1949,7 +1959,7 @@ fn parses_ext_geodata_rules_from_named_files_and_inverse_geoip() {
     );
 
     let parsed =
-        parse_xray_json_with_geodata_dirs(&raw, &[asset_dir]).expect("config should parse");
+        parse_xray_json_legacy_with_geodata_dirs(&raw, &[asset_dir]).expect("config should parse");
 
     assert!(parsed.config.routing.rules[0].matches_domain(Some("api.direct.test")));
     assert!(parsed.config.routing.rules[0].matches_ip(Some(&IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)))));
@@ -1990,7 +2000,7 @@ fn negated_cidrs_and_negated_geoip_codes_in_one_ip_list_are_separate_matchers() 
     );
 
     let parsed =
-        parse_xray_json_with_geodata_dirs(&raw, &[asset_dir]).expect("config should parse");
+        parse_xray_json_legacy_with_geodata_dirs(&raw, &[asset_dir]).expect("config should parse");
     let rules = &parsed.config.routing.rules;
     let matches = |rule: usize, ip: [u8; 4]| rules[rule].matches_ip(Some(&IpAddr::from(ip)));
 
@@ -2027,7 +2037,7 @@ fn rejects_missing_geodata_code_with_path() {
         }]"#,
     );
 
-    let err = parse_xray_json_with_geodata_dirs(&raw, &[asset_dir]).unwrap_err();
+    let err = parse_xray_json_legacy_with_geodata_dirs(&raw, &[asset_dir]).unwrap_err();
 
     assert_eq!(err.diagnostics[0].severity, DiagnosticSeverity::Error);
     assert_eq!(
@@ -2085,7 +2095,7 @@ fn parses_field_routing_rule_with_regex_domain_matcher() {
         }]"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("config should parse");
 
     assert!(parsed.config.routing.rules[0].matches_domain(Some("api.example.com")));
     assert!(!parsed.config.routing.rules[0].matches_domain(Some("example.com")));
@@ -2099,7 +2109,7 @@ fn rejects_routing_rule_count_above_global_budget_before_building_rules() {
         .join(",");
     let raw = raw_with_routing(&format!(r#""rules":[{rules}]"#));
 
-    let error = parse_xray_json(&raw).unwrap_err();
+    let error = parse_xray_json_legacy(&raw).unwrap_err();
 
     assert_eq!(
         error.diagnostics[0].path.as_deref(),
@@ -2145,7 +2155,7 @@ fn parses_xray_routing_balancer_and_balancer_rule_target() {
         }]"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("balancer config should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("balancer config should parse");
     let balancer = &parsed.config.routing.balancers[0];
     assert_eq!(balancer.tag, "automatic");
     assert_eq!(balancer.selectors, vec!["pro"]);
@@ -2168,7 +2178,8 @@ fn routing_balancer_selector_string_splits_at_commas_like_xray_core() {
             r#""balancers": [{{ "tag": "automatic", "selector": {selector} }}],
             "rules": [{{ "type": "field", "network": "tcp", "balancerTag": "automatic" }}]"#
         ));
-        parse_xray_json(&raw).map(|parsed| parsed.config.routing.balancers[0].selectors.clone())
+        parse_xray_json_legacy(&raw)
+            .map(|parsed| parsed.config.routing.balancers[0].selectors.clone())
     };
     assert_eq!(balancer(r#""pro,dir""#).unwrap(), vec!["pro", "dir"]);
     assert_eq!(balancer(r#"["pro", "dir"]"#).unwrap(), vec!["pro", "dir"]);
@@ -2181,7 +2192,7 @@ fn routing_balancer_selector_string_splits_at_commas_like_xray_core() {
 fn routing_balancer_defaults_to_random_and_accepts_empty_prefix() {
     let raw = raw_with_routing(r#""balancers": [{ "tag": "all", "selector": [""] }]"#);
 
-    let parsed = parse_xray_json(&raw).expect("default random balancer should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("default random balancer should parse");
 
     assert_eq!(
         parsed.config.routing.balancers[0].strategy,
@@ -2214,7 +2225,7 @@ fn parses_least_ping_routing_balancer_strategy() {
         }]"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("leastPing balancer should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("leastPing balancer should parse");
 
     assert_eq!(
         parsed.config.routing.balancers[0].strategy,
@@ -2245,7 +2256,7 @@ fn balancer_strategy_settings_outside_least_load_are_ignored_objects_or_null() {
                   "strategy": {{ "type": "{kind}", "settings": {settings} }}
                 }}]"#
             ));
-            let parsed = parse_xray_json(&raw)
+            let parsed = parse_xray_json_legacy(&raw)
                 .unwrap_or_else(|error| panic!("{kind} {settings}: {error:?}"));
             assert_eq!(
                 parsed.config.routing.balancers[0].strategy, expected,
@@ -2269,7 +2280,7 @@ fn balancer_strategy_settings_outside_least_load_are_ignored_objects_or_null() {
                   "strategy": {{ "type": "{kind}", "settings": {settings} }}
                 }}]"#
             ));
-            let error = parse_xray_json(&raw).unwrap_err();
+            let error = parse_xray_json_legacy(&raw).unwrap_err();
             let diagnostic = error
                 .diagnostics
                 .iter()
@@ -2294,7 +2305,7 @@ fn balancer_strategy_settings_outside_least_load_are_ignored_objects_or_null() {
               "strategy": {strategy}
             }}]"#
         ));
-        let parsed = parse_xray_json(&raw).expect("default random settings should parse");
+        let parsed = parse_xray_json_legacy(&raw).expect("default random settings should parse");
         assert_eq!(
             parsed.config.routing.balancers[0].strategy,
             xray_config::RoutingBalancerStrategy::Random,
@@ -2342,7 +2353,7 @@ fn parses_bounded_least_load_routing_balancer_strategy() {
         }]"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("bounded leastLoad should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("bounded leastLoad should parse");
     let xray_config::RoutingBalancerStrategy::LeastLoad(settings) =
         &parsed.config.routing.balancers[0].strategy
     else {
@@ -2371,7 +2382,7 @@ fn least_load_accepts_regex_and_automatic_costs_and_rejects_invalid_ones() {
           "strategy": { "type": "leastLoad" }
         }]"#,
     );
-    let parsed = parse_xray_json(&defaults).expect("leastLoad defaults should parse");
+    let parsed = parse_xray_json_legacy(&defaults).expect("leastLoad defaults should parse");
     assert_eq!(
         parsed.config.routing.balancers[0].strategy,
         xray_config::RoutingBalancerStrategy::LeastLoad(Default::default())
@@ -2405,7 +2416,7 @@ fn least_load_accepts_regex_and_automatic_costs_and_rejects_invalid_ones() {
           }
         }]"#,
     );
-    let parsed = parse_xray_json(&regex_cost).expect("regexp cost should parse");
+    let parsed = parse_xray_json_legacy(&regex_cost).expect("regexp cost should parse");
     let xray_config::RoutingBalancerStrategy::LeastLoad(settings) =
         &parsed.config.routing.balancers[0].strategy
     else {
@@ -2435,7 +2446,7 @@ fn least_load_accepts_regex_and_automatic_costs_and_rejects_invalid_ones() {
               }}
             }}]"#
         ));
-        let parsed = parse_xray_json(&raw).expect("automatic cost should parse");
+        let parsed = parse_xray_json_legacy(&raw).expect("automatic cost should parse");
         let xray_config::RoutingBalancerStrategy::LeastLoad(settings) =
             &parsed.config.routing.balancers[0].strategy
         else {
@@ -2490,7 +2501,7 @@ fn parses_xray_observatory_with_compound_duration() {
         }"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("observatory should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("observatory should parse");
     let observatory = parsed.config.observatory.expect("observatory model");
 
     assert_eq!(observatory.subject_selectors, vec!["proxy-", "direct"]);
@@ -2501,7 +2512,7 @@ fn parses_xray_observatory_with_compound_duration() {
 
 #[test]
 fn observatory_uses_xray_defaults() {
-    let parsed = parse_xray_json(&raw_with_observatory("{}"))
+    let parsed = parse_xray_json_legacy(&raw_with_observatory("{}"))
         .expect("empty observatory should use defaults");
     let observatory = parsed.config.observatory.expect("observatory model");
 
@@ -2519,7 +2530,7 @@ fn observatory_uses_xray_defaults() {
 
 #[test]
 fn observatory_zero_duration_uses_xray_default_interval() {
-    let parsed = parse_xray_json(&raw_with_observatory(r#"{"probeInterval":"0s"}"#))
+    let parsed = parse_xray_json_legacy(&raw_with_observatory(r#"{"probeInterval":"0s"}"#))
         .expect("zero Xray duration should select the observer default");
 
     assert_eq!(
@@ -2554,7 +2565,7 @@ fn parses_enabled_inbound_sniffing() {
         }"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("config should parse");
     let sniffing = parsed.config.inbounds[0]
         .sniffing
         .as_ref()
@@ -2603,14 +2614,16 @@ fn rejects_socks_udp_non_bool_with_path() {
 
 #[test]
 fn root_mux_is_ignored_like_v261222() {
-    let without = parse_xray_json(&raw_with_outbound_extra("")).expect("config should parse");
+    let without =
+        parse_xray_json_legacy(&raw_with_outbound_extra("")).expect("config should parse");
     for extra in [
         r#""mux": 42"#,
         r#""mux": { "enabled": true }"#,
         r#""mux": { "enabled": false, "concurrency": 8 }"#,
         r#""mux": null"#,
     ] {
-        let parsed = parse_xray_json(&raw_with_outbound_extra(extra)).expect("config should parse");
+        let parsed =
+            parse_xray_json_legacy(&raw_with_outbound_extra(extra)).expect("config should parse");
         assert_eq!(parsed.config, without.config, "{extra}");
         assert!(parsed.config.outbounds[0].mux.is_none(), "{extra}");
         assert!(
@@ -2629,7 +2642,9 @@ fn settings_multiplex_parses_exact_values() {
     let raw = raw_with_outbound_extra(
         r#""settings": {"address":"127.0.0.1","port":443,"id":"00010203-0405-0607-0809-0a0b0c0d0e0f","encryption":"none","multiplex":{"maxInnerConns":4,"xudpMaxInnerConns":8,"maxReuseTimes":32,"xudpMaxReuseTimes":64,"xudpProxyUDP443":"allow"}}"#,
     );
-    let config = parse_xray_json(&raw).expect("config should parse").config;
+    let config = parse_xray_json_legacy(&raw)
+        .expect("config should parse")
+        .config;
     let mux = config.outbounds[0].mux.as_ref().expect("multiplex");
     assert_eq!((mux.concurrency, mux.xudp_concurrency), (4, 8));
     assert_eq!((mux.max_reuse_times, mux.xudp_max_reuse_times), (32, 64));
@@ -2657,7 +2672,7 @@ fn parses_transport_layer_outbound_proxy_settings() {
       ]
     }"#;
 
-    let parsed = parse_xray_json(raw).expect("transport-layer chain should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("transport-layer chain should parse");
     let proxy = parsed.config.outbounds[0]
         .proxy_settings
         .as_ref()
@@ -2706,7 +2721,8 @@ fn tls_allow_insecure_false_and_null_keep_verification_enabled() {
         let raw = raw_with_tls_settings(&format!(
             r#""serverName": "server.example", "allowInsecure": {value}"#
         ));
-        let parsed = parse_xray_json(&raw).expect("false/null preserve certificate verification");
+        let parsed =
+            parse_xray_json_legacy(&raw).expect("false/null preserve certificate verification");
         let StreamSecurity::Tls(tls) = &parsed.config.outbounds[0].stream.security else {
             panic!("expected TLS security");
         };
@@ -2754,7 +2770,7 @@ fn rejects_tls_from_mitm_context_sentinels_with_paths() {
 #[test]
 fn parses_tls_fingerprint() {
     let raw = raw_with_tls_settings(r#""serverName": "server.example", "fingerprint": "firefox""#);
-    let parsed = parse_xray_json(&raw).expect("a TLS fingerprint should be accepted");
+    let parsed = parse_xray_json_legacy(&raw).expect("a TLS fingerprint should be accepted");
 
     let StreamSecurity::Tls(tls) = &parsed.config.outbounds[0].stream.security else {
         panic!("expected tls security");
@@ -2772,7 +2788,7 @@ fn parses_tls_peer_certificate_pins_with_xray_hex_grammar() {
     let raw = raw_with_tls_settings(&format!(
         r#""serverName": "server.example", "pinnedPeerCertSha256": " , {openssl},, {compact} , ""#
     ));
-    let parsed = parse_xray_json(&raw).expect("valid full-DER SHA-256 pins should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("valid full-DER SHA-256 pins should parse");
 
     let StreamSecurity::Tls(tls) = &parsed.config.outbounds[0].stream.security else {
         panic!("expected tls security");
@@ -2789,7 +2805,7 @@ fn parses_tls_verification_names_with_xray_comma_and_trim_grammar() {
     let raw = raw_with_tls_settings(
         r#""serverName": "sni.example", "verifyPeerCertByName": " first.example , , 127.0.0.1, SECOND.example ""#,
     );
-    let parsed = parse_xray_json(&raw).expect("valid TLS verification names should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("valid TLS verification names should parse");
 
     let StreamSecurity::Tls(tls) = &parsed.config.outbounds[0].stream.security else {
         panic!("expected tls security");
@@ -2807,7 +2823,8 @@ fn accepts_empty_and_null_tls_verification_name_strings() {
         let raw = raw_with_tls_settings(&format!(
             r#""serverName": "server.example", "verifyPeerCertByName": {value}"#
         ));
-        let parsed = parse_xray_json(&raw).expect("empty Xray verification names should be inert");
+        let parsed =
+            parse_xray_json_legacy(&raw).expect("empty Xray verification names should be inert");
         let StreamSecurity::Tls(tls) = &parsed.config.outbounds[0].stream.security else {
             panic!("expected tls security");
         };
@@ -2834,7 +2851,7 @@ fn accepts_empty_and_null_tls_peer_certificate_pin_strings() {
         let raw = raw_with_tls_settings(&format!(
             r#""serverName": "server.example", "pinnedPeerCertSha256": {value}"#
         ));
-        let parsed = parse_xray_json(&raw).expect("empty Xray pin settings should be inert");
+        let parsed = parse_xray_json_legacy(&raw).expect("empty Xray pin settings should be inert");
         let StreamSecurity::Tls(tls) = &parsed.config.outbounds[0].stream.security else {
             panic!("expected tls security");
         };
@@ -2864,7 +2881,7 @@ fn rejects_invalid_tls_peer_certificate_pins_with_path() {
 #[test]
 fn defaults_missing_tls_fingerprint_to_chrome() {
     let raw = raw_with_tls_settings(r#""serverName": "server.example""#);
-    let parsed = parse_xray_json(&raw).expect("TLS without a fingerprint should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("TLS without a fingerprint should parse");
 
     let StreamSecurity::Tls(tls) = &parsed.config.outbounds[0].stream.security else {
         panic!("expected tls security");
@@ -2881,7 +2898,7 @@ fn defaults_missing_tls_fingerprint_to_chrome() {
 #[test]
 fn passes_the_unsafe_tls_fingerprint_sentinel_through() {
     let raw = raw_with_tls_settings(r#""serverName": "server.example", "fingerprint": "UNSAFE""#);
-    let parsed = parse_xray_json(&raw).expect("the unsafe sentinel should be accepted");
+    let parsed = parse_xray_json_legacy(&raw).expect("the unsafe sentinel should be accepted");
 
     let StreamSecurity::Tls(tls) = &parsed.config.outbounds[0].stream.security else {
         panic!("expected tls security");
@@ -2893,7 +2910,7 @@ fn passes_the_unsafe_tls_fingerprint_sentinel_through() {
 fn parses_tls_alpn_list() {
     let raw =
         raw_with_tls_settings(r#""serverName": "server.example", "alpn": ["h2", "http/1.1"]"#);
-    let parsed = parse_xray_json(&raw).expect("a TLS alpn list should be accepted");
+    let parsed = parse_xray_json_legacy(&raw).expect("a TLS alpn list should be accepted");
 
     let StreamSecurity::Tls(tls) = &parsed.config.outbounds[0].stream.security else {
         panic!("expected tls security");
@@ -2906,7 +2923,7 @@ fn rejects_unsupported_tls_fingerprint_with_path() {
     let raw =
         raw_with_tls_settings(r#""serverName": "server.example", "fingerprint": "nosuchbrowser""#);
 
-    let error = parse_xray_json(&raw).expect_err("an unknown fingerprint must be rejected");
+    let error = parse_xray_json_legacy(&raw).expect_err("an unknown fingerprint must be rejected");
 
     assert_eq!(error.diagnostics[0].severity, DiagnosticSeverity::Error);
     assert_eq!(
@@ -2945,7 +2962,8 @@ fn tls_alpn_takes_a_comma_separated_string_like_xray_core() {
         let raw = raw_with_tls_settings(&format!(
             r#""serverName": "server.example", "alpn": {alpn}"#
         ));
-        let parsed = parse_xray_json(&raw).unwrap_or_else(|error| panic!("{alpn}: {error:?}"));
+        let parsed =
+            parse_xray_json_legacy(&raw).unwrap_or_else(|error| panic!("{alpn}: {error:?}"));
         let StreamSecurity::Tls(tls) = &parsed.config.outbounds[0].stream.security else {
             panic!("expected tls security");
         };
@@ -2987,7 +3005,7 @@ fn rejects_tcp_header_type_with_path() {
 fn parses_raw_settings_alias() {
     let raw = raw_with_raw_settings(r#""header": { "type": "none" }"#);
 
-    let parsed = parse_xray_json(&raw).expect("rawSettings alias should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("rawSettings alias should parse");
 
     assert_eq!(parsed.config.outbounds[0].stream.network, Network::Tcp);
 }
@@ -3005,7 +3023,7 @@ fn rejects_raw_header_type_with_path() {
 #[test]
 fn parses_empty_sockopt_without_enabling_happy_eyeballs() {
     let raw = raw_with_sockopt("{}");
-    let parsed = parse_xray_json(&raw).expect("empty sockopt should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("empty sockopt should parse");
 
     assert!(parsed.config.outbounds[0]
         .stream
@@ -3017,7 +3035,7 @@ fn parses_empty_sockopt_without_enabling_happy_eyeballs() {
 #[test]
 fn parses_empty_happy_eyeballs_with_xray_defaults() {
     let raw = raw_with_sockopt(r#"{ "happyEyeballs": {} }"#);
-    let parsed = parse_xray_json(&raw).expect("empty happyEyeballs should use defaults");
+    let parsed = parse_xray_json_legacy(&raw).expect("empty happyEyeballs should use defaults");
 
     assert_eq!(
         parsed.config.outbounds[0]
@@ -3041,7 +3059,7 @@ fn parses_explicit_happy_eyeballs_raw_integer_values() {
           }
         }"#,
     );
-    let parsed = parse_xray_json(&raw).expect("happyEyeballs settings should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("happyEyeballs settings should parse");
 
     assert_eq!(
         parsed.config.outbounds[0]
@@ -3069,7 +3087,8 @@ fn preserves_explicit_zero_happy_eyeballs_integer_values() {
           }
         }"#,
     );
-    let parsed = parse_xray_json(&raw).expect("zero values should not be replaced by defaults");
+    let parsed =
+        parse_xray_json_legacy(&raw).expect("zero values should not be replaced by defaults");
 
     assert_eq!(
         parsed.config.outbounds[0]
@@ -3101,7 +3120,7 @@ fn rejects_unknown_sockopt_field_with_path() {
 }
 
 fn parsed_sockopt(sockopt: &str) -> xray_config::SocketOptions {
-    let parsed = parse_xray_json(&raw_with_sockopt(sockopt))
+    let parsed = parse_xray_json_legacy(&raw_with_sockopt(sockopt))
         .unwrap_or_else(|error| panic!("{sockopt}: {error:?}"));
     parsed.config.outbounds[0]
         .stream
@@ -3230,7 +3249,7 @@ fn sockopt_refuses_values_go_cannot_decode_with_path() {
         ("addressPortStrategy", r#""bogus""#),
     ] {
         let raw = raw_with_sockopt(&format!(r#"{{ "{field}": {value} }}"#));
-        let error = parse_xray_json(&raw).unwrap_err();
+        let error = parse_xray_json_legacy(&raw).unwrap_err();
         let path = format!("$.outbounds[0].streamSettings.sockopt.{field}");
         assert!(
             error
@@ -3257,7 +3276,7 @@ fn address_port_strategy_is_read_as_xray_core_reads_it() {
             "streamSettings": {"sockopt": sockopt}}]})
     };
     let strategy = |raw: serde_json::Value| {
-        parse_xray_json(&raw.to_string()).map(|parsed| {
+        parse_xray_json_legacy(&raw.to_string()).map(|parsed| {
             parsed.config.outbounds[0]
                 .stream
                 .socket_options
@@ -3286,7 +3305,7 @@ fn address_port_strategy_is_read_as_xray_core_reads_it() {
 
     let path = "$.outbounds[0].streamSettings.sockopt.addressPortStrategy";
     let refused = |raw: serde_json::Value, message: &str| {
-        let error = parse_xray_json(&raw.to_string()).unwrap_err();
+        let error = parse_xray_json_legacy(&raw.to_string()).unwrap_err();
         assert!(
             error.diagnostics.iter().any(|diagnostic| {
                 diagnostic.path.as_deref() == Some(path) && diagnostic.message.contains(message)
@@ -3322,7 +3341,7 @@ fn address_port_strategy_is_read_as_xray_core_reads_it() {
         {"tag": "fragment", "protocol": "freedom",
          "settings": {"fragment": {"packets": "tlshello", "length": "100-200", "interval": "1-2"}}}));
     let parsed =
-        parse_xray_json(&fragmented.to_string()).unwrap_or_else(|error| panic!("{error:?}"));
+        parse_xray_json_legacy(&fragmented.to_string()).unwrap_or_else(|error| panic!("{error:?}"));
     let outbound = &parsed.config.outbounds[0];
     assert!(outbound.proxy_settings.is_none());
     assert_eq!(
@@ -3342,7 +3361,8 @@ fn address_port_strategy_is_read_as_xray_core_reads_it() {
         "streamSettings": {"network": "xhttp", "xhttpSettings": {"mode": "packet-up", "path": "/x",
             "downloadSettings": {"address": "_down._tcp.corp.example", "port": 443, "network": "xhttp",
                 "xhttpSettings": {"path": "/x"}, "sockopt": {"addressPortStrategy": "SrvPortAndAddress"}}}}}]});
-    let parsed = parse_xray_json(&download.to_string()).unwrap_or_else(|error| panic!("{error:?}"));
+    let parsed =
+        parse_xray_json_legacy(&download.to_string()).unwrap_or_else(|error| panic!("{error:?}"));
     let xray_config::StreamTransport::Xhttp(xhttp) = &parsed.config.outbounds[0].stream.transport
     else {
         panic!("xhttp");
@@ -3373,7 +3393,7 @@ fn sockopt_refuses_custom_entries_go_cannot_decode_with_path() {
         (r#"{"opt": "1"}"#, "customSockopt"),
     ] {
         let raw = raw_with_sockopt(&format!(r#"{{ "customSockopt": {entries} }}"#));
-        let error = parse_xray_json(&raw).unwrap_err();
+        let error = parse_xray_json_legacy(&raw).unwrap_err();
         let path = format!("$.outbounds[0].streamSettings.sockopt.{path}");
         assert!(
             error
@@ -3471,7 +3491,7 @@ fn parses_dns_servers_and_hosts() {
         ]
     }"#;
 
-    let parsed = parse_xray_json(raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("config should parse");
 
     assert_eq!(
         parsed.config.dns.servers[0],
@@ -3524,7 +3544,7 @@ fn parses_dns_servers_and_hosts() {
 fn parses_tcp_dns_string_shorthand_as_default_policy() {
     let raw = raw_with_dns_servers(r#""tcp://192.0.2.53""#);
 
-    let parsed = parse_xray_json(&raw).expect("TCP DNS shorthand should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("TCP DNS shorthand should parse");
     assert_eq!(
         parsed.config.dns.servers,
         [DnsServerConfig::Policy(Box::new(DnsNameServerConfig {
@@ -3556,7 +3576,7 @@ fn parses_case_insensitive_tcp_dns_schemes_and_authority_forms() {
         "#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("TCP DNS authority forms should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("TCP DNS authority forms should parse");
     let actual = parsed
         .config
         .dns
@@ -3600,7 +3620,7 @@ fn parses_dns_over_tls_authority_forms_with_port_853_default() {
         "#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("DNS-over-TLS authority forms should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("DNS-over-TLS authority forms should parse");
     let actual = parsed
         .config
         .dns
@@ -3645,7 +3665,7 @@ fn parses_dns_over_https_urls_with_path_query_and_port_443_default() {
         "#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("DNS-over-HTTPS URLs should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("DNS-over-HTTPS URLs should parse");
     let actual = parsed
         .config
         .dns
@@ -3706,7 +3726,7 @@ fn dns_h2c_urls_keep_dispatch_port_path_and_policy() {
         {"address":"h2c+local://resolver.example?x=1", "port":5353}
     "#,
     );
-    let parsed = parse_xray_json(&raw).unwrap();
+    let parsed = parse_xray_json_legacy(&raw).unwrap();
     let servers = &parsed.config.dns.servers;
     let domain = DnsServerEndpoint::Domain {
         domain: "resolver.example".into(),
@@ -3773,7 +3793,7 @@ fn dns_over_https_object_ignores_sibling_port_and_keeps_policy_fields() {
         }"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("DNS-over-HTTPS object should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("DNS-over-HTTPS object should parse");
     let DnsServerConfig::Policy(server) = &parsed.config.dns.servers[0] else {
         panic!("DNS-over-HTTPS object must remain a policy server");
     };
@@ -3822,7 +3842,7 @@ fn parses_local_dns_over_quic_authority_forms_with_port_853_default() {
         "#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("local DNS-over-QUIC URLs should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("local DNS-over-QUIC URLs should parse");
     let actual = parsed
         .config
         .dns
@@ -3884,7 +3904,7 @@ fn tcp_dns_object_ignores_object_port_and_keeps_policy_fields() {
         }"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("TCP DNS object should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("TCP DNS object should parse");
     let DnsServerConfig::Policy(server) = &parsed.config.dns.servers[0] else {
         panic!("TCP DNS object must remain a policy server");
     };
@@ -3911,7 +3931,7 @@ fn tcp_dns_object_ignores_object_port_and_keeps_policy_fields() {
 #[test]
 fn classic_dns_shorthands_report_classic_transport() {
     let raw = raw_with_dns_servers(r#""192.0.2.53", "dns.example""#);
-    let parsed = parse_xray_json(&raw).expect("classic DNS shorthands should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("classic DNS shorthands should parse");
 
     assert!(parsed
         .config
@@ -3927,7 +3947,8 @@ fn other_dns_server_url_schemes_keep_mains_classic_fallback() {
         // A string reads as a classic server, as in Xray-core, where it
         // fails at run time: no load error that would refuse the profile.
         let raw = raw_with_dns_servers(&format!(r#""{address}""#));
-        let parsed = parse_xray_json(&raw).unwrap_or_else(|error| panic!("{address}: {error:?}"));
+        let parsed =
+            parse_xray_json_legacy(&raw).unwrap_or_else(|error| panic!("{address}: {error:?}"));
         let servers = &parsed.config.dns.servers;
         assert_eq!(servers.len(), 1, "{address}");
         assert_eq!(
@@ -3938,7 +3959,7 @@ fn other_dns_server_url_schemes_keep_mains_classic_fallback() {
 
         // An object address keeps main's own error for any scheme.
         let raw = raw_with_dns_servers(&format!(r#"{{ "address": "{address}", "port": 5353 }}"#));
-        let error = parse_xray_json(&raw).unwrap_err();
+        let error = parse_xray_json_legacy(&raw).unwrap_err();
         let diagnostic = error
             .diagnostics
             .iter()
@@ -3958,7 +3979,7 @@ fn other_dns_server_url_schemes_keep_mains_classic_fallback() {
         ("H2C+LOCAL://192.0.2.53:8080", DnsServerTransport::H2cLocal),
     ] {
         let raw = raw_with_dns_servers(&format!(r#""{address}""#));
-        let parsed = parse_xray_json(&raw).unwrap();
+        let parsed = parse_xray_json_legacy(&raw).unwrap();
         assert_eq!(
             parsed.config.dns.servers[0].transport(),
             transport,
@@ -4050,7 +4071,7 @@ fn parses_xray_dns_server_objects_and_fallback_policy() {
         ]
     }"#;
 
-    let parsed = parse_xray_json(raw).expect("object DNS servers should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("object DNS servers should parse");
     assert!(parsed.config.dns.disable_fallback);
     assert!(parsed.config.dns.disable_fallback_if_match);
     assert_eq!(parsed.config.dns.tag, "dns-global");
@@ -4137,7 +4158,7 @@ fn applies_xray_dns_tag_inheritance_without_generating_runtime_tags() {
               "outbounds": [{{ "protocol": "freedom", "tag": "direct" }}]
             }}"#
         );
-        let parsed = parse_xray_json(&raw).expect("Xray DNS tags should parse");
+        let parsed = parse_xray_json_legacy(&raw).expect("Xray DNS tags should parse");
 
         assert_eq!(parsed.config.dns.tag, expected_global);
         for server in &parsed.config.dns.servers[..4] {
@@ -4182,7 +4203,7 @@ fn parses_xray_dns_ip_filter_string_lists_and_soft_markers() {
         }"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("DNS IP filters should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("DNS IP filters should parse");
     let DnsServerConfig::Policy(server) = &parsed.config.dns.servers[0] else {
         panic!("expected policy DNS server");
     };
@@ -4216,7 +4237,7 @@ fn dns_ip_filters_canonicalize_ipv4_mapped_literals_like_xray() {
         }"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("mapped IPv4 DNS matcher should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("mapped IPv4 DNS matcher should parse");
     let DnsServerConfig::Policy(server) = &parsed.config.dns.servers[0] else {
         panic!("expected policy DNS server");
     };
@@ -4242,7 +4263,7 @@ fn dns_ip_filters_accept_xray_address_whitespace_brackets_and_empty_prefix() {
         }"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("Xray address forms should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("Xray address forms should parse");
     let DnsServerConfig::Policy(server) = &parsed.config.dns.servers[0] else {
         panic!("expected policy DNS server");
     };
@@ -4269,7 +4290,7 @@ fn uses_expect_ips_alias_only_when_expected_ips_is_empty() {
         }"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("empty expectedIPs should use expectIPs");
+    let parsed = parse_xray_json_legacy(&raw).expect("empty expectedIPs should use expectIPs");
     let DnsServerConfig::Policy(server) = &parsed.config.dns.servers[0] else {
         panic!("expected policy DNS server");
     };
@@ -4293,7 +4314,7 @@ fn treats_null_dns_ip_string_lists_as_empty() {
         }"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("null StringList should behave as empty");
+    let parsed = parse_xray_json_legacy(&raw).expect("null StringList should behave as empty");
     let DnsServerConfig::Policy(server) = &parsed.config.dns.servers[0] else {
         panic!("expected policy DNS server");
     };
@@ -4318,7 +4339,8 @@ fn nonempty_expected_ips_wins_without_parsing_expect_ips_rules() {
         }"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("nonempty expectedIPs should suppress expectIPs");
+    let parsed =
+        parse_xray_json_legacy(&raw).expect("nonempty expectedIPs should suppress expectIPs");
     let DnsServerConfig::Policy(server) = &parsed.config.dns.servers[0] else {
         panic!("expected policy DNS server");
     };
@@ -4356,7 +4378,7 @@ fn parses_dns_geoip_ext_rules_and_repeated_inverse_prefixes() {
         }"#,
     );
 
-    let parsed = parse_xray_json_with_geodata_dirs(&raw, std::slice::from_ref(&asset_dir))
+    let parsed = parse_xray_json_legacy_with_geodata_dirs(&raw, std::slice::from_ref(&asset_dir))
         .expect("DNS geodata IP filters should parse");
     let DnsServerConfig::Policy(server) = &parsed.config.dns.servers[0] else {
         panic!("expected policy DNS server");
@@ -4406,7 +4428,7 @@ fn dns_ip_filters_ignore_geoip_asset_reverse_flag() {
       "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
     }"#;
 
-    let parsed = parse_xray_json_with_geodata_dirs(raw, std::slice::from_ref(&asset_dir))
+    let parsed = parse_xray_json_legacy_with_geodata_dirs(raw, std::slice::from_ref(&asset_dir))
         .expect("DNS GeoIP filter should parse");
     let DnsServerConfig::Policy(server) = &parsed.config.dns.servers[0] else {
         panic!("expected policy DNS server");
@@ -4441,7 +4463,7 @@ fn dns_geoip_private_uses_the_configured_xray_asset() {
         }"#,
     );
 
-    let parsed = parse_xray_json_with_geodata_dirs(&raw, std::slice::from_ref(&asset_dir))
+    let parsed = parse_xray_json_legacy_with_geodata_dirs(&raw, std::slice::from_ref(&asset_dir))
         .expect("DNS geoip:private should load the Xray asset");
     let DnsServerConfig::Policy(server) = &parsed.config.dns.servers[0] else {
         panic!("expected policy DNS server");
@@ -4469,7 +4491,7 @@ fn parses_bounded_global_dns_cache_policy() {
         "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
     }"#;
 
-    let parsed = parse_xray_json(raw).expect("bounded DNS stale policy should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("bounded DNS stale policy should parse");
 
     assert!(!parsed.config.dns.disable_cache);
     assert!(parsed.config.dns.serve_stale);
@@ -4620,7 +4642,8 @@ fn parses_localhost_dns_servers_as_system_resolver_clients() {
         ),
     ] {
         let raw = raw_with_dns_servers(server);
-        let parsed = parse_xray_json(&raw).unwrap_or_else(|error| panic!("{server}: {error:?}"));
+        let parsed =
+            parse_xray_json_legacy(&raw).unwrap_or_else(|error| panic!("{server}: {error:?}"));
         assert!(
             parsed.diagnostics.is_empty(),
             "{server}: {:?}",
@@ -4670,7 +4693,7 @@ fn accepts_explicit_dns_transports_and_domains_containing_special_names() {
         "fakedns.example",
     ] {
         let raw = raw_with_dns_servers(&format!(r#""{address}""#));
-        let parsed = parse_xray_json(&raw).expect("ordinary DNS endpoints should parse");
+        let parsed = parse_xray_json_legacy(&raw).expect("ordinary DNS endpoints should parse");
         assert_eq!(parsed.config.dns.servers.len(), 1);
     }
 }
@@ -4692,7 +4715,7 @@ fn rejects_surrounding_whitespace_in_dns_server_addresses() {
 #[test]
 fn maps_zero_object_dns_server_port_to_xray_default() {
     let raw = raw_with_dns_servers(r#"{ "address": "192.0.2.53", "port": 0 }"#);
-    let parsed = parse_xray_json(&raw).expect("Xray object port zero should mean port 53");
+    let parsed = parse_xray_json_legacy(&raw).expect("Xray object port zero should mean port 53");
 
     let DnsServerConfig::Policy(server) = &parsed.config.dns.servers[0] else {
         panic!("expected policy DNS server");
@@ -4714,7 +4737,7 @@ fn maps_zero_and_null_dns_timeout_to_default_and_accepts_safe_boundary() {
             r#"{{ "address": "192.0.2.53", "timeoutMs": {timeout} }}"#
         ));
         let parsed =
-            parse_xray_json(&raw).expect("Xray zero-like timeout should select its default");
+            parse_xray_json_legacy(&raw).expect("Xray zero-like timeout should select its default");
 
         let DnsServerConfig::Policy(server) = &parsed.config.dns.servers[0] else {
             panic!("expected policy DNS server");
@@ -4748,7 +4771,7 @@ fn parses_xray_dns_query_strategy_aliases() {
         ("use-ip-v6", DnsQueryStrategy::UseIpv6),
     ] {
         let raw = raw_with_dns_query_strategy(&format!(r#""{raw_strategy}""#));
-        let parsed = parse_xray_json(&raw).expect("queryStrategy alias should parse");
+        let parsed = parse_xray_json_legacy(&raw).expect("queryStrategy alias should parse");
 
         assert_eq!(parsed.config.dns.query_strategy, expected, "{raw_strategy}");
     }
@@ -4767,13 +4790,13 @@ fn dns_use_system_is_use_ip_that_checks_the_system_routes() {
         "use-system",
     ] {
         let raw = raw_with_dns_query_strategy(&format!(r#""{strategy}""#));
-        let parsed = parse_xray_json(&raw).expect("UseSystem should parse");
+        let parsed = parse_xray_json_legacy(&raw).expect("UseSystem should parse");
         assert_eq!(parsed.config.dns.query_strategy, DnsQueryStrategy::UseIp);
         assert!(parsed.config.dns.check_system_routes, "{strategy}");
     }
     let raw = raw_with_dns_query_strategy(r#""UseIPv4""#);
     assert!(
-        !parse_xray_json(&raw)
+        !parse_xray_json_legacy(&raw)
             .unwrap()
             .config
             .dns
@@ -4788,7 +4811,7 @@ fn dns_use_system_is_use_ip_that_checks_the_system_routes() {
         ]},
         "outbounds": [{"tag": "direct", "protocol": "freedom"}]
     }"#;
-    let parsed = parse_xray_json(raw).expect("a server's UseSystem should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("a server's UseSystem should parse");
     let servers = &parsed.config.dns.servers;
     assert!(!parsed.config.dns.check_system_routes);
     assert_eq!(
@@ -4817,7 +4840,7 @@ fn rejects_invalid_dns_query_strategy_with_path() {
 #[test]
 fn parses_dns_host_ip_array_preserving_address_order() {
     let raw = raw_with_dns_host_target(r#"["192.0.2.10", "2001:db8::10"]"#);
-    let parsed = parse_xray_json(&raw).expect("DNS host IP array should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("DNS host IP array should parse");
 
     assert_eq!(
         parsed.config.dns.hosts.lookup("server.example"),
@@ -4835,7 +4858,7 @@ fn unprefixed_dns_host_key_is_an_exact_match_like_xray() {
         "inbounds": [],
         "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
     }"#;
-    let parsed = parse_xray_json(raw).expect("bare DNS host key should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("bare DNS host key should parse");
     let hosts = &parsed.config.dns.hosts;
 
     assert_eq!(hosts.len(), 1);
@@ -4856,7 +4879,7 @@ fn unprefixed_dns_host_key_accepts_ip_arrays() {
         "inbounds": [],
         "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
     }"#;
-    let parsed = parse_xray_json(raw).expect("bare DNS host IP array should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("bare DNS host IP array should parse");
 
     assert_eq!(
         parsed.config.dns.hosts.lookup("proxy.example"),
@@ -4906,7 +4929,7 @@ fn numbered_dns_servers(count: usize) -> String {
 fn accepts_thirty_two_dns_servers() {
     let raw = raw_with_dns_servers(&numbered_dns_servers(32));
 
-    let parsed = parse_xray_json(&raw).expect("32 DNS servers should be supported");
+    let parsed = parse_xray_json_legacy(&raw).expect("32 DNS servers should be supported");
 
     assert_eq!(parsed.config.dns.servers.len(), 32);
 }
@@ -4915,7 +4938,7 @@ fn accepts_thirty_two_dns_servers() {
 fn rejects_more_than_thirty_two_dns_servers() {
     let raw = raw_with_dns_servers(&numbered_dns_servers(33));
 
-    let error = parse_xray_json(&raw).unwrap_err();
+    let error = parse_xray_json_legacy(&raw).unwrap_err();
 
     assert_eq!(error.diagnostics[0].path.as_deref(), Some("$.dns.servers"));
     assert!(error.diagnostics[0].message.contains("33 servers"));
@@ -4956,7 +4979,7 @@ fn rejects_tunnel_local_dns_addresses_as_upstreams() {
         "[::ffff:198.18.0.2]:5353",
     ] {
         let raw = raw_with_dns_servers(&format!(r#""{server}""#));
-        let error = parse_xray_json(&raw).unwrap_err();
+        let error = parse_xray_json_legacy(&raw).unwrap_err();
 
         assert_eq!(
             error.diagnostics[0].path.as_deref(),
@@ -4972,7 +4995,7 @@ fn rejects_tunnel_local_dns_addresses_as_upstreams() {
 #[test]
 fn parses_bracketed_ipv6_dns_server_with_numeric_scope_id() {
     let raw = raw_with_dns_servers(r#""[fe80::53%2]:5353""#);
-    let parsed = parse_xray_json(&raw).unwrap();
+    let parsed = parse_xray_json_legacy(&raw).unwrap();
 
     let DnsServerConfig::Ip(SocketAddr::V6(server)) = parsed.config.dns.servers[0] else {
         panic!("numeric IPv6 scope id must remain an IP-literal upstream");
@@ -5004,7 +5027,7 @@ fn parses_policy_level_fields_as_optional_values() {
         ]
     }"#;
 
-    let parsed = parse_xray_json(raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("config should parse");
 
     let level0 = parsed.config.policy.levels.get(&0).expect("level 0");
     assert_eq!(level0.handshake, Some(10));
@@ -5030,7 +5053,7 @@ fn rejects_unsupported_outbound_protocol_with_path() {
         ]
     }"#;
 
-    let err = parse_xray_json(raw).unwrap_err();
+    let err = parse_xray_json_legacy(raw).unwrap_err();
     assert_eq!(err.diagnostics[0].severity, DiagnosticSeverity::Error);
     assert_eq!(
         err.diagnostics[0].path.as_deref(),
@@ -5050,7 +5073,7 @@ fn rejects_invalid_reality_public_key_length_with_path() {
       }]
     }"#;
 
-    let err = parse_xray_json(raw).unwrap_err();
+    let err = parse_xray_json_legacy(raw).unwrap_err();
     assert_eq!(err.diagnostics[0].severity, DiagnosticSeverity::Error);
     assert_eq!(
         err.diagnostics[0].path.as_deref(),
@@ -5136,7 +5159,7 @@ fn accepts_missing_none_and_explicit_none_vless_user_encryption() {
     ] {
         let raw = vless_raw(users, "", 443, valid_public_key(), "02030405");
 
-        let parsed = parse_xray_json(&raw).expect("config should parse");
+        let parsed = parse_xray_json_legacy(&raw).expect("config should parse");
         let OutboundSettings::Vless(vless) = &parsed.config.outbounds[0].settings else {
             panic!("expected vless outbound");
         };
@@ -5157,7 +5180,7 @@ fn accepts_bounded_vless_sessions_chains_and_padding_without_exposing_keys() {
                 r#""users": [{{"id": "00010203-0405-0607-0809-0a0b0c0d0e0f", "encryption": "{encryption}"}}]"#
             );
             let raw = vless_raw(&users, "", 443, key, "02030405");
-            let parsed = parse_xray_json(&raw).unwrap();
+            let parsed = parse_xray_json_legacy(&raw).unwrap();
             let OutboundSettings::Vless(vless) = &parsed.config.outbounds[0].settings else {
                 panic!("VLESS")
             };
@@ -5189,7 +5212,7 @@ fn rejects_vless_encryption_type_and_unsupported_shape_with_redacted_path() {
         );
         let raw = vless_raw(&users, "", 443, valid_public_key(), "02030405");
         assert_parse_error_path(&raw, "$.outbounds[0].settings.vnext[0].users[0].encryption");
-        let error = parse_xray_json(&raw).unwrap_err();
+        let error = parse_xray_json_legacy(&raw).unwrap_err();
         assert!(!format!("{error:?} {error}").contains(key));
     }
 }
@@ -5204,7 +5227,7 @@ fn encryption_accepts_vision_on_supported_carriers() {
                         "users": [{"id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
                             "encryption": format!("mlkem768x25519plus.{mode}.1rtt.{}", valid_public_key()), "flow": flow}]}]},
                     "streamSettings": {"network": network, "security": "none"}}]});
-                parse_xray_json(&raw.to_string())
+                parse_xray_json_legacy(&raw.to_string())
                     .unwrap_or_else(|error| panic!("{network}/{flow}/{mode}: {error}"));
             }
         }
@@ -5230,7 +5253,7 @@ fn plaintext_guard_uses_first_selected_vless_user() {
         .as_array_mut()
         .unwrap()
         .swap(0, 1);
-    assert!(parse_xray_json(&config.to_string()).is_ok());
+    assert!(parse_xray_json_legacy(&config.to_string()).is_ok());
 }
 
 #[test]
@@ -5249,7 +5272,8 @@ fn plaintext_vless_accepts_xray_private_test_and_dotless_servers() {
             address,
             r#""network": "tcp", "security": "none""#,
         );
-        parse_xray_json(&raw).unwrap_or_else(|error| panic!("{address} should be exempt: {error}"));
+        parse_xray_json_legacy(&raw)
+            .unwrap_or_else(|error| panic!("{address} should be exempt: {error}"));
     }
 }
 
@@ -5274,7 +5298,7 @@ fn plaintext_vless_intentionally_rejects_public_legacy_vnext_servers() {
             address,
             r#""network": "tcp", "security": "none""#,
         );
-        let error = parse_xray_json(&raw).unwrap_err();
+        let error = parse_xray_json_legacy(&raw).unwrap_err();
         assert_eq!(
             error.diagnostics[0].path.as_deref(),
             Some("$.outbounds[0].settings.vnext[0].address")
@@ -5297,7 +5321,7 @@ fn public_vless_servers_remain_valid_with_tls_or_reality() {
         "proxy.example.com",
         r#""network": "tcp", "security": "tls", "tlsSettings": { "serverName": "proxy.example.com" }"#,
     );
-    parse_xray_json(&tls).expect("TLS should permit a public VLESS server");
+    parse_xray_json_legacy(&tls).expect("TLS should permit a public VLESS server");
 
     let reality = vless_raw_with_address(
         "2606:4700:4700::1111",
@@ -5307,7 +5331,7 @@ fn public_vless_servers_remain_valid_with_tls_or_reality() {
         valid_public_key(),
         "02030405",
     );
-    parse_xray_json(&reality).expect("REALITY should permit a public VLESS server");
+    parse_xray_json_legacy(&reality).expect("REALITY should permit a public VLESS server");
 }
 
 #[test]
@@ -5324,7 +5348,7 @@ fn accepts_vless_user_security_auto_and_parses_level() {
         "02030405",
     );
 
-    let parsed = parse_xray_json(&raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("config should parse");
     let OutboundSettings::Vless(vless) = &parsed.config.outbounds[0].settings else {
         panic!("expected vless outbound");
     };
@@ -5367,7 +5391,7 @@ fn accepts_missing_empty_and_vision_vless_user_flow() {
     ] {
         let raw = vless_raw(users, "", 443, valid_public_key(), "02030405");
 
-        let parsed = parse_xray_json(&raw).expect("config should parse");
+        let parsed = parse_xray_json_legacy(&raw).expect("config should parse");
         let OutboundSettings::Vless(vless) = &parsed.config.outbounds[0].settings else {
             panic!("expected vless outbound");
         };
@@ -5430,7 +5454,7 @@ fn parses_raw_stream_network_alias() {
         "02030405",
     );
 
-    let parsed = parse_xray_json(&raw).expect("`raw` network alias should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("`raw` network alias should parse");
 
     assert_eq!(parsed.config.outbounds[0].stream.network, Network::Tcp);
     assert!(parsed.diagnostics.is_empty());
@@ -5479,7 +5503,7 @@ fn rejects_non_string_stream_network_with_path() {
 
 #[test]
 fn null_stream_network_selects_raw_like_xray_pointer_config() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": null, "security": "none""#,
     ))
     .expect("null network is an absent TransportProtocol pointer");
@@ -5492,7 +5516,7 @@ fn null_stream_network_selects_raw_like_xray_pointer_config() {
 
 #[test]
 fn stream_method_alias_has_priority_but_both_fields_require_string_shape() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""method": "raw", "network": "not-a-transport", "security": "none""#,
     ))
     .expect("method must override the legacy network spelling");
@@ -5501,7 +5525,7 @@ fn stream_method_alias_has_priority_but_both_fields_require_string_shape() {
         StreamTransport::Raw
     ));
 
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""method": null, "network": "ws", "security": "none", "wsSettings": {}"#,
     ))
     .expect("null method must fall through to network");
@@ -5523,7 +5547,7 @@ fn stream_method_alias_has_priority_but_both_fields_require_string_shape() {
 #[test]
 fn uppercase_stream_networks_parse_the_way_xray_lowercases_them() {
     for network in ["RAW", "TCP", "Raw"] {
-        let parsed = parse_xray_json(&raw_with_stream_settings(&format!(
+        let parsed = parse_xray_json_legacy(&raw_with_stream_settings(&format!(
             r#""network": "{network}", "security": "none""#
         )))
         .unwrap_or_else(|_| panic!("`{network}` must parse as the raw transport"));
@@ -5535,7 +5559,7 @@ fn uppercase_stream_networks_parse_the_way_xray_lowercases_them() {
     }
 
     for network in ["WS", "WebSocket"] {
-        let parsed = parse_xray_json(&raw_with_stream_settings(&format!(
+        let parsed = parse_xray_json_legacy(&raw_with_stream_settings(&format!(
             r#""network": "{network}", "security": "none""#
         )))
         .unwrap_or_else(|_| panic!("`{network}` must parse as the websocket transport"));
@@ -5568,7 +5592,7 @@ fn rejects_null_stream_security_with_path() {
 #[test]
 fn uppercase_stream_security_parses_the_way_xray_lowercases_it() {
     for security in ["NONE", "None"] {
-        let parsed = parse_xray_json(&raw_with_stream_settings(&format!(
+        let parsed = parse_xray_json_legacy(&raw_with_stream_settings(&format!(
             r#""network": "tcp", "security": "{security}""#
         )))
         .unwrap_or_else(|_| panic!("`{security}` must parse as no stream security"));
@@ -5579,7 +5603,7 @@ fn uppercase_stream_security_parses_the_way_xray_lowercases_it() {
         );
     }
 
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "tcp", "security": "TLS",
            "tlsSettings": {"serverName": "server.example"}"#,
     ))
@@ -5594,7 +5618,7 @@ fn uppercase_stream_security_parses_the_way_xray_lowercases_it() {
 #[test]
 fn empty_stream_security_means_none_like_xray() {
     // Xray's arm is `case "", "none":`, and generated configs lean on it.
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "tcp", "security": """#,
     ))
     .expect("an empty security must parse as no stream security");
@@ -5607,7 +5631,7 @@ fn empty_stream_security_means_none_like_xray() {
 
 #[test]
 fn removed_xtls_security_says_it_was_removed() {
-    let error = parse_xray_json(&raw_with_stream_settings(
+    let error = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "tcp", "security": "xtls""#,
     ))
     .expect_err("legacy xtls must be rejected");
@@ -5626,7 +5650,7 @@ fn removed_xtls_security_says_it_was_removed() {
 #[test]
 fn tcp_and_raw_networks_parse_as_the_raw_transport() {
     for network in ["tcp", "raw"] {
-        let parsed = parse_xray_json(&raw_with_stream_settings(&format!(
+        let parsed = parse_xray_json_legacy(&raw_with_stream_settings(&format!(
             r#""network": "{network}", "security": "none""#
         )))
         .expect("the raw transport must parse");
@@ -5640,7 +5664,7 @@ fn tcp_and_raw_networks_parse_as_the_raw_transport() {
 
 #[test]
 fn ws_network_parses_with_its_settings() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "ws", "security": "none",
            "wsSettings": {"path": "/chat", "host": "cdn.example.com",
                           "headers": {"X-Thing": "v"}, "heartbeatPeriod": 30}"#,
@@ -5660,7 +5684,7 @@ fn ws_network_parses_with_its_settings() {
 
 #[test]
 fn websocket_is_an_alias_for_ws() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "websocket", "security": "none""#,
     ))
     .expect("the websocket alias must parse");
@@ -5674,7 +5698,7 @@ fn websocket_is_an_alias_for_ws() {
 
 #[test]
 fn httpupgrade_network_parses_with_its_settings() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "httpupgrade", "security": "none",
            "httpupgradeSettings": {"path": "/up?ed=32", "host": "cdn.example.com",
                                    "headers": {"X-Thing": "v"}}"#,
@@ -5697,7 +5721,7 @@ fn httpupgrade_network_parses_with_its_settings() {
 
 #[test]
 fn a_network_without_its_settings_block_still_gets_a_transport() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "httpupgrade", "security": "none""#,
     ))
     .expect("an omitted settings block must parse");
@@ -5717,7 +5741,7 @@ fn grpc_network_parses_with_its_settings() {
     // (`Xray-core/infra/conf/grpc.go:8-17`): five snake_case, `serviceName`
     // and `multiMode` camelCase, `authority` neither. Go's decoder matches the
     // tag, so a camelCase `idleTimeout` reaches xray-core as nothing at all.
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "grpc", "security": "none",
            "grpcSettings": {"authority": "authority.example",
                             "serviceName": "GunService",
@@ -5752,7 +5776,7 @@ fn a_grpc_network_without_its_settings_block_still_gets_a_transport() {
     // `CreateTransportConfig` for a zero-valued one
     // (`Xray-core/transport/internet/config.go:71-81`). A zero `serviceName`
     // is what makes the stock client dial `//Tun`.
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "grpc", "security": "none""#,
     ))
     .expect("an omitted grpcSettings block must parse");
@@ -5776,7 +5800,7 @@ fn negative_grpc_numbers_clamp_to_zero_instead_of_failing() {
     // The only validation `GRPCConfig.Build` performs: three negative-to-zero
     // clamps (`Xray-core/infra/conf/grpc.go:20-29`). Rejecting these would
     // refuse a config xray-core accepts and quietly normalizes.
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "grpc", "security": "none",
            "grpcSettings": {"idle_timeout": -1,
                             "health_check_timeout": -5,
@@ -5819,7 +5843,7 @@ fn an_arbitrary_grpc_user_agent_is_passed_through() {
     // `user_agent` reaches `grpc.Config` untouched; the magic values are
     // resolved at dial time (`transport/internet/grpc/dial.go:193-205`), so
     // anything else is a literal UA rather than a config error.
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "grpc", "security": "none",
            "grpcSettings": {"user_agent": "not-a-known-browser"}"#,
     ))
@@ -5890,7 +5914,7 @@ fn xhttp_and_splithttp_aliases_parse_with_xray_defaults() {
         ("xhttp", "xhttpSettings"),
         ("splithttp", "splithttpSettings"),
     ] {
-        let parsed = parse_xray_json(&raw_with_stream_settings(&format!(
+        let parsed = parse_xray_json_legacy(&raw_with_stream_settings(&format!(
             r#""network": "{network}", "security": "none", "{settings_key}": {{}}"#
         )))
         .unwrap_or_else(|error| panic!("{network} must parse: {error:?}"));
@@ -5934,7 +5958,7 @@ fn xhttp_and_splithttp_aliases_parse_with_xray_defaults() {
 
 #[test]
 fn xhttp_null_value_fields_normalize_to_go_zero_defaults() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "xhttp", "security": "none",
            "xhttpSettings": {
              "host": null, "path": null, "mode": null, "headers": null,
@@ -5965,7 +5989,7 @@ fn xhttp_null_value_fields_normalize_to_go_zero_defaults() {
 
 #[test]
 fn xhttp_null_header_value_and_xmux_fields_follow_go_decoding() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "xhttp", "security": "none",
            "xhttpSettings": {
              "headers": {"X-Null": null},
@@ -5991,7 +6015,7 @@ fn xhttp_null_header_value_and_xmux_fields_follow_go_decoding() {
 
 #[test]
 fn xhttp_case_variant_headers_canonicalize_without_losing_values() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "xhttp", "security": "none",
            "xhttpSettings": {
              "headers": {"X-Foo": "first", "x-foo": "second"}
@@ -6014,7 +6038,7 @@ fn xhttp_case_variant_headers_canonicalize_without_losing_values() {
 
 #[test]
 fn xhttp_full_v26_7_28_config_surface_is_normalized() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "xhttp", "security": "none",
            "xhttpSettings": {
              "host": "cdn.example.com", "path": "/split", "mode": "packet-up",
@@ -6106,7 +6130,7 @@ fn xhttp_full_v26_7_28_config_surface_is_normalized() {
 
 #[test]
 fn xhttp_settings_take_priority_over_splithttp_settings() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "splithttp", "security": "none",
            "splithttpSettings": {"host": "legacy.example", "mode": "packet-up"},
            "xhttpSettings": {"host": "current.example", "mode": "stream-one"}"#,
@@ -6136,7 +6160,7 @@ fn null_xhttp_aliases_are_absent_go_pointers() {
         assert_eq!(xhttp.xmux.h_keep_alive_period_secs, 0);
     };
 
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "xhttp", "security": "none",
            "xhttpSettings": null,
            "splithttpSettings": {"host": "legacy.example", "mode": "packet-up"}"#,
@@ -6149,7 +6173,7 @@ fn null_xhttp_aliases_are_absent_go_pointers() {
     assert_eq!(xhttp.mode, XhttpMode::PacketUp);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
 
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "splithttp", "security": "none",
            "xhttpSettings": {"host": "current.example"},
            "splithttpSettings": null"#,
@@ -6161,7 +6185,7 @@ fn null_xhttp_aliases_are_absent_go_pointers() {
     assert_eq!(xhttp.host.as_deref(), Some("current.example"));
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
 
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "xhttp", "security": "none",
            "xhttpSettings": null, "splithttpSettings": null"#,
     ))
@@ -6173,7 +6197,7 @@ fn null_xhttp_aliases_are_absent_go_pointers() {
     assert_zero_xmux(xhttp);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
 
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""method": "xhttp", "security": "none""#,
     ))
     .expect("missing settings pointers must select the registry's zero-valued XHTTP config");
@@ -6183,7 +6207,7 @@ fn null_xhttp_aliases_are_absent_go_pointers() {
     assert_zero_xmux(xhttp);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
 
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "raw", "security": "none", "xhttpSettings": null"#,
     ))
     .expect("a null XHTTP pointer is not an ignored transport block");
@@ -6199,7 +6223,7 @@ fn lower_priority_splithttp_settings_are_shape_checked_only() {
     // These values are invalid under SplitHTTPConfig.Build, but that method is
     // invoked only for xhttpSettings after priority is applied. Their JSON
     // types are valid, so Go accepts the config and ignores the legacy block.
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "xhttp", "security": "none",
            "xhttpSettings": {"host": "current.example", "mode": "stream-one"},
            "splithttpSettings": {
@@ -6220,7 +6244,7 @@ fn lower_priority_splithttp_settings_are_shape_checked_only() {
 
 #[test]
 fn lower_priority_splithttp_null_fields_are_valid_decode_shapes() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "xhttp", "security": "none",
            "xhttpSettings": {"host": "current.example", "mode": "stream-one"},
            "splithttpSettings": {
@@ -6315,7 +6339,7 @@ fn xhttp_rejects_invalid_modes_placements_methods_and_limits() {
 
 #[test]
 fn selected_xhttp_custom_session_id_generation_reaches_the_normalized_model() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""method": "xhttp", "security": "none",
            "xhttpSettings": {"sessionIDTable": "Base62", "sessionIDLength": "9-6"}"#,
     ))
@@ -6331,7 +6355,7 @@ fn selected_xhttp_custom_session_id_generation_reaches_the_normalized_model() {
 
 #[test]
 fn unselected_xhttp_custom_session_id_uses_upstream_validation_only() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""method": "raw", "network": "xhttp", "security": "none",
            "xhttpSettings": {"sessionIDTable": "Base62", "sessionIDLength": 8}"#,
     ))
@@ -6363,7 +6387,7 @@ fn unselected_xhttp_custom_session_id_uses_upstream_validation_only() {
             "$.outbounds[0].streamSettings.xhttpSettings.sessionIDTable",
         ),
     ] {
-        let error = parse_xray_json(&raw_with_stream_settings(&format!(
+        let error = parse_xray_json_legacy(&raw_with_stream_settings(&format!(
             r#""method": "raw", "network": "xhttp", "security": "none",
                    "xhttpSettings": {{"sessionIDTable": "{table}", "sessionIDLength": {length}}}"#,
         )))
@@ -6392,7 +6416,7 @@ fn xhttp_uplink_http_method_is_a_valid_ascii_token() {
         );
     }
 
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "xhttp", "security": "none",
            "xhttpSettings": {"mode": "packet-up", "uplinkHTTPMethod": "m-search*"}"#,
     ))
@@ -6426,7 +6450,7 @@ fn xhttp_rejects_invalid_ranges_and_conflicting_xmux_limits() {
 
 #[test]
 fn xhttp_ranges_accept_signed_single_empty_and_reversed_forms() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "xhttp", "security": "none",
            "xhttpSettings": {
              "uplinkChunkSize": "-1919--810",
@@ -6479,7 +6503,7 @@ fn xhttp_rejects_host_header_and_incomplete_download_settings() {
 
 #[test]
 fn xhttp_extra_supports_the_legacy_packet_up_share_profile() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "xhttp", "security": "none",
            "xhttpSettings": {
              "host": "edge.example", "path": "/", "mode": "packet-up",
@@ -6558,7 +6582,7 @@ fn xhttp_extra_supports_the_legacy_packet_up_share_profile() {
 
 #[test]
 fn xhttp_extra_replaces_outer_fields_but_preserves_outer_identity() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "xhttp", "security": "none",
            "xhttpSettings": {
              "host": "outer.example", "path": "/outer", "mode": "stream-one",
@@ -6584,7 +6608,7 @@ fn xhttp_extra_replaces_outer_fields_but_preserves_outer_identity() {
 
 #[test]
 fn xhttp_extra_null_and_missing_outer_identity_follow_xray_build() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "xhttp", "security": "none",
            "xhttpSettings": {"extra": null}"#,
     ))
@@ -6595,7 +6619,7 @@ fn xhttp_extra_null_and_missing_outer_identity_follow_xray_build() {
     assert_eq!(xhttp.as_ref(), &XhttpSettings::default());
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
 
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "xhttp", "security": "none",
            "xhttpSettings": {
              "extra": {
@@ -6635,7 +6659,7 @@ fn xhttp_extra_rejects_non_object_and_decode_invalid_fields() {
 
 #[test]
 fn xhttp_nested_extra_is_inert_and_legacy_concurrent_posts_is_never_mapped() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "xhttp", "security": "none",
            "xhttpSettings": {
              "mode": "packet-up",
@@ -6666,7 +6690,7 @@ fn xhttp_nested_extra_is_inert_and_legacy_concurrent_posts_is_never_mapped() {
 
 #[test]
 fn finalmask_quic_params_full_v26_surface_is_normalized() {
-    let parsed = parse_xray_json(&raw_with_quic_params(
+    let parsed = parse_xray_json_legacy(&raw_with_quic_params(
         r#"
           "congestion": "BRUTAL",
           "bbrProfile": "AGGRESSIVE",
@@ -6734,12 +6758,12 @@ fn finalmask_quic_params_preserves_pointer_presence_and_xray_defaults() {
         r#""network": "xhttp", "security": "none", "finalmask": {}"#,
         r#""network": "xhttp", "security": "none", "finalmask": {"quicParams": null}"#,
     ] {
-        let parsed = parse_xray_json(&raw_with_stream_settings(stream_settings))
+        let parsed = parse_xray_json_legacy(&raw_with_stream_settings(stream_settings))
             .expect("absent QUIC pointer should parse");
         assert_eq!(parsed.config.outbounds[0].stream.quic_params, None);
     }
 
-    let parsed = parse_xray_json(&raw_with_quic_params(
+    let parsed = parse_xray_json_legacy(&raw_with_quic_params(
         r#"
           "congestion": null,
           "bbrProfile": null,
@@ -6766,7 +6790,7 @@ fn finalmask_quic_params_preserves_pointer_presence_and_xray_defaults() {
 
 #[test]
 fn finalmask_empty_masks_are_accepted_but_nonempty_masks_fail_closed() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "xhttp", "security": "none",
            "finalmask": {"tcp": [], "udp": [], "quicParams": {}}"#,
     ))
@@ -6793,7 +6817,7 @@ fn finalmask_udp_hop_zero_and_null_normalize_to_empty_defaults() {
         r#""udpHop": {"ports": 0, "interval": 0}"#,
         r#""udpHop": {"ports": null, "interval": null}"#,
     ] {
-        let parsed = parse_xray_json(&raw_with_quic_params(udp_hop))
+        let parsed = parse_xray_json_legacy(&raw_with_quic_params(udp_hop))
             .expect("zero and null are Xray's empty UDP-hop values");
         let quic = parsed.config.outbounds[0]
             .stream
@@ -6814,7 +6838,7 @@ fn finalmask_accepts_every_upstream_congestion_name_case_insensitively() {
         ("BbR", QuicCongestion::Bbr),
         ("force-brutal", QuicCongestion::ForceBrutal),
     ] {
-        let parsed = parse_xray_json(&raw_with_quic_params(&format!(
+        let parsed = parse_xray_json_legacy(&raw_with_quic_params(&format!(
             r#""congestion": "{configured}", "brutalUp": "640kbps""#
         )))
         .expect("upstream congestion spelling should parse");
@@ -6906,7 +6930,7 @@ fn finalmask_json_field_casing_is_exact_and_unknown_fields_fail_closed() {
 
 #[test]
 fn the_ed_query_parameter_is_stripped_from_the_path() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "ws", "security": "none",
            "wsSettings": {"path": "/x?ed=2048"}"#,
     ))
@@ -6923,7 +6947,7 @@ fn the_ed_query_parameter_is_stripped_from_the_path() {
 fn the_remaining_query_is_re_encoded_alphabetically() {
     // Go's url.Values.Encode() sorts, so a path that keeps its query comes out
     // reordered. The server compares the whole path, so we must match.
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "ws", "security": "none",
            "wsSettings": {"path": "/x?zulu=1&alpha=2&ed=64"}"#,
     ))
@@ -6940,7 +6964,7 @@ fn the_remaining_query_is_re_encoded_alphabetically() {
 fn a_non_numeric_ed_value_is_still_stripped() {
     // Go's `Ed, _ := strconv.Atoi(...)` swallows the error and leaves ed zero,
     // but the deletion happens either way.
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "ws", "security": "none",
            "wsSettings": {"path": "/x?ed=lots&keep=1"}"#,
     ))
@@ -6958,7 +6982,7 @@ fn a_query_without_ed_is_left_byte_for_byte_alone() {
     // Xray only rewrites the path inside the `q.Get("ed") != ""` branch, so a
     // path that never mentions ed keeps its original parameter order and
     // escaping. Sorting it here would be a path mismatch on the wire.
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "ws", "security": "none",
            "wsSettings": {"path": "/x?zulu=1&alpha=2"}"#,
     ))
@@ -6975,7 +6999,7 @@ fn a_query_without_ed_is_left_byte_for_byte_alone() {
 fn an_empty_ed_value_is_not_an_ed_at_all() {
     // `q.Get("ed")` returns "" for `?ed=`, so Xray skips the whole rewrite and
     // sends `ed=` verbatim.
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "ws", "security": "none",
            "wsSettings": {"path": "/x?ed=&zulu=1"}"#,
     ))
@@ -6991,7 +7015,7 @@ fn an_empty_ed_value_is_not_an_ed_at_all() {
 #[test]
 fn a_repeated_ed_takes_the_first_value_and_drops_every_copy() {
     // `Values.Get` reads the first entry and `Values.Del` removes them all.
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "ws", "security": "none",
            "wsSettings": {"path": "/x?ed=16&ed=32"}"#,
     ))
@@ -7008,7 +7032,7 @@ fn a_repeated_ed_takes_the_first_value_and_drops_every_copy() {
 fn the_kept_query_is_percent_encoded_the_way_go_encodes_it() {
     // url.Values round-trips through QueryUnescape/QueryEscape, so `+` means a
     // space on the way in and comes back out as `+`, and a bare key gains `=`.
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "ws", "security": "none",
            "wsSettings": {"path": "/x?b=a+b&a&ed=8"}"#,
     ))
@@ -7023,7 +7047,7 @@ fn the_kept_query_is_percent_encoded_the_way_go_encodes_it() {
 
 #[test]
 fn an_empty_path_becomes_a_single_slash() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "ws", "security": "none", "wsSettings": {}"#,
     ))
     .expect("wsSettings may be empty");
@@ -7036,7 +7060,7 @@ fn an_empty_path_becomes_a_single_slash() {
 
 #[test]
 fn a_relative_path_gains_its_leading_slash() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "ws", "security": "none", "wsSettings": {"path": "chat"}"#,
     ))
     .expect("a relative path must parse");
@@ -7049,7 +7073,7 @@ fn a_relative_path_gains_its_leading_slash() {
 
 #[test]
 fn ws_folds_a_host_header_into_host_with_a_deprecation_warning() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "ws", "security": "none",
            "wsSettings": {"headers": {"host": "cdn.example.com", "X-Thing": "v"}}"#,
     ))
@@ -7075,7 +7099,7 @@ fn ws_folds_a_host_header_into_host_with_a_deprecation_warning() {
 
 #[test]
 fn an_explicit_ws_host_wins_over_a_host_header() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "ws", "security": "none",
            "wsSettings": {"host": "wins.example.com",
                           "headers": {"Host": "loses.example.com"}}"#,
@@ -7108,7 +7132,7 @@ fn ws_canonicalizes_header_names_but_httpupgrade_keeps_them_literal() {
     // the key; httpupgrade assigns into the map directly so that people can
     // send `Sec-WebSocket-*` with their own casing. The split is deliberate and
     // visible on the wire.
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "ws", "security": "none",
            "wsSettings": {"headers": {"accept-language": "en", "SEC-ch-ua": "x"}}"#,
     ))
@@ -7122,7 +7146,7 @@ fn ws_canonicalizes_header_names_but_httpupgrade_keeps_them_literal() {
         vec!["Accept-Language", "Sec-Ch-Ua"]
     );
 
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "httpupgrade", "security": "none",
            "httpupgradeSettings": {"headers": {"accept-language": "en", "SEC-ch-ua": "x"}}"#,
     ))
@@ -7150,7 +7174,7 @@ fn sorted_header_names(headers: &[(String, String)]) -> Vec<&str> {
 #[test]
 fn removed_transports_say_they_were_removed() {
     for network in ["h2", "h3", "http", "quic"] {
-        let error = parse_xray_json(&raw_with_stream_settings(&format!(
+        let error = parse_xray_json_legacy(&raw_with_stream_settings(&format!(
             r#""network": "{network}", "security": "none""#
         )))
         .expect_err("a removed transport must be rejected");
@@ -7170,7 +7194,7 @@ fn xdrive_is_read_in_any_case_and_wants_vless_encryption() {
     // It was the last network xray-core has that this parser refused; now it
     // is read, and refused for what xray-core refuses it for.
     for network in ["xdrive", "XDRIVE"] {
-        let error = parse_xray_json(&raw_with_stream_settings(&format!(
+        let error = parse_xray_json_legacy(&raw_with_stream_settings(&format!(
             r#""network": "{network}", "security": "tls", "xdriveSettings": {{"service": "local", "remoteFolder": "/tmp/x"}}"#
         )))
         .expect_err("XDRIVE without VLESS encryption must be rejected");
@@ -7201,7 +7225,7 @@ fn a_settings_block_the_network_will_not_consume_warns() {
         ("raw", "xhttpSettings"),
         ("grpc", "splithttpSettings"),
     ] {
-        let parsed = parse_xray_json(&raw_with_stream_settings(&format!(
+        let parsed = parse_xray_json_legacy(&raw_with_stream_settings(&format!(
             r#""network": "{network}", "security": "none", "{ignored}": {{}}"#
         )))
         .unwrap_or_else(|error| panic!("{network} with {ignored} must parse: {error:?}"));
@@ -7228,7 +7252,7 @@ fn a_settings_block_the_network_will_not_consume_is_still_validated() {
     // Xray builds the block regardless of the network, so a config that fails
     // to build there must fail here; skipping it would make us more lenient
     // than the reference, not equal to it.
-    let error = parse_xray_json(&raw_with_stream_settings(
+    let error = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "raw", "security": "none",
            "httpupgradeSettings": {"headers": {"Host": "x"}}"#,
     ))
@@ -7256,7 +7280,7 @@ fn a_consumed_settings_block_does_not_warn() {
         ("xhttp", "xhttpSettings"),
         ("splithttp", "splithttpSettings"),
     ] {
-        let parsed = parse_xray_json(&raw_with_stream_settings(&format!(
+        let parsed = parse_xray_json_legacy(&raw_with_stream_settings(&format!(
             r#""network": "{network}", "security": "none", "{consumed}": {{}}"#
         )))
         .expect("a matching settings block must parse");
@@ -7341,7 +7365,7 @@ fn defaults_missing_reality_fingerprint_to_chrome() {
         r#""serverName": "server.example", "publicKey": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE", "shortId": "02030405""#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("missing REALITY fingerprint should default");
+    let parsed = parse_xray_json_legacy(&raw).expect("missing REALITY fingerprint should default");
     let StreamSecurity::Reality(reality) = &parsed.config.outbounds[0].stream.security else {
         panic!("expected reality security");
     };
@@ -7355,7 +7379,7 @@ fn parses_xray_core_reality_fingerprints() {
         let raw = vless_raw_with_reality_settings(&format!(
             r#""serverName": "server.example", "publicKey": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE", "shortId": "02030405", "fingerprint": "{fingerprint}""#,
         ));
-        let parsed = parse_xray_json(&raw)
+        let parsed = parse_xray_json_legacy(&raw)
             .unwrap_or_else(|_| panic!("fingerprint `{fingerprint}` should parse"));
         let StreamSecurity::Reality(reality) = &parsed.config.outbounds[0].stream.security else {
             panic!("expected reality security");
@@ -7383,7 +7407,7 @@ fn warns_that_new_reality_servers_reject_x25519_only_fingerprints() {
         let raw = vless_raw_with_reality_settings(&format!(
             r#""serverName": "server.example", "publicKey": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE", "shortId": "02030405", "fingerprint": "{fingerprint}""#,
         ));
-        let parsed = parse_xray_json(&raw)
+        let parsed = parse_xray_json_legacy(&raw)
             .unwrap_or_else(|_| panic!("fingerprint `{fingerprint}` should parse"));
 
         assert_eq!(parsed.diagnostics.len(), 1, "{:?}", parsed.diagnostics);
@@ -7410,7 +7434,7 @@ fn parses_randomizednoalpn_reality_fingerprint_like_xray_core() {
         r#""serverName": "server.example", "publicKey": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE", "shortId": "02030405", "fingerprint": "randomizednoalpn""#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("randomizednoalpn should parse for REALITY");
+    let parsed = parse_xray_json_legacy(&raw).expect("randomizednoalpn should parse for REALITY");
     let StreamSecurity::Reality(reality) = &parsed.config.outbounds[0].stream.security else {
         panic!("expected reality security");
     };
@@ -7425,7 +7449,7 @@ fn rejects_known_reality_fingerprints_without_x25519_key_share() {
         let raw = vless_raw_with_reality_settings(&format!(
             r#""serverName": "server.example", "publicKey": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE", "shortId": "02030405", "fingerprint": "{fingerprint}""#,
         ));
-        let err = match parse_xray_json(&raw) {
+        let err = match parse_xray_json_legacy(&raw) {
             Ok(_) => panic!("fingerprint `{fingerprint}` should be rejected"),
             Err(err) => err,
         };
@@ -7451,7 +7475,8 @@ fn normalizes_reality_fingerprint_case_like_xray_core() {
         r#""serverName": "server.example", "publicKey": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE", "shortId": "02030405", "fingerprint": "FireFox""#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("REALITY fingerprint should be case-insensitive");
+    let parsed =
+        parse_xray_json_legacy(&raw).expect("REALITY fingerprint should be case-insensitive");
     let StreamSecurity::Reality(reality) = &parsed.config.outbounds[0].stream.security else {
         panic!("expected reality security");
     };
@@ -7466,7 +7491,7 @@ fn accepts_reality_allow_insecure_false() {
         valid_public_key()
     ));
 
-    parse_xray_json(&raw).expect("config should parse");
+    parse_xray_json_legacy(&raw).expect("config should parse");
 }
 
 #[test]
@@ -7482,7 +7507,7 @@ fn rejects_unsupported_reality_fingerprint_with_path() {
 }
 
 fn assert_parse_error_path(raw: &str, path: &str) {
-    let err = parse_xray_json(raw).unwrap_err();
+    let err = parse_xray_json_legacy(raw).unwrap_err();
     let error = err
         .diagnostics
         .iter()
@@ -7493,7 +7518,7 @@ fn assert_parse_error_path(raw: &str, path: &str) {
 
 fn assert_dns_server_zero_port_rejected(server: &str) {
     let raw = raw_with_dns_servers(&format!(r#""{server}""#));
-    let error = parse_xray_json(&raw).unwrap_err();
+    let error = parse_xray_json_legacy(&raw).unwrap_err();
 
     assert_eq!(
         error.diagnostics[0].path.as_deref(),
@@ -7726,7 +7751,7 @@ fn raw_with_burst_observatory(burst: &str) -> String {
 
 fn burst_ping_config(ping: &str) -> (xray_config::BurstPingConfig, Vec<String>) {
     let raw = raw_with_burst_observatory(&format!(r#"{{"pingConfig": {ping}}}"#));
-    let parsed = parse_xray_json(&raw).unwrap_or_else(|error| panic!("{ping}: {error:?}"));
+    let parsed = parse_xray_json_legacy(&raw).unwrap_or_else(|error| panic!("{ping}: {error:?}"));
     let warned = parsed
         .diagnostics
         .iter()
@@ -7741,7 +7766,7 @@ fn burst_ping_config(ping: &str) -> (xray_config::BurstPingConfig, Vec<String>) 
 #[test]
 fn burst_observatory_uses_xray_defaults() {
     let raw = raw_with_burst_observatory(r#"{"pingConfig": {}}"#);
-    let parsed = parse_xray_json(&raw).expect("empty pingConfig should use defaults");
+    let parsed = parse_xray_json_legacy(&raw).expect("empty pingConfig should use defaults");
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     assert!(parsed.config.observatory.is_none());
     let burst = parsed.config.burst_observatory.expect("burst observatory");
@@ -7777,7 +7802,7 @@ fn parses_burst_observatory_and_trims_like_xray() {
         }"#,
     );
 
-    let parsed = parse_xray_json(&raw).expect("burst observatory should parse");
+    let parsed = parse_xray_json_legacy(&raw).expect("burst observatory should parse");
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let burst = parsed.config.burst_observatory.expect("burst observatory");
 
@@ -7864,7 +7889,7 @@ fn burst_observatory_requires_ping_config() {
             "$.burstObservatory.pingConfig",
         );
     }
-    let parsed = parse_xray_json(&raw_with_burst_observatory("null"))
+    let parsed = parse_xray_json_legacy(&raw_with_burst_observatory("null"))
         .expect("a null burstObservatory is absent");
     assert!(parsed.config.burst_observatory.is_none());
 }
@@ -7947,7 +7972,7 @@ fn observatory_wins_when_both_observatories_are_present() {
         )
     };
 
-    let parsed = parse_xray_json(&both(
+    let parsed = parse_xray_json_legacy(&both(
         r#"{"subjectSelector": ["proxy-"], "pingConfig": {}}"#,
     ))
     .expect("both observatories should parse");
@@ -8335,7 +8360,7 @@ fn wildcard_listen_produces_warning_diagnostic() {
         ]
     }"#;
 
-    let parsed = parse_xray_json(raw).expect("config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("config should parse");
 
     assert!(parsed.config.inbounds[0].allow_unauthenticated_lan);
     assert!(parsed.diagnostics.iter().any(|diagnostic| {
@@ -8362,7 +8387,7 @@ fn unauthenticated_proxy_listener_requires_explicit_lan_opt_in() {
             }}"#
         );
 
-        let error = parse_xray_json(&raw).unwrap_err();
+        let error = parse_xray_json_legacy(&raw).unwrap_err();
 
         assert!(error.diagnostics.iter().any(|diagnostic| {
             diagnostic.severity == DiagnosticSeverity::Error
@@ -8387,7 +8412,7 @@ fn explicit_lan_opt_in_accepts_non_loopback_listener_with_warning() {
         ]
     }"#;
 
-    let parsed = parse_xray_json(raw).expect("explicit LAN opt-in should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("explicit LAN opt-in should parse");
 
     assert!(parsed.config.inbounds[0].allow_unauthenticated_lan);
     assert!(parsed.diagnostics.iter().any(|diagnostic| {
@@ -8404,7 +8429,7 @@ fn reality_is_rejected_for_ws_and_httpupgrade() {
     // and gRPC for now."). Without the same refusal a profile builds cleanly
     // here and then fails on the wire against a real server.
     for network in ["ws", "httpupgrade"] {
-        let error = parse_xray_json(&raw_with_stream_settings(&format!(
+        let error = parse_xray_json_legacy(&raw_with_stream_settings(&format!(
             r#""network": "{network}", "security": "reality",
                "realitySettings": {{"serverName": "server.example",
                                     "fingerprint": "chrome",
@@ -8438,7 +8463,7 @@ fn reality_is_accepted_on_grpc() {
     // transport_internet.go:1989`) — so the message our guard has always
     // quoted names gRPC because Xray really does build it, and REALITY over
     // gRPC is the deployment this transport mostly exists for.
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "grpc", "security": "reality",
            "grpcSettings": {"serviceName": "GunService"},
            "realitySettings": {"serverName": "server.example",
@@ -8464,7 +8489,7 @@ fn reality_is_accepted_on_both_xhttp_network_spellings() {
         ("xhttp", "xhttpSettings"),
         ("splithttp", "splithttpSettings"),
     ] {
-        let parsed = parse_xray_json(&raw_with_stream_settings(&format!(
+        let parsed = parse_xray_json_legacy(&raw_with_stream_settings(&format!(
             r#""network": "{network}", "security": "reality",
                "{settings_key}": {{"mode": "stream-one"}},
                "realitySettings": {{"serverName": "server.example",
@@ -8487,7 +8512,7 @@ fn reality_is_accepted_on_both_xhttp_network_spellings() {
 
 #[test]
 fn reality_stays_valid_on_the_raw_transport() {
-    let parsed = parse_xray_json(&raw_with_stream_settings(
+    let parsed = parse_xray_json_legacy(&raw_with_stream_settings(
         r#""network": "raw", "security": "reality",
            "realitySettings": {"serverName": "server.example",
                                "fingerprint": "chrome",
@@ -8522,7 +8547,7 @@ fn shared_mobile_encryption_fixtures_match_rust_validation() {
     }
     for case in fixture["profiles"].as_array().unwrap() {
         let raw = serde_json::json!({"outbounds": [case["outbound"].clone()]});
-        let result = xray_config::parse_xray_json(&raw.to_string());
+        let result = xray_config::parse_xray_json_legacy(&raw.to_string());
         assert_eq!(
             result.is_ok(),
             case["rustAccepted"].as_bool().unwrap(),
@@ -8541,7 +8566,7 @@ fn tun_inbound_mtu_warns_that_the_host_owns_it() {
                 "outbounds": [{{ "protocol": "freedom" }}]
             }}"#
         );
-        let parsed = parse_xray_json(&raw).expect("TUN MTU stays a warning");
+        let parsed = parse_xray_json_legacy(&raw).expect("TUN MTU stays a warning");
 
         assert_eq!(parsed.diagnostics.len(), 1, "{:?}", parsed.diagnostics);
         let diagnostic = &parsed.diagnostics[0];
@@ -8557,12 +8582,12 @@ fn tun_inbound_mtu_warns_that_the_host_owns_it() {
         "inbounds": [{ "protocol": "tun", "settings": {} }],
         "outbounds": [{ "protocol": "freedom" }]
     }"#;
-    assert!(parse_xray_json(raw).unwrap().diagnostics.is_empty());
+    assert!(parse_xray_json_legacy(raw).unwrap().diagnostics.is_empty());
 }
 
 #[test]
 fn mixed_is_xrays_alias_of_the_socks_inbound() {
-    let parsed = parse_xray_json(
+    let parsed = parse_xray_json_legacy(
         r#"{
             "inbounds": [{"tag": "mixed-in", "protocol": "mixed", "listen": "127.0.0.1",
                 "port": 10808, "settings": {"auth": "password", "udp": false,
@@ -8588,7 +8613,7 @@ fn mixed_is_xrays_alias_of_the_socks_inbound() {
 /// The accounts a SOCKS inbound with these settings admits, as
 /// `(user, pass)` pairs.
 fn socks_accounts(settings: &str) -> Vec<(String, String)> {
-    let parsed = parse_xray_json(&raw_with_socks_settings(settings))
+    let parsed = parse_xray_json_legacy(&raw_with_socks_settings(settings))
         .unwrap_or_else(|error| panic!("{settings}: {:?}", error.diagnostics));
     let InboundProtocol::Socks(socks) = &parsed.config.inbounds[0].protocol else {
         panic!("expected a socks inbound");
@@ -8651,14 +8676,14 @@ fn socks_accounts_read_as_xray_core_reads_them() {
     for settings in [r#""auth": null"#, r#""auth": """#, ""] {
         assert_eq!(socks_accounts(settings), pairs(&[]), "{settings}");
     }
-    let parsed = parse_xray_json(&raw_with_inbound_extra(r#""settings": null"#)).unwrap();
+    let parsed = parse_xray_json_legacy(&raw_with_inbound_extra(r#""settings": null"#)).unwrap();
     let InboundProtocol::Socks(socks) = &parsed.config.inbounds[0].protocol else {
         panic!("expected a socks inbound");
     };
     assert_eq!(socks.auth, SocksInboundAuth::NoAuth);
     assert!(socks.udp);
     // A null `udp` keeps UDP enabled, as an absent one does.
-    let parsed = parse_xray_json(&raw_with_socks_settings(r#""udp": null"#)).unwrap();
+    let parsed = parse_xray_json_legacy(&raw_with_socks_settings(r#""udp": null"#)).unwrap();
     let InboundProtocol::Socks(socks) = &parsed.config.inbounds[0].protocol else {
         panic!("expected a socks inbound");
     };
@@ -8765,7 +8790,7 @@ fn reality_parses_on_either_end_of_a_dialer_proxy_chain() {
         ("legacy proxySettings", vec![legacy, socks.clone()], vec![0]),
     ] {
         let raw = serde_json::json!({ "outbounds": outbounds });
-        let parsed = parse_xray_json(&raw.to_string())
+        let parsed = parse_xray_json_legacy(&raw.to_string())
             .unwrap_or_else(|error| panic!("{label}: {:?}", error.diagnostics));
         for (index, outbound) in parsed.config.outbounds.iter().enumerate() {
             assert_eq!(
@@ -8783,12 +8808,12 @@ fn tun_inbound_guid_is_validated_like_v261222() {
         serde_json::json!({"inbounds": [{"protocol": "tun", "settings": {"guid": guid}}]})
             .to_string()
     };
-    assert!(parse_xray_json(&config(serde_json::json!(
+    assert!(parse_xray_json_legacy(&config(serde_json::json!(
         "00010203-0405-0607-0809-0a0b0c0d0e0f"
     )))
     .is_ok());
-    assert!(parse_xray_json(&config(serde_json::json!(""))).is_ok());
-    assert!(parse_xray_json(&config(serde_json::Value::Null)).is_ok());
+    assert!(parse_xray_json_legacy(&config(serde_json::json!(""))).is_ok());
+    assert!(parse_xray_json_legacy(&config(serde_json::Value::Null)).is_ok());
     for bad in [
         serde_json::json!("not-a-guid"),
         serde_json::json!("00010203-0405-0607-0809-0a0b0c0d0e0"),
@@ -8796,7 +8821,7 @@ fn tun_inbound_guid_is_validated_like_v261222() {
         serde_json::json!(123),
         serde_json::json!(true),
     ] {
-        let error = parse_xray_json(&config(bad.clone())).unwrap_err();
+        let error = parse_xray_json_legacy(&config(bad.clone())).unwrap_err();
         assert!(
             error
                 .diagnostics

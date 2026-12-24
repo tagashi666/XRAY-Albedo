@@ -458,7 +458,8 @@ async fn split_proxy_target_flow(
     pin: Option<&str>,
 ) -> (std::io::Result<()>, Vec<String>) {
     let raw = split_proxy_target_config(xray_port, security, pin);
-    let parsed = parse_xray_json(&raw.to_string()).expect("split proxy target config parses");
+    let parsed =
+        parse_xray_json_legacy(&raw.to_string()).expect("split proxy target config parses");
     let router = OutboundRouter::new(Arc::new(parsed.config));
     let tcp = router
         .select_tcp_outbound()
@@ -546,7 +547,7 @@ async fn split_download_chain_flow(
     hop.block_upload.store(block_upload, Ordering::SeqCst);
     hop.block_download.store(block_download, Ordering::SeqCst);
     let raw = split_download_chain_config(xray_port, hop.addr.port(), penetrate, security, pin);
-    let parsed = parse_xray_json(&raw.to_string()).expect("split chain config parses");
+    let parsed = parse_xray_json_legacy(&raw.to_string()).expect("split chain config parses");
     let router = OutboundRouter::new(Arc::new(parsed.config));
     let tcp = router.select_tcp_outbound().expect("split chain compiles");
     let resolver = Resolver::default();
@@ -1182,7 +1183,8 @@ async fn split_download_proxy_flow(
         penetrate,
         download_proxy_tag,
     );
-    let parsed = parse_xray_json(&raw.to_string()).expect("split download proxy config parses");
+    let parsed =
+        parse_xray_json_legacy(&raw.to_string()).expect("split download proxy config parses");
     let router = OutboundRouter::new(Arc::new(parsed.config));
     let tcp = router
         .select_tcp_outbound()
@@ -1486,7 +1488,7 @@ async fn full_xray_download_carrier_matrix() {
                         if vision {
                             user["flow"] = "xtls-rprx-vision".into();
                         }
-                        let parsed = parse_xray_json(&json!({"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"upload.test","port":port,"users":[user]}]},"streamSettings":upload}]}).to_string()).unwrap();
+                        let parsed = parse_xray_json_legacy(&json!({"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"upload.test","port":port,"users":[user]}]},"streamSettings":upload}]}).to_string()).unwrap();
                         if protection == "reality" {
                             let TcpOutbound::Vless(warmup) =
                                 OutboundRouter::new(Arc::new(parsed.config.clone()))

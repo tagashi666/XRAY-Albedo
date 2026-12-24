@@ -6,14 +6,14 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use serde_json::{json, Value};
 use xray_config::{
-    parse_xray_json, DiagnosticSeverity, DnsHostTarget, DnsNameServerConfig, DnsOutboundRuleAction,
-    DnsOutboundSettings, DnsServerConfig, OutboundSettings,
+    parse_xray_json_legacy, DiagnosticSeverity, DnsHostTarget, DnsNameServerConfig,
+    DnsOutboundRuleAction, DnsOutboundSettings, DnsServerConfig, OutboundSettings,
 };
 
 const HOST: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
 
 fn first_error_path(raw: &str) -> String {
-    let error = parse_xray_json(raw).expect_err(&format!("{raw} should be rejected"));
+    let error = parse_xray_json_legacy(raw).expect_err(&format!("{raw} should be rejected"));
     error
         .diagnostics
         .iter()
@@ -34,7 +34,7 @@ fn server_with_domains(domains: Value) -> DnsNameServerConfig {
     let raw = dns_config(json!({
         "servers": [{"address": "192.0.2.53", "domains": domains}]
     }));
-    let parsed = parse_xray_json(&raw)
+    let parsed = parse_xray_json_legacy(&raw)
         .unwrap_or_else(|error| panic!("{raw} should parse: {:?}", error.diagnostics));
     match &parsed.config.dns.servers[0] {
         DnsServerConfig::Policy(server) => (**server).clone(),
@@ -44,7 +44,7 @@ fn server_with_domains(domains: Value) -> DnsNameServerConfig {
 
 fn hosts(hosts: Value) -> xray_config::DomainHostIndex<DnsHostTarget> {
     let raw = dns_config(json!({ "hosts": hosts }));
-    let parsed = parse_xray_json(&raw)
+    let parsed = parse_xray_json_legacy(&raw)
         .unwrap_or_else(|error| panic!("{raw} should parse: {:?}", error.diagnostics));
     parsed.config.dns.hosts
 }
@@ -62,7 +62,7 @@ fn dns_outbound_config(rules: Value) -> String {
 
 fn dns_outbound(rules: Value) -> DnsOutboundSettings {
     let raw = dns_outbound_config(rules);
-    let parsed = parse_xray_json(&raw)
+    let parsed = parse_xray_json_legacy(&raw)
         .unwrap_or_else(|error| panic!("{raw} should parse: {:?}", error.diagnostics));
     match &parsed.config.outbounds[0].settings {
         OutboundSettings::Dns(settings) => settings.clone(),
@@ -180,7 +180,8 @@ fn hosts_hash_values_are_xray_rcode_answers() {
 fn hosts_rcode_outside_the_header_field_is_rejected() {
     for target in ["#", "#16", "#-1", "#65539", "#3.0", "#nx", "# 3"] {
         let raw = dns_config(json!({ "hosts": { "ads.example.com": target } }));
-        let error = parse_xray_json(&raw).expect_err(&format!("{target} should be rejected"));
+        let error =
+            parse_xray_json_legacy(&raw).expect_err(&format!("{target} should be rejected"));
         let diagnostic = error
             .diagnostics
             .iter()
@@ -294,7 +295,7 @@ fn dns_outbound_qtype_reads_as_a_port_list() {
 fn qtype_entries_count_against_the_qtype_budget() {
     let qtype = vec!["16"; 65_537].join(",");
     let raw = dns_outbound_config(json!([{"action": "drop", "qType": qtype}]));
-    let error = parse_xray_json(&raw).expect_err("65537 qType entries exceed the budget");
+    let error = parse_xray_json_legacy(&raw).expect_err("65537 qType entries exceed the budget");
     assert!(
         error
             .diagnostics

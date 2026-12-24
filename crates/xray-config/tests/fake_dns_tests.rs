@@ -2,10 +2,12 @@
 //! root `fakeDns`, read as the core's `dns.fakeIp`.
 
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, DiagnosticSeverity, DnsFakeIpConfig, IpCidr, ParsedConfig};
+use xray_config::{
+    parse_xray_json_legacy, DiagnosticSeverity, DnsFakeIpConfig, IpCidr, ParsedConfig,
+};
 
 fn parse(raw: &Value) -> ParsedConfig {
-    parse_xray_json(&raw.to_string()).unwrap_or_else(|error| panic!("{raw}: {error:?}"))
+    parse_xray_json_legacy(&raw.to_string()).unwrap_or_else(|error| panic!("{raw}: {error:?}"))
 }
 
 fn warnings(parsed: &ParsedConfig) -> Vec<(String, String)> {
@@ -23,7 +25,7 @@ fn warnings(parsed: &ParsedConfig) -> Vec<(String, String)> {
 }
 
 fn error_paths(raw: &Value) -> Vec<String> {
-    parse_xray_json(&raw.to_string())
+    parse_xray_json_legacy(&raw.to_string())
         .expect_err("config must be refused")
         .diagnostics
         .into_iter()
@@ -284,7 +286,7 @@ fn split_fakedns_shapes_that_cannot_be_reproduced_fail_by_name() {
     ] {
         let raw = profile(json!({ "dns": dns }));
         assert_eq!(error_paths(&raw), [path], "{dns}");
-        let error = parse_xray_json(&raw.to_string()).unwrap_err();
+        let error = parse_xray_json_legacy(&raw.to_string()).unwrap_err();
         assert!(
             error
                 .diagnostics
@@ -300,7 +302,7 @@ fn split_fakedns_shapes_that_cannot_be_reproduced_fail_by_name() {
         "dns": {"servers": ["192.0.2.53", "fakedns"]}
     }));
     assert_eq!(error_paths(&raw), ["$.dns.servers[1]"]);
-    let error = parse_xray_json(&raw.to_string()).unwrap_err();
+    let error = parse_xray_json_legacy(&raw.to_string()).unwrap_err();
     assert!(error
         .diagnostics
         .iter()

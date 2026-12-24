@@ -1,5 +1,5 @@
 use serde_json::json;
-use xray_config::parse_xray_json;
+use xray_config::parse_xray_json_legacy;
 use xray_core_rs::Core;
 fn profile(listen: &str) -> serde_json::Value {
     json!({"inbounds":[{"tag":"transparent","listen":listen,"port":15000,"protocol":"dokodemo-door",
@@ -10,7 +10,7 @@ fn profile(listen: &str) -> serde_json::Value {
 #[tokio::test]
 async fn tproxy_rejects_unsupported_platform_before_starting() {
     let mut core = Core::new(
-        parse_xray_json(&profile("127.0.0.1").to_string())
+        parse_xray_json_legacy(&profile("127.0.0.1").to_string())
             .unwrap()
             .config,
     )
@@ -99,7 +99,7 @@ async fn tproxy_original_destination_tcp_udp_ipv4_ipv6_and_shutdown() {
     let mut v6 = profile("::")["inbounds"][0].clone();
     v6["tag"] = json!("transparent-v6");
     p["inbounds"].as_array_mut().unwrap().push(v6);
-    let mut core = Core::new(parse_xray_json(&p.to_string()).unwrap().config).unwrap();
+    let mut core = Core::new(parse_xray_json_legacy(&p.to_string()).unwrap().config).unwrap();
     core.start().await.unwrap();
     let output=tokio::task::spawn_blocking(||Command::new("python3").arg("-c").arg(r#"
 import socket

@@ -5,7 +5,7 @@
 //! still fails.
 
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, Diagnostic, DiagnosticSeverity};
+use xray_config::{parse_xray_json_legacy, Diagnostic, DiagnosticSeverity};
 
 fn vless(stream: Value) -> Value {
     json!({
@@ -29,7 +29,7 @@ fn tls_profile(tls: Value) -> Value {
 }
 
 fn warnings_of(raw: &Value) -> Vec<Diagnostic> {
-    parse_xray_json(&raw.to_string())
+    parse_xray_json_legacy(&raw.to_string())
         .unwrap_or_else(|error| panic!("{raw}: {error:?}"))
         .diagnostics
         .into_iter()
@@ -46,7 +46,7 @@ fn warning_at<'a>(diagnostics: &'a [Diagnostic], path: &str) -> &'a str {
 }
 
 fn error_paths(raw: &Value) -> Vec<String> {
-    parse_xray_json(&raw.to_string())
+    parse_xray_json_legacy(&raw.to_string())
         .expect_err("config must be refused")
         .diagnostics
         .into_iter()
@@ -213,7 +213,7 @@ fn ech_config_list_fails_rather_than_connecting_without_ech() {
         "serverName": "proxy.example",
         "echConfigList": "AEX+DQBBpQAgACB/synthetic/ech/config/list/AAQAAQABAA5wdWJsaWMuZXhhbXBsZQAA"
     }));
-    let error = parse_xray_json(&raw.to_string()).expect_err("ECH must not be dropped");
+    let error = parse_xray_json_legacy(&raw.to_string()).expect_err("ECH must not be dropped");
     let path = "$.outbounds[0].streamSettings.tlsSettings.echConfigList";
     let diagnostic = error
         .diagnostics

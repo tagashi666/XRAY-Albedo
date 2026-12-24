@@ -14,6 +14,13 @@ impl Parser<'_> {
             return None;
         };
         self.reject_unknown_fields(settings, &path, &surface::SOCKS_OUTBOUND);
+        if !self.legacy_config && settings.get("servers").is_some() {
+            self.error(
+                format!("{path}.servers"),
+                "The feature SOCKS outbound \"settings.servers\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation.",
+            );
+            return None;
+        }
         let Some(servers) = settings.get("servers") else {
             return self.parse_socks_outbound_server(settings, settings, &path, &path);
         };

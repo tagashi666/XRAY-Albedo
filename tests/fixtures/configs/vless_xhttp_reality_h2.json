@@ -5,7 +5,9 @@
       "protocol": "socks",
       "listen": "127.0.0.1",
       "port": 1080,
-      "settings": { "udp": false }
+      "settings": {
+        "udp": false
+      }
     }
   ],
   "outbounds": [
@@ -13,18 +15,10 @@
       "tag": "proxy",
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "192.0.2.20",
-            "port": 443,
-            "users": [
-              {
-                "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
-                "encryption": "none"
-              }
-            ]
-          }
-        ]
+        "address": "192.0.2.20",
+        "port": 443,
+        "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+        "encryption": "none"
       },
       "streamSettings": {
         "network": "xhttp",
@@ -49,5 +43,7 @@
       }
     }
   ],
-  "routing": { "domainStrategy": "AsIs" }
+  "routing": {
+    "domainStrategy": "AsIs"
+  }
 }

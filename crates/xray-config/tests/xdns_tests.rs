@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, KcpMask, XdnsDomain, XdnsProtocol, XdnsResolver};
+use xray_config::{parse_xray_json_legacy, KcpMask, XdnsDomain, XdnsProtocol, XdnsResolver};
 
 fn config(stream: Value) -> String {
     json!({"outbounds":[{"tag":"proxy","protocol":"vless",
@@ -22,7 +22,7 @@ fn minimal() -> Value {
 }
 
 fn errors(text: &str) -> Vec<String> {
-    parse_xray_json(text)
+    parse_xray_json_legacy(text)
         .unwrap_err()
         .diagnostics
         .into_iter()
@@ -40,7 +40,7 @@ fn refused(text: &str, expected: &str) {
 
 #[test]
 fn settings_read_as_xray_builds_them() {
-    let parsed = parse_xray_json(&kcp(json!([xdns(json!({
+    let parsed = parse_xray_json_legacy(&kcp(json!([xdns(json!({
         "domains":[
             {"names":["t.example.com","A.Example.ORG"],"types":[1,65552],"edns0":66632},
             {"names":["x.example.net"],"lenLimit":100,"labelLimit":20,"types":null}
@@ -90,7 +90,7 @@ fn settings_read_as_xray_builds_them() {
 #[test]
 fn xdns_is_the_outermost_of_mkcps_masks() {
     let legacy = json!({"type":"mkcp-legacy","settings":{"value":"seed"}});
-    let parsed = parse_xray_json(&kcp(json!([legacy, xdns(minimal())]))).unwrap();
+    let parsed = parse_xray_json_legacy(&kcp(json!([legacy, xdns(minimal())]))).unwrap();
     let stream = &parsed.config.outbounds[0].stream;
     assert!(stream.udp_xdns.is_some());
     let xray_config::StreamTransport::Kcp(settings) = &stream.transport else {
@@ -166,7 +166,7 @@ fn domains_are_checked_as_new_domain_checks_them() {
     ] {
         let settings = json!({"domains":[{"names":[name]}],"resolvers":[{"addrs":["1.1.1.1"]}]});
         assert!(
-            parse_xray_json(&kcp(json!([xdns(settings)]))).is_ok(),
+            parse_xray_json_legacy(&kcp(json!([xdns(settings)]))).is_ok(),
             "{name}"
         );
     }
@@ -238,7 +238,7 @@ fn carriers_and_masks_it_cannot_run_with_are_refused() {
         "sudoku UDP mask cannot run under xdns on QUIC",
     );
     // On mKCP a small enough mtu keeps sudoku's datagrams within xdns's.
-    assert!(parse_xray_json(&kcp(json!([sudoku, xdns(minimal())]))).is_ok());
+    assert!(parse_xray_json_legacy(&kcp(json!([sudoku, xdns(minimal())]))).is_ok());
     refused(&kcp(json!([xdns(minimal()), xdns(minimal())])), "one xdns");
 }
 
@@ -258,14 +258,17 @@ fn xdns_custom_alphabet_is_validated_and_stored() {
         json!("0123456789abcdefghijklmnopqrstuv"),
         json!("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"),
     ] {
-        assert!(parse_xray_json(&base(valid.clone())).is_ok(), "{valid}");
+        assert!(
+            parse_xray_json_legacy(&base(valid.clone())).is_ok(),
+            "{valid}"
+        );
     }
     for bad in [
         json!("short"),
         json!("0123456789abcdefghijklmnopqrstu!"),
         json!("00000000000000000000000000000000"),
     ] {
-        let error = parse_xray_json(&base(bad.clone())).unwrap_err();
+        let error = parse_xray_json_legacy(&base(bad.clone())).unwrap_err();
         assert!(
             error.diagnostics.iter().any(|d| d.path.as_deref()
                 == Some(

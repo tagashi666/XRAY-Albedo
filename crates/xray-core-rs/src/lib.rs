@@ -2331,7 +2331,7 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use xray_config::{parse_xray_json, DnsHostTarget, DnsServerConfig, DnsServerEndpoint};
+    use xray_config::{parse_xray_json_legacy, DnsHostTarget, DnsServerConfig, DnsServerEndpoint};
     use xray_transport::{
         DnsLookup, DnsQueryMetadata, DnsQueryTransport, DnsQueryTransportKind, DnsResolver,
         NameServer, NameServerTransport, SocketHandle, SocketProtector, TransportDialer,
@@ -2348,7 +2348,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stop_waits_for_runtime_shutdown_cleanup() {
-        let config = parse_xray_json(r#"{"outbounds":[{"protocol":"freedom"}]}"#)
+        let config = parse_xray_json_legacy(r#"{"outbounds":[{"protocol":"freedom"}]}"#)
             .unwrap()
             .config;
         let mut core = Core::new(config).unwrap();
@@ -2383,7 +2383,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_preflight_core_releases_configured_dns_without_stop() {
-        let config = parse_xray_json(
+        let config = parse_xray_json_legacy(
             r#"{"outbounds":[{"protocol":"freedom"}],"dns":{"servers":["192.0.2.53"]}}"#,
         )
         .unwrap()
@@ -2421,7 +2421,7 @@ mod tests {
             (r#"["fakedns","192.0.2.53"]"#, false, true),
             (r#"["192.0.2.53","fakedns"]"#, true, false),
         ] {
-            let config = parse_xray_json(&format!(
+            let config = parse_xray_json_legacy(&format!(
                 r#"{{"outbounds":[{{"protocol":"freedom"}}],"dns":{{"servers":{servers}}}}}"#
             ))
             .unwrap()
@@ -2451,7 +2451,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_core_started_after_another_stopped_keeps_its_fake_ip_mappings() {
         let config = |dns: &str| {
-            parse_xray_json(&format!(
+            parse_xray_json_legacy(&format!(
                 r#"{{"inbounds":[{{"protocol":"socks","listen":"127.0.0.1","port":0}}],
                      "outbounds":[{{"protocol":"freedom"}}]{dns}}}"#
             ))
@@ -2555,7 +2555,7 @@ mod tests {
             r#"["fakedns"]"#,
             r#"["fakedns",{"address":"fakedns","domains":["domain:filter.test"],"finalQuery":true,"unexpectedIPs":["198.18.0.0/15"]}]"#,
         ] {
-            let config = parse_xray_json(&format!(
+            let config = parse_xray_json_legacy(&format!(
                 r#"{{"outbounds":[{{"protocol":"freedom"}}],"dns":{{"servers":{servers}}}}}"#
             ))
             .unwrap()
@@ -2587,7 +2587,7 @@ mod tests {
 
     #[tokio::test]
     async fn destination_dns_disable_cache_controls_core_owned_negative_cache() {
-        let mut config = parse_xray_json(
+        let mut config = parse_xray_json_legacy(
             r#"{
                 "inbounds": [],
                 "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
@@ -2626,7 +2626,7 @@ mod tests {
     #[tokio::test]
     async fn destination_dns_cache_is_emptied_by_a_network_change() {
         for serve_stale in [false, true] {
-            let mut config = parse_xray_json(
+            let mut config = parse_xray_json_legacy(
                 r#"{
                     "inbounds": [],
                     "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
@@ -2817,7 +2817,7 @@ mod tests {
                 { "tag": "direct", "protocol": "freedom" }
             ]
         }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
+        let parsed = parse_xray_json_legacy(raw).expect("config should parse");
         let resolver = configured_dns_resolver_for_config(
             &parsed.config,
             Arc::new(DualStackResolver),
@@ -2848,7 +2848,7 @@ mod tests {
             "inbounds": [],
             "outbounds": [{"tag": "direct", "protocol": "freedom"}]
         });
-        let mut config = parse_xray_json(&raw.to_string()).unwrap().config;
+        let mut config = parse_xray_json_legacy(&raw.to_string()).unwrap().config;
         let rules = DnsRules::from_config(&mut config);
         let asked = rules.name_servers.unwrap().record_servers();
         assert_eq!(asked.len(), 1);
@@ -2878,7 +2878,7 @@ mod tests {
             "inbounds": [],
             "outbounds": [{"tag": "direct", "protocol": "freedom"}]
         });
-        let mut config = parse_xray_json(&raw.to_string())
+        let mut config = parse_xray_json_legacy(&raw.to_string())
             .expect("twelve DNS servers parse")
             .config;
         let rules = DnsRules::from_config(&mut config);
@@ -2913,7 +2913,7 @@ mod tests {
             "inbounds": [],
             "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
         }"#;
-        let mut config = parse_xray_json(raw)
+        let mut config = parse_xray_json_legacy(raw)
             .expect("localhost DNS servers parse")
             .config;
         let rules = DnsRules::from_config(&mut config);
@@ -2962,7 +2962,7 @@ mod tests {
                 { "tag": "direct", "protocol": "freedom" }
             ]
         }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
+        let parsed = parse_xray_json_legacy(raw).expect("config should parse");
         let resolver = configured_dns_resolver_for_config(
             &parsed.config,
             Arc::new(PendingResolver),
@@ -2995,7 +2995,7 @@ mod tests {
                 { "tag": "direct", "protocol": "freedom" }
             ]
         }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
+        let parsed = parse_xray_json_legacy(raw).expect("config should parse");
         let resolver = host_only_dns_resolver_for_config(
             &parsed.config,
             Arc::new(PendingResolver),
@@ -3026,7 +3026,7 @@ mod tests {
                 { "tag": "direct", "protocol": "freedom" }
             ]
         }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
+        let parsed = parse_xray_json_legacy(raw).expect("config should parse");
         let resolver = configured_dns_resolver_for_config(
             &parsed.config,
             Arc::new(StaticResolver),
@@ -3111,7 +3111,7 @@ mod tests {
             "inbounds": [],
             "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
         }"#;
-        let parsed = parse_xray_json(raw).expect("object DNS policy should parse");
+        let parsed = parse_xray_json_legacy(raw).expect("object DNS policy should parse");
         let mut config = parsed.config;
         let name_servers = take_name_server_policy_set(&mut config);
         let transport = Arc::new(RecordingDnsQueryTransport::default());
@@ -3162,7 +3162,7 @@ mod tests {
             "inbounds": [],
             "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
         }"#;
-        let parsed = parse_xray_json(raw).expect("expectedIPs policy should parse");
+        let parsed = parse_xray_json_legacy(raw).expect("expectedIPs policy should parse");
         let mut config = parsed.config;
         let name_servers = take_name_server_policy_set(&mut config);
         let transport = Arc::new(RecordingDnsQueryTransport::default());
@@ -3208,7 +3208,7 @@ mod tests {
             "inbounds": [],
             "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
         }"#;
-        let parsed = parse_xray_json(raw).expect("dns hosts should parse");
+        let parsed = parse_xray_json_legacy(raw).expect("dns hosts should parse");
         let mut config = parsed.config;
         assert_eq!(config.dns.hosts.len(), 2);
 
@@ -3237,7 +3237,7 @@ mod tests {
             "inbounds": [],
             "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
         }"#;
-        let parsed = parse_xray_json(raw).expect("object DNS policy should parse");
+        let parsed = parse_xray_json_legacy(raw).expect("object DNS policy should parse");
         let mut config = parsed.config;
 
         let policies = take_name_server_policy_set(&mut config);
@@ -3276,7 +3276,7 @@ mod tests {
             "inbounds": [],
             "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
         }"#;
-        let parsed = parse_xray_json(raw).expect("mixed DNS transports should parse");
+        let parsed = parse_xray_json_legacy(raw).expect("mixed DNS transports should parse");
         let mut config = parsed.config;
 
         let policies = take_name_server_policy_set(&mut config);
@@ -3314,7 +3314,7 @@ mod tests {
             }],
             "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
         }"#;
-        let parsed = parse_xray_json(raw).expect("DNS server should parse");
+        let parsed = parse_xray_json_legacy(raw).expect("DNS server should parse");
         let mut config = parsed.config;
 
         let policies = take_name_server_policy_set(&mut config);
@@ -3347,7 +3347,7 @@ mod tests {
                 { "tag": "direct", "protocol": "freedom" }
             ]
         }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
+        let parsed = parse_xray_json_legacy(raw).expect("config should parse");
         let resolver =
             static_only_dns_resolver_for_config(&parsed.config, static_host_index(&parsed.config));
 
@@ -3375,7 +3375,7 @@ mod tests {
                 { "tag": "direct", "protocol": "freedom" }
             ]
         }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
+        let parsed = parse_xray_json_legacy(raw).expect("config should parse");
         let resolver =
             static_only_dns_resolver_for_config(&parsed.config, static_host_index(&parsed.config));
 
@@ -3399,7 +3399,7 @@ mod tests {
                 { "tag": "direct", "protocol": "freedom" }
             ]
         }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
+        let parsed = parse_xray_json_legacy(raw).expect("config should parse");
         let resolver =
             static_only_dns_resolver_for_config(&parsed.config, static_host_index(&parsed.config));
 
@@ -3430,7 +3430,7 @@ mod tests {
                 { "tag": "direct", "protocol": "freedom" }
             ]
         }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
+        let parsed = parse_xray_json_legacy(raw).expect("config should parse");
         let platform = Arc::new(CountingResolver::new(IpAddr::V4(Ipv4Addr::new(
             203, 0, 113, 90,
         ))));
@@ -3486,7 +3486,7 @@ mod tests {
                 { "tag": "direct", "protocol": "freedom" }
             ]
         }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
+        let parsed = parse_xray_json_legacy(raw).expect("config should parse");
         let platform = Arc::new(CountingResolver::new(IpAddr::V4(Ipv4Addr::new(
             203, 0, 113, 91,
         ))));
@@ -3519,7 +3519,7 @@ mod tests {
                 { "tag": "direct", "protocol": "freedom" }
             ]
         }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
+        let parsed = parse_xray_json_legacy(raw).expect("config should parse");
         let platform = Arc::new(CountingResolver::new(IpAddr::V4(Ipv4Addr::new(
             203, 0, 113, 92,
         ))));
@@ -3583,7 +3583,7 @@ mod tests {
                 { "tag": "direct", "protocol": "freedom" }
             ]
         }"#;
-        let parsed = parse_xray_json(raw).expect("config should parse");
+        let parsed = parse_xray_json_legacy(raw).expect("config should parse");
         let protector = Arc::new(RejectingProtector::default());
         let dialer = Arc::new(
             TransportDialer::system_with_socket_protector(Some(protector.clone()))
@@ -3616,7 +3616,7 @@ mod tests {
     fn the_core_dials_with_xray_cores_default_socket_options() {
         let raw = r#"{ "outbounds": [ { "tag": "direct", "protocol": "freedom" } ] }"#;
         let core = Core::with_transport_dialer_and_tun_options(
-            parse_xray_json(raw).unwrap().config,
+            parse_xray_json_legacy(raw).unwrap().config,
             Arc::new(TransportDialer::system().unwrap()),
             TunRuntimeOptions::default(),
         )
@@ -3632,7 +3632,7 @@ mod tests {
             ..Default::default()
         });
         let core = Core::with_transport_dialer_and_tun_options(
-            parse_xray_json(raw).unwrap().config,
+            parse_xray_json_legacy(raw).unwrap().config,
             Arc::new(
                 TransportDialer::system()
                     .unwrap()

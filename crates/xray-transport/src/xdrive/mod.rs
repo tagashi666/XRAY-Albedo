@@ -51,6 +51,7 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
+use base64::Engine as _;
 use bytes::Bytes;
 use xray_routing::TargetAddr;
 use zeroize::Zeroizing;
@@ -64,7 +65,7 @@ use http_storage::HttpShared;
 use local::LocalStorage;
 use params::Params;
 use s3::{S3Shared, S3Storage};
-use slots::SlotStore;
+use slots::SlotProtocolStore;
 use storage::{Storage, StorageError};
 use stream::XdriveStream;
 use template::{StorageTemplate, TemplateShared, TemplateStorage};
@@ -358,14 +359,15 @@ impl XdriveTransport {
         } else {
             self.params
         };
-        // A storage of slots carries the session in a ring when it can make
-        // one; otherwise, as when Xray-core warns, in segments.
-        let ring = match (ring, &slots) {
-            (Some(ring), _) => Some(ring),
-            (None, Some(store)) => slots::make_ring(store, &session, &params).await.ok(),
-            (None, None) => None,
-        };
-        if let (Some(ring), Some(store)) = (ring, slots) {
+        if let Some(store) = slots {
+            let ring = match ring {
+                Some(ring) => ring,
+                None => slots::make_lazy_ring(&store, &session, &params)
+                    .await
+                    .map_err(|error| {
+                        TransportError::Xdrive(format!("failed to allocate session slots: {error}"))
+                    })?,
+            };
             if let Some(spares) = &self.spares {
                 let backend = Arc::clone(&self.backend);
                 let dialer = dialer.clone();
@@ -381,9 +383,13 @@ impl XdriveTransport {
                     })
                 }));
             }
-            let (stream, announcer) =
-                XdriveStream::slots_announced(store, ring.up.clone(), ring.down.clone(), params);
-            tokio::spawn(announce(storage, session, ring, announcer));
+            let (stream, announcer) = XdriveStream::slots_announced(
+                Arc::clone(&store),
+                ring.up.clone(),
+                ring.down.clone(),
+                params,
+            );
+            tokio::spawn(announce(store, session, ring, announcer));
             return Ok(Box::new(stream));
         }
         storage
@@ -412,7 +418,7 @@ const ANNOUNCE_INLINE_LIMIT: usize = 12000;
 /// Announces a session in slots, as Xray-core v26.11.9's dial does after it
 /// returned the connection.
 async fn announce(
-    storage: Arc<dyn Storage>,
+    store: Arc<dyn SlotProtocolStore>,
     session: String,
     ring: slots::Ring,
     mut announcer: stream::Announcer,
@@ -424,17 +430,26 @@ async fn announce(
         .filter(|first| !first.is_empty() && first.len() <= slots::SLOT_INLINE_LIMIT);
     let mut announcement = ring.to_json();
     if let Some(first) = first {
-        let with_first = slots::Ring {
-            first: Some(first),
-            ..ring
-        }
-        .to_json();
-        if with_first.len() <= ANNOUNCE_INLINE_LIMIT {
-            announcement = with_first;
+        let mut with_first = ring.clone();
+        with_first.first = Some(first);
+        let text = with_first.to_json();
+        if text.len() <= ANNOUNCE_INLINE_LIMIT {
+            announcement = text;
         }
     }
     let name = names::announce_name(&session, SystemTime::now());
-    if let Err(error) = storage.put(&name, Bytes::from(announcement)).await {
+    let (description, body) = if announcement.len() <= ANNOUNCE_INLINE_LIMIT {
+        (
+            base64::engine::general_purpose::STANDARD.encode(announcement.as_bytes()),
+            None,
+        )
+    } else {
+        (String::new(), Some(Bytes::from(announcement)))
+    };
+    if let Err(error) = store
+        .write_slot_file(&ring.announcement_id, Some(&name), &description, body, true)
+        .await
+    {
         announcer.fail(format!("failed to announce session {session} > {error}"));
     }
 }
@@ -444,7 +459,7 @@ async fn open_storage(
     backend: &Backend,
     dialer: &TransportDialer,
     resolver: Option<&Arc<dyn DnsResolver>>,
-) -> Result<(Arc<dyn Storage>, Option<Arc<dyn SlotStore>>), TransportError> {
+) -> Result<(Arc<dyn Storage>, Option<Arc<dyn SlotProtocolStore>>), TransportError> {
     {
         let storage: Arc<dyn Storage> = match backend {
             Backend::Local(folder) => {
@@ -468,8 +483,11 @@ async fn open_storage(
                     .as_ref()
                     .map_err(|error| TransportError::Xdrive(error.clone()))?;
                 let session = shared.http.session();
-                let storage = Arc::new(DriveStorage::new(Arc::clone(shared), session));
-                return Ok((storage.clone(), Some(storage)));
+                let drive: Arc<DriveStorage> =
+                    Arc::new(DriveStorage::new(Arc::clone(shared), session));
+                let storage: Arc<dyn Storage> = drive.clone();
+                let slots: Arc<dyn SlotProtocolStore> = drive;
+                return Ok((storage, Some(slots)));
             }
             Backend::S3 {
                 shared,

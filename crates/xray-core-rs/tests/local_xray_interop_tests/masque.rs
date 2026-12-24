@@ -351,7 +351,7 @@ pub(super) async fn udp_echo(proxy: SocketAddr, target: &str, port: u16) -> std:
 pub(super) async fn core(config: Value) -> Core {
     let dialer = Arc::new(TransportDialer::system().unwrap());
     let mut core = Core::with_runtime_dependencies(
-        parse_xray_json(&config.to_string()).unwrap().config,
+        parse_xray_json_legacy(&config.to_string()).unwrap().config,
         Arc::new(Resolver),
         dialer,
     )

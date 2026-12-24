@@ -50,7 +50,7 @@ async fn a_tun_dns_query_through_a_chained_outbound_dials_only_the_hop() {
         .unwrap()
         .with_resolved_tcp_connector(platform.clone());
     let mut core = Core::with_transport_dialer_and_tun_options(
-        parse_xray_json(&config.to_string()).unwrap().config,
+        parse_xray_json_legacy(&config.to_string()).unwrap().config,
         Arc::new(dialer),
         TunRuntimeOptions {
             dns_bootstrap: DnsBootstrapMode::StaticOnly,

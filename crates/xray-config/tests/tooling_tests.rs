@@ -2,12 +2,13 @@ use std::collections::BTreeSet;
 
 use serde_json::{json, Value};
 use xray_config::{
-    parse_xray_json_with_exclusive_geodata_dirs,
+    parse_xray_json_legacy_with_exclusive_geodata_dirs,
     tooling::{
         configuration_contract, configuration_examples,
         validate_xray_json_with_exclusive_geodata_dirs,
+        validate_xray_json_with_exclusive_geodata_dirs_and_options,
     },
-    DiagnosticSeverity,
+    DiagnosticSeverity, ParseOptions,
 };
 
 #[path = "../../../tests/support/config_tooling.rs"]
@@ -15,6 +16,14 @@ mod fixtures;
 
 fn check(raw: &str) -> xray_config::tooling::ValidationReport {
     validate_xray_json_with_exclusive_geodata_dirs::<&str>(raw, &[])
+}
+
+fn check_legacy(raw: &str) -> xray_config::tooling::ValidationReport {
+    validate_xray_json_with_exclusive_geodata_dirs_and_options::<&str>(
+        raw,
+        &[],
+        ParseOptions::legacy(),
+    )
 }
 
 #[test]
@@ -78,11 +87,15 @@ fn shared_object_notes_name_only_fields_every_sharer_has() {
 
 #[test]
 fn canonical_and_rejection_fixtures_match_parser_and_tooling() {
+    // This broad compatibility corpus still contains removed legacy outbound
+    // shapes, so it exercises the explicit opt-in parser. The default strict
+    // contract is covered by strict_contract_tests, canonical examples above,
+    // and scripts/check-strict-config-parity.sh.
     for case in fixtures::cases() {
         let name = case["name"].as_str().unwrap();
         let raw = case["config"].to_string();
-        let report = check(&raw);
-        let parsed = parse_xray_json_with_exclusive_geodata_dirs::<&str>(&raw, &[]);
+        let report = check_legacy(&raw);
+        let parsed = parse_xray_json_legacy_with_exclusive_geodata_dirs::<&str>(&raw, &[]);
         assert_eq!(
             report.valid,
             case["accepted"].as_bool().unwrap(),
@@ -147,7 +160,7 @@ fn every_registered_object_has_a_reached_fail_closed_fixture() {
                 "{id}"
             );
             object.insert("milestoneEUnknownField".to_owned(), Value::Null);
-            let report = check(&config.to_string());
+            let report = check_legacy(&config.to_string());
             assert!(!report.valid, "{id} was advertised but never validated");
             assert!(
                 report.diagnostics.iter().any(|d| d
@@ -189,7 +202,7 @@ fn existing_xhttp_download_and_encryption_oracles_agree_with_tooling() {
     ))
     .unwrap();
     let mut config = configuration_examples()["vless-tls"].clone();
-    config["outbounds"][0]["settings"]["vnext"][0]["address"] = json!("127.0.0.1");
+    config["outbounds"][0]["settings"]["address"] = json!("127.0.0.1");
     for case in fixture["cases"].as_array().unwrap() {
         config["outbounds"][0]["streamSettings"] = case["stream"].clone();
         let report = check(&config.to_string());
@@ -206,8 +219,7 @@ fn existing_xhttp_download_and_encryption_oracles_agree_with_tooling() {
     .unwrap();
     config = configuration_examples()["vless-tls"].clone();
     for case in fixture["keys"].as_array().unwrap() {
-        config["outbounds"][0]["settings"]["vnext"][0]["users"][0]["encryption"] =
-            case["encryption"].clone();
+        config["outbounds"][0]["settings"]["encryption"] = case["encryption"].clone();
         let report = check(&config.to_string());
         assert_eq!(
             report.valid,

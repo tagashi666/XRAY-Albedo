@@ -163,8 +163,8 @@ async fn silent_server() -> (u16, tokio::task::JoinHandle<()>) {
 }
 
 fn vless(port: u16) -> Value {
-    json!({"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{
-        "address": "127.0.0.1", "port": port, "users": [{"id": VLESS_ID}]}]}})
+    json!({"tag": "proxy", "protocol": "vless", "settings": {
+        "address": "127.0.0.1", "port": port, "id": VLESS_ID, "encryption": "none"}})
 }
 
 #[tokio::test]

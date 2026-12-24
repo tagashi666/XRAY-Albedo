@@ -41,16 +41,17 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout, Duration, Instant as TokioInstant};
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
+use xray_config::parse_xray_json_legacy as parse_xray_json;
 use xray_config::{
-    compile_dns_domain_matchers, compile_domain_matchers, parse_xray_json, CoreConfig, DnsConfig,
-    DnsFakeIpConfig, DnsHostTarget, DnsNameServerConfig, DnsOutboundRule, DnsOutboundRuleAction,
-    DnsOutboundSettings, DnsQTypeRange, DnsQueryStrategy, DnsServerConfig, DnsServerEndpoint,
-    DomainHostIndex, DomainMatcher, DomainMatcherSet, InboundConfig, InboundProtocol,
-    InboundSniffingConfig, IpCidr, IpMatcherSet, Network, OutboundConfig, OutboundSettings,
-    PolicyConfig, PolicyLevelConfig, RealitySettings, RealityShortId, RoutingConfig,
-    RoutingDomainStrategy, RoutingPortRange, RoutingRule, RoutingRuleTarget, SniffingDestination,
-    SocksInboundSettings, StreamSecurity, StreamSettings, StreamTransport, TargetAddr, TlsSettings,
-    VlessOutboundSettings, VlessUser,
+    compile_dns_domain_matchers, compile_domain_matchers, parse_xray_json_legacy, CoreConfig,
+    DnsConfig, DnsFakeIpConfig, DnsHostTarget, DnsNameServerConfig, DnsOutboundRule,
+    DnsOutboundRuleAction, DnsOutboundSettings, DnsQTypeRange, DnsQueryStrategy, DnsServerConfig,
+    DnsServerEndpoint, DomainHostIndex, DomainMatcher, DomainMatcherSet, InboundConfig,
+    InboundProtocol, InboundSniffingConfig, IpCidr, IpMatcherSet, Network, OutboundConfig,
+    OutboundSettings, PolicyConfig, PolicyLevelConfig, RealitySettings, RealityShortId,
+    RoutingConfig, RoutingDomainStrategy, RoutingPortRange, RoutingRule, RoutingRuleTarget,
+    SniffingDestination, SocksInboundSettings, StreamSecurity, StreamSettings, StreamTransport,
+    TargetAddr, TlsSettings, VlessOutboundSettings, VlessUser,
 };
 use xray_core_rs::{
     ConnectionState, Core, CoreError, DnsBootstrapMode, FakeIpStore, OutboundAccounting,
@@ -305,7 +306,7 @@ fn allocate_unused_loopback_port() -> u16 {
 fn full_xray_core_fixture_config() -> CoreConfig {
     let fixture =
         include_str!("../../../tests/fixtures/configs/xray_core_reality_split_routing_full.json");
-    parse_xray_json(fixture)
+    parse_xray_json_legacy(fixture)
         .expect("xray-core-compatible fixture should parse")
         .config
 }
@@ -1522,7 +1523,7 @@ fn parsed_config_reality_fingerprint_reaches_transport_config() {
             }
         ]
     }"#;
-    let parsed = parse_xray_json(raw).unwrap();
+    let parsed = parse_xray_json_legacy(raw).unwrap();
 
     let selected = compile_vless_tcp_outbound_one_shot(&parsed.config).unwrap();
 
@@ -1570,7 +1571,7 @@ fn parsed_plain_tls_config_builds_an_outbound_with_the_default_fingerprint() {
             }
         ]
     }"#;
-    let parsed = parse_xray_json(raw).expect("a plain-TLS config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("a plain-TLS config should parse");
 
     let selected = compile_vless_tcp_outbound_one_shot(&parsed.config)
         .expect("a plain-TLS config should also build");
@@ -1650,7 +1651,7 @@ fn parsed_config_tls_shape_and_pin_reach_transport_config() {
             }
         ]
     }"#;
-    let parsed = parse_xray_json(raw).expect("an explicitly shaped TLS config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("an explicitly shaped TLS config should parse");
 
     let selected =
         compile_vless_tcp_outbound_one_shot(&parsed.config).expect("build the shaped outbound");
@@ -1670,7 +1671,7 @@ fn parsed_config_tls_shape_and_pin_reach_transport_config() {
 #[test]
 fn parsed_apple_xhttp_tls_allow_insecure_fails_closed() {
     let raw = include_str!("../../../tests/fixtures/configs/vless_xhttp_tls_importer.json");
-    let error = match parse_xray_json(raw) {
+    let error = match parse_xray_json_legacy(raw) {
         Ok(_) => panic!("legacy allowInsecure must not reach a dial-ready TLS transport"),
         Err(error) => error,
     };
@@ -1683,7 +1684,7 @@ fn parsed_apple_xhttp_tls_allow_insecure_fails_closed() {
 #[test]
 fn parsed_apple_xhttp_reality_config_reaches_the_dial_ready_h2_transport() {
     let raw = include_str!("../../../tests/fixtures/configs/vless_xhttp_reality_importer.json");
-    let parsed = parse_xray_json(raw).expect("Apple XHTTP+REALITY config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("Apple XHTTP+REALITY config should parse");
     let selected = compile_vless_tcp_outbound_one_shot(&parsed.config)
         .expect("Apple XHTTP+REALITY config should compile");
 
@@ -1733,7 +1734,7 @@ fn parsed_xhttp_custom_session_id_policy_reaches_the_dial_ready_transport() {
         serde_json::Value::String("9-6".to_owned()),
     );
 
-    let parsed = parse_xray_json(&candidate.to_string()).expect("custom session ID config");
+    let parsed = parse_xray_json_legacy(&candidate.to_string()).expect("custom session ID config");
     let selected = compile_vless_tcp_outbound_one_shot(&parsed.config)
         .expect("custom session ID config should compile");
     let TransportLayer::Xhttp(xhttp) = selected.transport_layer() else {
@@ -1766,7 +1767,7 @@ fn parsed_apple_xhttp_reality_optional_mldsa_reaches_the_connector() {
             serde_json::Value::String(mldsa65_verify),
         );
 
-    let parsed = parse_xray_json(&candidate.to_string())
+    let parsed = parse_xray_json_legacy(&candidate.to_string())
         .expect("Apple XHTTP+REALITY config with pqv should parse");
     let selected = compile_vless_tcp_outbound_one_shot(&parsed.config)
         .expect("Apple XHTTP+REALITY config with pqv should compile");
@@ -1817,7 +1818,7 @@ fn parsed_apple_xhttp_tls_alpn_selects_h1_h2_and_h3_exactly_like_xray() {
             }
         }
 
-        let parsed = parse_xray_json(&candidate.to_string())
+        let parsed = parse_xray_json_legacy(&candidate.to_string())
             .unwrap_or_else(|error| panic!("importer ALPN {alpn:?} should parse: {error:?}"));
         let selected = compile_vless_tcp_outbound_one_shot(&parsed.config)
             .unwrap_or_else(|error| panic!("importer ALPN {alpn:?} should compile: {error:?}"));
@@ -1846,7 +1847,7 @@ async fn parsed_xhttp_vision_is_rejected_before_dns_or_transport_dial() {
             tls.remove("allowInsecure");
         }
         candidate
-            .pointer_mut("/outbounds/0/settings/vnext/0/users/0")
+            .pointer_mut("/outbounds/0/settings")
             .and_then(serde_json::Value::as_object_mut)
             .unwrap()
             .insert(
@@ -2911,7 +2912,7 @@ async fn tun_udp_freedom_flow_runs_under_masks() {
                 {"type": "header-custom", "settings": {"mode": "prefix",
                     "client": [{"type": "str", "packet": "hello"}],
                     "server": [{"type": "str", "packet": "world"}]}}]}}}]});
-        config.outbounds = xray_config::parse_xray_json(&raw.to_string())
+        config.outbounds = xray_config::parse_xray_json_legacy(&raw.to_string())
             .unwrap()
             .config
             .outbounds;
@@ -2973,7 +2974,7 @@ async fn tun_udp_freedom_flow_waits_out_a_standalone_header() {
                 {"type": "header-custom", "settings": {"mode": "standalone",
                     "client": [{"type": "str", "packet": "hello"}],
                     "server": [{"type": "str", "packet": "world"}]}}]}}}]});
-        config.outbounds = xray_config::parse_xray_json(&raw.to_string())
+        config.outbounds = xray_config::parse_xray_json_legacy(&raw.to_string())
             .unwrap()
             .config
             .outbounds;
@@ -3038,7 +3039,7 @@ async fn tun_dns_proxy_query_through_freedom_runs_under_masks() {
                 {"type": "header-custom", "settings": {"mode": "standalone",
                     "client": [{"type": "str", "packet": "hello"}],
                     "server": [{"type": "str", "packet": "world"}]}}]}}}]});
-        config.outbounds = xray_config::parse_xray_json(&raw.to_string())
+        config.outbounds = xray_config::parse_xray_json_legacy(&raw.to_string())
             .unwrap()
             .config
             .outbounds;
@@ -7734,7 +7735,7 @@ async fn run_tun_h2c_scenario(scheme: &str, tag: &str) {
         "routing": {"rules": [{"type": "field", "inboundTag": ["via-route"], "outboundTag": "direct"}]},
         "dns": {"servers": [{"address": format!("{scheme}://{addr}/dns-query?source=tun"), "tag": tag}]}
     });
-    let config = parse_xray_json(&config.to_string()).unwrap().config;
+    let config = parse_xray_json_legacy(&config.to_string()).unwrap().config;
     let mut core = Core::new(config).unwrap();
     let upstream = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
@@ -8180,7 +8181,7 @@ async fn tun_dns_policy_replacement_only_changes_new_udp_flows() {
         ],
         "routing":{"rules":[{"port":53,"outboundTag":"dns-out"}]}
     }"#;
-    let mut core = Core::new(parse_xray_json(config).unwrap().config).unwrap();
+    let mut core = Core::new(parse_xray_json_legacy(config).unwrap().config).unwrap();
     core.start().await.unwrap();
 
     let client = Ipv4Addr::new(10, 10, 0, 2);
@@ -13442,7 +13443,7 @@ fn ws_config_builds_an_outbound_carrying_the_transport() {
             }
         ]
     }"#;
-    let parsed = parse_xray_json(raw).expect("a ws config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("a ws config should parse");
 
     let selected = compile_vless_tcp_outbound_one_shot(&parsed.config)
         .expect("a ws config must now build an outbound rather than fail closed");
@@ -13487,7 +13488,7 @@ fn httpupgrade_host_falls_back_past_tls_to_the_destination() {
             }
         ]
     }"#;
-    let parsed = parse_xray_json(raw).expect("an httpupgrade config should parse");
+    let parsed = parse_xray_json_legacy(raw).expect("an httpupgrade config should parse");
 
     let selected = compile_vless_tcp_outbound_one_shot(&parsed.config)
         .expect("an httpupgrade config must build");
@@ -13657,7 +13658,7 @@ async fn hysteria_runtime_tun_dns_wire_and_managed_destination_lookup() {
             "queryStrategy":"UseIPv4", "hosts":{"bootstrap.example":"127.0.0.1"},
             "servers":[{"address":"127.0.0.1","port":upstream.addr().port()}]
         });
-        let config = parse_xray_json(&json.to_string()).unwrap().config;
+        let config = parse_xray_json_legacy(&json.to_string()).unwrap().config;
         let mut core = Core::with_transport_dialer_and_tun_options(config, dialer, TunRuntimeOptions { dns_bootstrap: DnsBootstrapMode::StaticOnly, ..Default::default() }).unwrap();
         core.start().await.unwrap();
         let query = build_dns_a_query(0x7262, "wire-hysteria.example");
@@ -13677,7 +13678,7 @@ async fn hysteria_runtime_tun_dns_wire_and_managed_destination_lookup() {
         json["outbounds"].as_array_mut().unwrap().push(serde_json::json!({"tag":"direct","protocol":"freedom"}));
         json["routing"] = serde_json::json!({"domainStrategy":"IPOnDemand", "rules":[{"type":"field","network":"tcp","ip":["127.0.0.1"],"outboundTag":"direct"}]});
         let (_, second_protector, _, dialer) = hysteria_support::core(&server);
-        let mut managed = Core::with_transport_dialer_and_tun_options(parse_xray_json(&json.to_string()).unwrap().config, dialer, TunRuntimeOptions { dns_bootstrap: DnsBootstrapMode::StaticOnly, ..Default::default() }).unwrap();
+        let mut managed = Core::with_transport_dialer_and_tun_options(parse_xray_json_legacy(&json.to_string()).unwrap().config, dialer, TunRuntimeOptions { dns_bootstrap: DnsBootstrapMode::StaticOnly, ..Default::default() }).unwrap();
         managed.start().await.unwrap();
         let (mut tcp, _) = hysteria_support::socks(managed.inbound_addr(Some("socks-in")).unwrap(), 1, "lookup-hysteria.example", echo_address.port()).await;
         hysteria_support::echo(&mut tcp, b"routed managed dns").await;
@@ -13835,7 +13836,7 @@ async fn wireguard_runtime_tun_dns_wire_and_managed_destination_lookup() {
             "queryStrategy":"UseIPv4", "hosts":{"bootstrap.example":"127.0.0.1"},
             "servers":[{"address":"198.51.100.7","port":upstream.addr().port()}]
         });
-        let config = parse_xray_json(&json.to_string()).unwrap().config;
+        let config = parse_xray_json_legacy(&json.to_string()).unwrap().config;
         let mut core = Core::with_transport_dialer_and_tun_options(config, dialer, TunRuntimeOptions { dns_bootstrap: DnsBootstrapMode::StaticOnly, ..Default::default() }).unwrap();
         core.start().await.unwrap();
         let query = build_dns_a_query(0x7262, "wire-wireguard.example");
@@ -13854,7 +13855,7 @@ async fn wireguard_runtime_tun_dns_wire_and_managed_destination_lookup() {
         // both the DNS request and TCP stream reuse the same protected device.
         json["routing"] = serde_json::json!({"domainStrategy":"IPOnDemand", "rules":[{"type":"field","network":"tcp","ip":["198.51.100.7"],"outboundTag":"proxy"}]});
         let (_, second_protector, _, dialer) = wireguard_support::core(&server);
-        let mut managed = Core::with_transport_dialer_and_tun_options(parse_xray_json(&json.to_string()).unwrap().config, dialer, TunRuntimeOptions { dns_bootstrap: DnsBootstrapMode::StaticOnly, ..Default::default() }).unwrap();
+        let mut managed = Core::with_transport_dialer_and_tun_options(parse_xray_json_legacy(&json.to_string()).unwrap().config, dialer, TunRuntimeOptions { dns_bootstrap: DnsBootstrapMode::StaticOnly, ..Default::default() }).unwrap();
         managed.start().await.unwrap();
         let (mut tcp, _) = wireguard_support::socks(managed.inbound_addr(Some("socks-in")).unwrap(), 1, "lookup-wireguard.example", echo_address.port()).await;
         wireguard_support::echo(&mut tcp, b"routed managed dns").await;
@@ -13882,7 +13883,7 @@ async fn wireguard_runtime_split_tunnel_resolves_with_caller_dns_when_remote_dns
             "bootstrap.example":"127.0.0.1",
             "split-wireguard.example":wireguard_support::INNER_IP.to_string()
         }});
-        let config = parse_xray_json(&json.to_string()).unwrap().config;
+        let config = parse_xray_json_legacy(&json.to_string()).unwrap().config;
         let mut core = Core::with_transport_dialer_and_tun_options(
             config,
             dialer,
@@ -13916,7 +13917,7 @@ async fn socks_freedom_fragment_flushes_first_record_and_leaves_later_writes_unc
     timeout(Duration::from_secs(3), async {
         let (echo_addr, echo_task) = spawn_echo_server().await;
         let mut config = runtime_config_with_freedom_outbound();
-        let parsed = xray_config::parse_xray_json(r#"{"outbounds":[{"protocol":"freedom","settings":{"fragment":{"packets":"tlshello","length":2,"interval":0}}}]}"#).unwrap();
+        let parsed = xray_config::parse_xray_json_legacy(r#"{"outbounds":[{"protocol":"freedom","settings":{"fragment":{"packets":"tlshello","length":2,"interval":0}}}]}"#).unwrap();
         config.outbounds[0].stream.tcp_fragment = parsed.config.outbounds[0].stream.tcp_fragment.clone();
         let mut core = Core::new(config).unwrap();
         core.start().await.unwrap();
@@ -13956,7 +13957,7 @@ async fn socks_freedom_fragment_cuts_selected_writes_into_raw_pieces() {
             }
         });
         let mut config = runtime_config_with_freedom_outbound();
-        let parsed = xray_config::parse_xray_json(
+        let parsed = xray_config::parse_xray_json_legacy(
             r#"{"outbounds":[{"protocol":"freedom","settings":{"fragment":{"packets":"1-2","length":3,"interval":5}}}]}"#,
         )
         .unwrap();

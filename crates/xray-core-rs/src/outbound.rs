@@ -7252,7 +7252,7 @@ mod tests {
 
     #[test]
     fn unrelated_loopback_does_not_consume_a_managed_dns_balancer_turn() {
-        let config = xray_config::parse_xray_json(
+        let config = xray_config::parse_xray_json_legacy(
             r#"{
             "outbounds":[
                 {"protocol":"freedom","tag":"proxy-a"},
@@ -10479,8 +10479,8 @@ mod tests {
                 continue;
             };
             let raw = serde_json::json!({"outbounds":[case["outbound"]]}).to_string();
-            let parsed =
-                xray_config::parse_xray_json(&raw).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let parsed = xray_config::parse_xray_json_legacy(&raw)
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
             let outbound = &parsed.config.outbounds[0];
             let chrome_parrot = match &outbound.stream.transport {
                 xray_config::StreamTransport::Hysteria(_) => {
@@ -12311,7 +12311,7 @@ mod tests {
                 "users": [{"id": "00010203-0405-0607-0809-0a0b0c0d0e0f", "flow": VISION_FLOW,
                     "encryption": "mlkem768x25519plus.random.0rtt.CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]
             }]}, "streamSettings": {"network": network, "security": "none"}}]});
-            let config = xray_config::parse_xray_json(&raw.to_string())
+            let config = xray_config::parse_xray_json_legacy(&raw.to_string())
                 .unwrap()
                 .config;
             let outbound = build_vless_tcp_outbound(&config.outbounds[0]).unwrap();
@@ -12569,7 +12569,7 @@ mod parallel_relay_budget_tests {
     #[tokio::test]
     async fn join_sessions_waits_for_admitted_relay_owners() {
         let config = Arc::new(
-            xray_config::parse_xray_json(r#"{"outbounds":[{"protocol":"freedom"}]}"#)
+            xray_config::parse_xray_json_legacy(r#"{"outbounds":[{"protocol":"freedom"}]}"#)
                 .unwrap()
                 .config,
         );
@@ -12592,7 +12592,7 @@ mod parallel_relay_budget_tests {
     #[test]
     fn admission_is_shared_across_routers_but_isolated_across_cores() {
         let config = Arc::new(
-            xray_config::parse_xray_json(
+            xray_config::parse_xray_json_legacy(
                 r#"{"outbounds":[{"protocol":"freedom","tag":"direct"}]}"#,
             )
             .unwrap()
@@ -12654,8 +12654,9 @@ mod socket_option_tests {
     const MISSING: &str = "xray-missing0";
 
     fn outbound(value: serde_json::Value) -> OutboundConfig {
-        let parsed = xray_config::parse_xray_json(&json!({ "outbounds": [value] }).to_string())
-            .unwrap_or_else(|error| panic!("{error:?}"));
+        let parsed =
+            xray_config::parse_xray_json_legacy(&json!({ "outbounds": [value] }).to_string())
+                .unwrap_or_else(|error| panic!("{error:?}"));
         parsed.config.outbounds[0].clone()
     }
 
@@ -13003,8 +13004,9 @@ mod address_port_tests {
     use xray_transport::{RecordResolver, SrvRecord};
 
     fn outbound(value: serde_json::Value) -> OutboundConfig {
-        let parsed = xray_config::parse_xray_json(&json!({ "outbounds": [value] }).to_string())
-            .unwrap_or_else(|error| panic!("{error:?}"));
+        let parsed =
+            xray_config::parse_xray_json_legacy(&json!({ "outbounds": [value] }).to_string())
+                .unwrap_or_else(|error| panic!("{error:?}"));
         parsed.config.outbounds[0].clone()
     }
 
@@ -13234,7 +13236,7 @@ mod address_port_tests {
     async fn a_dialer_proxy_outbound_dials_what_its_lookup_gives() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let config = xray_config::parse_xray_json(
+        let config = xray_config::parse_xray_json_legacy(
             &json!({"outbounds": [
                 {"tag": "front", "protocol": "socks", "settings": {"address": "127.0.0.1", "port": 1080},
                  "streamSettings": {"sockopt": {"dialerProxy": "back"}}},
@@ -13269,7 +13271,7 @@ mod address_port_tests {
     /// replaces with what it looks up, so the two are not combined.
     #[test]
     fn a_chained_outbound_takes_no_address_port_strategy() {
-        let mut config = xray_config::parse_xray_json(
+        let mut config = xray_config::parse_xray_json_legacy(
             &json!({"outbounds": [
                 {"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{"address": SERVER, "port": 1,
                     "users": [{"id": ID, "encryption": "none"}]}]},
@@ -13305,7 +13307,7 @@ mod testpre_tests {
     const ID: &str = "27848739-7e62-4138-9fd3-098a63964b6b";
 
     fn vless(port: u16, testpre: u32) -> VlessTcpOutbound {
-        let config = xray_config::parse_xray_json(
+        let config = xray_config::parse_xray_json_legacy(
             &json!({"outbounds": [{"protocol": "vless", "settings": {"address": "127.0.0.1",
                 "port": port, "id": ID, "encryption": "none", "testpre": testpre}}]})
             .to_string(),
@@ -13536,7 +13538,7 @@ mod kcp_tests {
     const ID: &str = "27848739-7e62-4138-9fd3-098a63964b6b";
 
     fn vless(stream: Value) -> OutboundConfig {
-        xray_config::parse_xray_json(
+        xray_config::parse_xray_json_legacy(
             &json!({"outbounds": [{"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{
                 "address": "10.0.0.1", "port": 443, "users": [{"id": ID, "encryption": "none",
                 "flow": stream.get("flow").cloned().unwrap_or(Value::Null)}]}]},
@@ -13620,7 +13622,7 @@ mod kcp_tests {
         let mut stream = tls.clone();
         stream["network"] = json!("kcp");
         stream["finalmask"] = mask.clone();
-        let refused = xray_config::parse_xray_json(
+        let refused = xray_config::parse_xray_json_legacy(
             &json!({"outbounds": [{"protocol": "vless", "settings": {"vnext": [{
                 "address": "10.0.0.1", "port": 443, "users": [{"id": ID, "encryption": "none"}]}]},
                 "streamSettings": stream}]})
@@ -13649,7 +13651,7 @@ mod kcp_tests {
     /// A chain would have to carry mKCP's datagrams.
     #[test]
     fn a_chained_outbound_takes_no_mkcp() {
-        let config = xray_config::parse_xray_json(
+        let config = xray_config::parse_xray_json_legacy(
             &json!({"outbounds": [
                 {"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{"address": "10.0.0.1",
                     "port": 443, "users": [{"id": ID, "encryption": "none"}]}]},
@@ -13680,7 +13682,7 @@ mod reverse_chain_tests {
             {"tag": "hop", "protocol": "freedom",
              "streamSettings": {"sockopt": {"dialerProxy": "link"}}},
             {"tag": "link", "protocol": "freedom"}]});
-        let config = xray_config::parse_xray_json(&config.to_string())
+        let config = xray_config::parse_xray_json_legacy(&config.to_string())
             .unwrap_or_else(|error| panic!("{:?}", error.diagnostics))
             .config;
         OutboundRouter::new(Arc::new(config))
@@ -13836,7 +13838,7 @@ mod reverse_chain_tests {
     /// chains, which UDP does not, for UDP.
     fn compile_all(outbounds: Value) -> (TcpOutbound, Option<UdpOutbound>) {
         let config = json!({"outbounds": outbounds});
-        let config = xray_config::parse_xray_json(&config.to_string())
+        let config = xray_config::parse_xray_json_legacy(&config.to_string())
             .unwrap_or_else(|error| panic!("{:?}", error.diagnostics))
             .config;
         let router = OutboundRouter::new(Arc::new(config));
@@ -14207,7 +14209,7 @@ mod reverse_chain_tests {
         ];
         for (name, outbounds, expected) in cases {
             let config = json!({"outbounds": outbounds});
-            let config = xray_config::parse_xray_json(&config.to_string())
+            let config = xray_config::parse_xray_json_legacy(&config.to_string())
                 .unwrap_or_else(|error| panic!("{:?}", error.diagnostics))
                 .config;
             let outbound = OutboundRouter::new(Arc::new(config))
@@ -14309,7 +14311,7 @@ mod chain_udp_tests {
 
     fn router(default: &str, outbounds: Vec<Value>) -> OutboundRouter {
         let mut config =
-            xray_config::parse_xray_json(&json!({ "outbounds": outbounds }).to_string())
+            xray_config::parse_xray_json_legacy(&json!({ "outbounds": outbounds }).to_string())
                 .unwrap_or_else(|error| panic!("{:?}", error.diagnostics))
                 .config;
         config.default_outbound_tag = Some(default.to_owned());
@@ -14658,7 +14660,7 @@ mod chain_udp_tests {
                     "tlsSettings": {"serverName": "masque.example"}}})
         };
         let parse = |outbounds: Vec<Value>| {
-            xray_config::parse_xray_json(&json!({ "outbounds": outbounds }).to_string())
+            xray_config::parse_xray_json_legacy(&json!({ "outbounds": outbounds }).to_string())
         };
         let hop = vless("hop", "127.0.0.1");
 

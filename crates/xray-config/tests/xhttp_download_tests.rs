@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, StreamTransport, TargetAddr};
+use xray_config::{parse_xray_json_legacy, StreamTransport, TargetAddr};
 
 #[test]
 fn pinned_download_configuration_contract_and_fail_closed_boundaries() {
@@ -9,7 +9,7 @@ fn pinned_download_configuration_contract_and_fail_closed_boundaries() {
     .unwrap();
     for case in fixture["cases"].as_array().unwrap() {
         let raw = json!({"outbounds":[{"protocol":"vless", "settings":{"vnext":[{"address":"127.0.0.1","port":443,"users":[{"id":"00010203-0405-0607-0809-0a0b0c0d0e0f","encryption":"none"}]}]},"streamSettings":case["stream"]}]}).to_string();
-        let parsed = parse_xray_json(&raw);
+        let parsed = parse_xray_json_legacy(&raw);
         let name = case["name"].as_str().unwrap();
         assert_eq!(
             parsed.is_ok(),

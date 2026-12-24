@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::sync::{Notify, Semaphore};
-use xray_config::{parse_xray_json, CoreConfig};
+use xray_config::{parse_xray_json_legacy, CoreConfig};
 use xray_routing::{
     DnsHostTarget, DomainHostIndex, DomainMatcher, Network as RoutingNetwork, TargetAddr,
 };
@@ -17,7 +17,7 @@ use super::super::OutboundRouter;
 use super::*;
 
 fn config(routing: Value) -> CoreConfig {
-    parse_xray_json(
+    parse_xray_json_legacy(
         &json!({
             "inbounds": [],
             "outbounds": (["default", "ip", "domain", "second"].map(|tag|
@@ -679,7 +679,7 @@ async fn ip_on_demand_checks_attributes_before_the_lookup() {
 /// Outbounds for loopback tests: `lb` routes again from `again`, and `spin`
 /// from `spin`.
 fn loopback_config(routing: Value) -> CoreConfig {
-    parse_xray_json(
+    parse_xray_json_legacy(
         &json!({
             "inbounds": [],
             "outbounds": [
@@ -780,7 +780,7 @@ fn a_loopback_cannot_join_a_transport_chain() {
             {"tag": "lb", "protocol": "loopback", "proxySettings": {"tag": "direct", "transportLayer": true}}
         ]}"#,
     ] {
-        let parsed = parse_xray_json(raw).expect("chain shape parses");
+        let parsed = parse_xray_json_legacy(raw).expect("chain shape parses");
         let graph = super::super::OutboundGraph::new(Arc::new(parsed.config));
         assert!(matches!(
             graph.validate_proxy_chains(),
@@ -831,7 +831,7 @@ async fn loopbacks_keep_the_route_only_domain() {
 #[tokio::test]
 async fn a_default_loopback_routes_again_too() {
     let router = OutboundRouter::new(Arc::new(
-        parse_xray_json(
+        parse_xray_json_legacy(
             &json!({
                 "inbounds": [],
                 "outbounds": [
@@ -872,7 +872,7 @@ async fn a_loopback_chain_ends_after_the_hop_limit() {
             rules.push(json!({"inboundTag": [format!("in{hop}")], "outboundTag": next}));
         }
         OutboundRouter::new(Arc::new(
-            parse_xray_json(
+            parse_xray_json_legacy(
                 &json!({"inbounds": [], "outbounds": outbounds, "routing": {"rules": rules}})
                     .to_string(),
             )

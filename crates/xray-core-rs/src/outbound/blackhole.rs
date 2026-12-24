@@ -164,7 +164,7 @@ mod tests {
     use async_trait::async_trait;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::mpsc;
-    use xray_config::{parse_xray_json, BlackholeResponse};
+    use xray_config::{parse_xray_json_legacy, BlackholeResponse};
     use xray_routing::{Network as RoutingNetwork, Target, TargetAddr as RoutingTargetAddr};
     use xray_transport::{DnsResolver, TransportError};
 
@@ -185,7 +185,7 @@ mod tests {
     }
 
     fn router(raw: &str) -> OutboundRouter {
-        let parsed = parse_xray_json(raw).expect("synthetic blackhole config parses");
+        let parsed = parse_xray_json_legacy(raw).expect("synthetic blackhole config parses");
         OutboundRouter::new(Arc::new(parsed.config))
     }
 
@@ -532,7 +532,7 @@ mod tests {
                 {"tag": "block", "protocol": "blackhole", "proxySettings": {"tag": "direct", "transportLayer": true}}
             ]}"#,
         ] {
-            let parsed = parse_xray_json(raw).expect("chain shape parses");
+            let parsed = parse_xray_json_legacy(raw).expect("chain shape parses");
             let graph = OutboundGraph::new(Arc::new(parsed.config));
             assert!(matches!(
                 graph.validate_proxy_chains(),

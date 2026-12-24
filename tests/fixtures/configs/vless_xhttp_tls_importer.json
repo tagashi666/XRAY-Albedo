@@ -8,7 +8,11 @@
       "settings": {},
       "sniffing": {
         "enabled": true,
-        "destOverride": ["http", "tls", "quic"],
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
         "metadataOnly": false
       }
     }
@@ -18,18 +22,10 @@
       "tag": "proxy",
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "remote.example",
-            "port": 443,
-            "users": [
-              {
-                "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
-                "encryption": "none"
-              }
-            ]
-          }
-        ]
+        "address": "remote.example",
+        "port": 443,
+        "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+        "encryption": "none"
       },
       "streamSettings": {
         "network": "xhttp",
@@ -37,7 +33,9 @@
         "tlsSettings": {
           "serverName": "remote.example",
           "fingerprint": "chrome",
-          "alpn": ["http/1.1"],
+          "alpn": [
+            "http/1.1"
+          ],
           "allowInsecure": true
         },
         "xhttpSettings": {
@@ -69,7 +67,11 @@
     "rules": [
       {
         "type": "field",
-        "ip": ["geoip:private", "127.0.0.0/8", "fd00::/8"],
+        "ip": [
+          "geoip:private",
+          "127.0.0.0/8",
+          "fd00::/8"
+        ],
         "outboundTag": "direct"
       }
     ]

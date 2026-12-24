@@ -104,7 +104,7 @@ pub(super) async fn exercise(config: Value, datagram: bool) -> std::io::Result<(
     let dialer =
         Arc::new(TransportDialer::system_with_socket_protector(Some(protector.clone())).unwrap());
     let mut core = Core::with_runtime_dependencies(
-        parse_xray_json(&config.to_string()).unwrap().config,
+        parse_xray_json_legacy(&config.to_string()).unwrap().config,
         Arc::new(Resolver),
         dialer,
     )
@@ -846,7 +846,7 @@ async fn v08_carrier_a_udp_name_server_answers_through_a_dialer_proxy_chain() {
 /// configured name server answers, and echoes through the connection.
 async fn resolve_and_echo(config: &Value, echo_port: u16) -> std::io::Result<()> {
     let mut core = Core::with_transport_dialer_and_tun_options(
-        parse_xray_json(&config.to_string()).unwrap().config,
+        parse_xray_json_legacy(&config.to_string()).unwrap().config,
         Arc::new(TransportDialer::system().unwrap()),
         Default::default(),
     )
@@ -1044,7 +1044,7 @@ async fn v08_carrier_tun_udp_is_full_cone_through_xray() {
         let config = json!({"inbounds":[{"protocol":"tun"}],
             "outbounds":[{"protocol":protocol,"settings":outbound_settings}]});
         let mut core = Core::with_runtime_dependencies(
-            parse_xray_json(&config.to_string()).unwrap().config,
+            parse_xray_json_legacy(&config.to_string()).unwrap().config,
             Arc::new(Resolver),
             Arc::new(TransportDialer::system_with_socket_protector(None).unwrap()),
         )

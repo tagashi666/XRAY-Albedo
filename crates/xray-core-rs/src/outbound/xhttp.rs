@@ -685,7 +685,7 @@ mod tests {
             up["h2StreamReceiveWindow"] = json!(1048576);
             up["downloadSettings"]["tlsSettings"]["alpn"] = json!([alpn]);
             up["downloadSettings"]["xhttpSettings"]["h2StreamReceiveWindow"] = json!(8388608);
-            let parsed = xray_config::parse_xray_json(&raw.to_string()).unwrap();
+            let parsed = xray_config::parse_xray_json_legacy(&raw.to_string()).unwrap();
             let outbound = build_vless_tcp_outbound(&parsed.config.outbounds[0]).unwrap();
             let TransportLayer::Xhttp(up) = outbound.transport_layer() else {
                 panic!("XHTTP")
@@ -719,7 +719,7 @@ mod tests {
 
     #[test]
     fn independent_download_compiles_its_own_destination_tls_http_and_pool() {
-        let parsed = xray_config::parse_xray_json(&config().to_string()).unwrap();
+        let parsed = xray_config::parse_xray_json_legacy(&config().to_string()).unwrap();
         let outbound = build_vless_tcp_outbound(&parsed.config.outbounds[0]).unwrap();
         let down = outbound.payload.carrier.download.as_ref().unwrap();
         assert_eq!(down.server.port, 8443);
@@ -738,7 +738,7 @@ mod tests {
 
     #[test]
     fn reality_auto_selects_stream_up_only_when_download_is_present() {
-        let parsed = xray_config::parse_xray_json(&config().to_string()).unwrap();
+        let parsed = xray_config::parse_xray_json_legacy(&config().to_string()).unwrap();
         let StreamTransport::Xhttp(mut settings) =
             parsed.config.outbounds[0].stream.transport.clone()
         else {
@@ -771,7 +771,7 @@ mod tests {
                     json!({"tag":"other","transportLayer":true});
             }
             config["outbounds"].as_array_mut().unwrap().push(other);
-            let parsed = xray_config::parse_xray_json(&config.to_string()).unwrap();
+            let parsed = xray_config::parse_xray_json_legacy(&config.to_string()).unwrap();
             let router = OutboundRouter::new(Arc::new(parsed.config));
             assert!(router.graph().validate_proxy_chains().is_ok());
         }
@@ -796,7 +796,7 @@ mod tests {
                 "protocol": "freedom"
             }));
             raw["outbounds"][0]["proxySettings"] = json!({"tag": "other", "transportLayer": true});
-            let parsed = xray_config::parse_xray_json(&raw.to_string()).unwrap();
+            let parsed = xray_config::parse_xray_json_legacy(&raw.to_string()).unwrap();
             let router = OutboundRouter::new(Arc::new(parsed.config));
             let TcpOutbound::Chained { outbound, .. } = router.select_tcp_outbound().unwrap()
             else {
@@ -873,7 +873,7 @@ mod tests {
             (json!({"outbounds": [split.clone(), entry]}), "entry"),
             (json!({"outbounds": [split_entry, hop]}), "split-entry"),
         ] {
-            let parsed = xray_config::parse_xray_json(&config.to_string()).unwrap();
+            let parsed = xray_config::parse_xray_json_legacy(&config.to_string()).unwrap();
             let router = OutboundRouter::new(Arc::new(parsed.config));
             let tcp = router.select_tcp_outbound_direct(Some(selected)).unwrap();
             let asked = Arc::new(AtomicBool::new(false));
@@ -940,8 +940,9 @@ mod tests {
     }
 
     fn router(outbounds: Value) -> OutboundRouter {
-        let parsed = xray_config::parse_xray_json(&json!({"outbounds": outbounds}).to_string())
-            .unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
+        let parsed =
+            xray_config::parse_xray_json_legacy(&json!({"outbounds": outbounds}).to_string())
+                .unwrap_or_else(|error| panic!("{:?}", error.diagnostics));
         OutboundRouter::new(Arc::new(parsed.config))
     }
 
@@ -1102,7 +1103,7 @@ mod tests {
     #[test]
     fn a_long_chain_is_checked_for_cycles_without_recursion() {
         let length = 50_000;
-        let parsed = xray_config::parse_xray_json(
+        let parsed = xray_config::parse_xray_json_legacy(
             &json!({"outbounds": [{"tag": "o", "protocol": "freedom"}]}).to_string(),
         )
         .unwrap()
@@ -1137,7 +1138,7 @@ mod tests {
     #[test]
     fn split_download_proxy_graph_validates_targets_cycles_penetrate_and_h3() {
         fn graph_error(raw: &Value) -> OutboundProxyGraphError {
-            let parsed = xray_config::parse_xray_json(&raw.to_string()).unwrap();
+            let parsed = xray_config::parse_xray_json_legacy(&raw.to_string()).unwrap();
             OutboundGraph::new(Arc::new(parsed.config))
                 .validate_proxy_chains()
                 .unwrap_err()
@@ -1194,7 +1195,7 @@ mod tests {
             "tag": "other",
             "protocol": "freedom"
         }));
-        let parsed = xray_config::parse_xray_json(&raw.to_string()).unwrap();
+        let parsed = xray_config::parse_xray_json_legacy(&raw.to_string()).unwrap();
         let core_config = Arc::new(parsed.config);
         let graph = OutboundGraph::new(Arc::clone(&core_config));
         graph.validate_proxy_chains().unwrap();
@@ -1226,7 +1227,7 @@ mod tests {
         raw["outbounds"][0]["streamSettings"]["sockopt"] = json!({"penetrate": true});
         raw["outbounds"][0]["streamSettings"]["xhttpSettings"]["downloadSettings"]["sockopt"] =
             json!({"dialerProxy": "missing"});
-        let parsed = xray_config::parse_xray_json(&raw.to_string()).unwrap();
+        let parsed = xray_config::parse_xray_json_legacy(&raw.to_string()).unwrap();
         let core_config = Arc::new(parsed.config);
         let graph = OutboundGraph::new(Arc::clone(&core_config));
         graph.validate_proxy_chains().unwrap();
@@ -1286,7 +1287,7 @@ mod tests {
                 {"tag": "hop", "protocol": "socks", "settings": {"address": "127.0.0.1", "port": 9}}
             ]
         });
-        let parsed = xray_config::parse_xray_json(&raw.to_string()).unwrap();
+        let parsed = xray_config::parse_xray_json_legacy(&raw.to_string()).unwrap();
         let router = OutboundRouter::new(Arc::new(parsed.config));
         let TcpOutbound::Vless(vless) = router.select_tcp_outbound().unwrap() else {
             panic!("VLESS")
@@ -1316,7 +1317,7 @@ mod tests {
             "protocol": "freedom"
         }));
         raw["outbounds"][0]["proxySettings"] = json!({"tag": "other", "transportLayer": true});
-        let parsed = xray_config::parse_xray_json(&raw.to_string()).unwrap();
+        let parsed = xray_config::parse_xray_json_legacy(&raw.to_string()).unwrap();
         let error = OutboundGraph::new(Arc::new(parsed.config))
             .validate_proxy_chains()
             .unwrap_err();
@@ -1333,7 +1334,7 @@ mod tests {
     #[test]
     fn programmatic_configs_cannot_bypass_the_download_security_or_depth_contract() {
         for mutation in 0..6 {
-            let parsed = xray_config::parse_xray_json(&config().to_string()).unwrap();
+            let parsed = xray_config::parse_xray_json_legacy(&config().to_string()).unwrap();
             let mut outbound = parsed.config.outbounds[0].clone();
             let StreamTransport::Xhttp(up) = &mut outbound.stream.transport else {
                 panic!("XHTTP")
@@ -1389,7 +1390,7 @@ mod tests {
                 panic!("DNS failure must precede both socket dials")
             }
         }
-        let parsed = xray_config::parse_xray_json(&config().to_string()).unwrap();
+        let parsed = xray_config::parse_xray_json_legacy(&config().to_string()).unwrap();
         let outbound = build_vless_tcp_outbound(&parsed.config.outbounds[0]).unwrap();
         let dialer =
             TransportDialer::system_with_socket_protector(Some(Arc::new(RejectSocket))).unwrap();

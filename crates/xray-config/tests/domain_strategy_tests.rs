@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde_json::{json, Value};
 use xray_config::{
-    parse_xray_json, AddressFamilies, DiagnosticSeverity, DomainStrategy, ParsedConfig,
+    parse_xray_json_legacy, AddressFamilies, DiagnosticSeverity, DomainStrategy, ParsedConfig,
 };
 
 const VLESS: &str = r#"{"protocol":"vless","tag":"proxy","settings":{"vnext":[{"address":"example.com","port":443,"users":[{"id":"00010203-0405-0607-0809-0a0b0c0d0e0f","encryption":"none"}]}]},"streamSettings":{"security":"tls","tlsSettings":{"serverName":"example.com"}}}"#;
@@ -15,7 +15,7 @@ fn profile(outbound: Value) -> String {
 }
 
 fn parse(outbound: Value) -> ParsedConfig {
-    parse_xray_json(&profile(outbound.clone()))
+    parse_xray_json_legacy(&profile(outbound.clone()))
         .unwrap_or_else(|error| panic!("{outbound} should parse: {:?}", error.diagnostics))
 }
 
@@ -43,7 +43,7 @@ fn warnings(parsed: &ParsedConfig) -> Vec<(String, String)> {
 
 fn rejection(outbounds: Value) -> (String, String) {
     let raw = json!({ "outbounds": outbounds }).to_string();
-    let error = parse_xray_json(&raw).expect_err(&format!("{raw} should be rejected"));
+    let error = parse_xray_json_legacy(&raw).expect_err(&format!("{raw} should be rejected"));
     let diagnostic = error
         .diagnostics
         .iter()
@@ -330,6 +330,6 @@ fn a_fragment_dialer_with_a_domain_strategy_is_not_inlined() {
     let mut fragment = fragment;
     fragment["settings"]["domainStrategy"] = json!("AsIs");
     let raw = json!({ "outbounds": [vless, fragment] }).to_string();
-    let parsed = parse_xray_json(&raw).expect("AsIs fragment handler inlines");
+    let parsed = parse_xray_json_legacy(&raw).expect("AsIs fragment handler inlines");
     assert!(parsed.config.outbounds[0].stream.tcp_fragment.is_some());
 }

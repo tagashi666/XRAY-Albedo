@@ -214,11 +214,13 @@ async fn xdns_carries_xhttp_h3() {
         "network":"xhttp","security":"tls",
         "tlsSettings":{"serverName":"example.com","alpn":["h3"]},
         "finalmask":{"udp":[xdns(&[xray.addr.to_string()], json!({}))]}}}]});
-    config.outbounds[0].stream.udp_xdns =
-        parse_xray_json(&raw.to_string()).unwrap().config.outbounds[0]
-            .stream
-            .udp_xdns
-            .clone();
+    config.outbounds[0].stream.udp_xdns = parse_xray_json_legacy(&raw.to_string())
+        .unwrap()
+        .config
+        .outbounds[0]
+        .stream
+        .udp_xdns
+        .clone();
     // Xray-core's server drops a downlink packet that does not fit the answer
     // to the query it meets, and an A answer holds at most 764 bytes, short
     // of a full QUIC packet. QUIC resends it through the polls, whose delay

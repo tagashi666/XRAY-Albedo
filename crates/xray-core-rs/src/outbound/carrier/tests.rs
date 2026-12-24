@@ -26,7 +26,7 @@ fn parse(settings: &Value) -> Result<xray_config::HeaderCustomTcp, Vec<String>> 
             "users": [{"id": "27848739-7e62-4138-9fd3-098a63964b6b", "encryption": "none"}]}]},
         "streamSettings": {"security": "tls", "tlsSettings": {"serverName": "server.example"},
             "finalmask": {"tcp": [{"type": "header-custom", "settings": settings}]}}}]});
-    xray_config::parse_xray_json(&config.to_string())
+    xray_config::parse_xray_json_legacy(&config.to_string())
         .map(|parsed| {
             parsed.config.outbounds[0]
                 .stream
@@ -101,7 +101,7 @@ fn every_config_xray_refuses_is_refused() {
 }
 
 fn vless(stream: Value) -> xray_config::OutboundConfig {
-    xray_config::parse_xray_json(
+    xray_config::parse_xray_json_legacy(
         &json!({"outbounds": [{"protocol": "vless",
             "settings": {"vnext": [{"address": "server.example", "port": 443,
                 "users": [{"id": "27848739-7e62-4138-9fd3-098a63964b6b", "encryption": "none"}]}]},
@@ -157,10 +157,11 @@ fn direct_and_dns_dials_take_no_handshake() {
         json!({"protocol": "freedom", "streamSettings": with_header(json!({}))}),
         json!({"protocol": "dns", "streamSettings": with_header(json!({}))}),
     ] {
-        let config =
-            xray_config::parse_xray_json(&json!({"outbounds": [outbound.clone()]}).to_string())
-                .unwrap()
-                .config;
+        let config = xray_config::parse_xray_json_legacy(
+            &json!({"outbounds": [outbound.clone()]}).to_string(),
+        )
+        .unwrap()
+        .config;
         assert!(
             matches!(
                 crate::Core::new(config),
@@ -235,9 +236,10 @@ fn udp_header_custom_reaches_xhttp_h3_and_not_xhttp_h2() {
 fn the_core_takes_udp_sudoku_on_every_udp_carrier() {
     let sudoku = json!({"type":"sudoku","settings":{"password":"synthetic-sudoku"}});
     let core = |outbound: Value| {
-        let config = xray_config::parse_xray_json(&json!({"outbounds":[outbound]}).to_string())
-            .unwrap()
-            .config;
+        let config =
+            xray_config::parse_xray_json_legacy(&json!({"outbounds":[outbound]}).to_string())
+                .unwrap()
+                .config;
         crate::Core::new(config).map(|_| ())
     };
     let hysteria = json!({"protocol":"hysteria",
@@ -319,7 +321,7 @@ fn sudoku_reaches_tcp_carriers_and_mkcp_and_no_direct_dial() {
         xray_transport::kcp::KcpMask::Sudoku(config) if config.password == "secret"
     ));
     // Not on freedom's direct dials.
-    let config = xray_config::parse_xray_json(
+    let config = xray_config::parse_xray_json_legacy(
         &json!({"outbounds": [{"protocol": "freedom",
             "streamSettings": {"finalmask": {"tcp": [sudoku]}}}]})
         .to_string(),
@@ -367,7 +369,7 @@ fn xmc_reaches_tcp_carriers_and_no_udp_carrier_or_direct_dial() {
         );
     }
     // Not on freedom's direct dials.
-    let config = xray_config::parse_xray_json(
+    let config = xray_config::parse_xray_json_legacy(
         &json!({"outbounds": [{"protocol": "freedom",
             "streamSettings": {"finalmask": {"tcp": [xmc]}}}]})
         .to_string(),
@@ -682,7 +684,7 @@ async fn xdrive_storage_resolves_its_fronting_address_with_domain_strategy() {
                     "endpoint": "http://storage.example", "bucket": "bucket", "pathStyle": true}}
         }
     }]});
-    let config = xray_config::parse_xray_json(&config.to_string())
+    let config = xray_config::parse_xray_json_legacy(&config.to_string())
         .unwrap()
         .config;
     let outbound = super::super::build_vless_tcp_outbound(&config.outbounds[0]).unwrap();

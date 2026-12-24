@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, FragmentPackets, FragmentRange, TcpFragmentSettings};
+use xray_config::{parse_xray_json_legacy, FragmentPackets, FragmentRange, TcpFragmentSettings};
 
 /// A fragment mask folded from a dedicated freedom handler: the handler's own
 /// mask, which also carries the handler's `finalRules` for connections from a
@@ -35,7 +35,7 @@ fn finalmask_sequences_override_scalars_and_normalize_ranges() {
     config["length"] = json!(0);
     config["lengths"] = json!([1, "200-100"]);
     config["delays"] = json!([0, "2-1"]);
-    let parsed = parse_xray_json(&profile(config).to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&profile(config).to_string()).unwrap();
     let fragment = parsed.config.outbounds[0]
         .stream
         .tcp_fragment
@@ -73,7 +73,7 @@ fn dialer_proxy_chain_through_a_fragment_user_does_not_depend_on_outbound_order(
         [entry.clone(), chain.clone(), fragment.clone()],
         [chain.clone(), fragment.clone(), entry.clone()],
     ] {
-        let parsed = parse_xray_json(&json!({ "outbounds": outbounds }).to_string())
+        let parsed = parse_xray_json_legacy(&json!({ "outbounds": outbounds }).to_string())
             .unwrap_or_else(|error| panic!("{outbounds:?}: {error:?}"));
         let by_tag = |tag: &str| {
             parsed
@@ -97,7 +97,7 @@ fn dialer_proxy_chain_through_a_fragment_user_does_not_depend_on_outbound_order(
 
 #[test]
 fn freedom_fragment_parses_with_the_upstream_deprecation_warning() {
-    let parsed = parse_xray_json(&legacy_profile().to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&legacy_profile().to_string()).unwrap();
     let warnings: Vec<_> = parsed
         .diagnostics
         .iter()
@@ -112,14 +112,14 @@ fn freedom_fragment_parses_with_the_upstream_deprecation_warning() {
     );
     assert!(parsed.config.outbounds[1].stream.tcp_fragment.is_some());
 
-    let finalmask = parse_xray_json(&profile(settings()).to_string()).unwrap();
+    let finalmask = parse_xray_json_legacy(&profile(settings()).to_string()).unwrap();
     assert!(finalmask.diagnostics.is_empty());
 }
 
 #[test]
 fn legacy_dialer_proxy_normalizes_only_dedicated_fragment_handlers() {
     let config = legacy_profile();
-    let parsed = parse_xray_json(&config.to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&config.to_string()).unwrap();
     assert_folded(
         &parsed.config.outbounds[0].stream.tcp_fragment,
         &parsed.config.outbounds[1].stream.tcp_fragment,
@@ -140,7 +140,7 @@ fn legacy_dialer_proxy_normalizes_only_dedicated_fragment_handlers() {
         let mut invalid = config.clone();
         *invalid.pointer_mut(path).unwrap() = value;
         assert!(
-            parse_xray_json(&invalid.to_string()).is_err(),
+            parse_xray_json_legacy(&invalid.to_string()).is_err(),
             "{path}: {invalid}"
         );
     }
@@ -151,12 +151,15 @@ fn legacy_dialer_proxy_normalizes_only_dedicated_fragment_handlers() {
     ] {
         let mut invalid = config.clone();
         invalid["outbounds"][1]["streamSettings"] = extra;
-        assert!(parse_xray_json(&invalid.to_string()).is_err(), "{invalid}");
+        assert!(
+            parse_xray_json_legacy(&invalid.to_string()).is_err(),
+            "{invalid}"
+        );
     }
     let mut invalid = config;
     invalid["outbounds"][0]["streamSettings"]["finalmask"] =
         profile(settings())["outbounds"][0]["streamSettings"]["finalmask"].clone();
-    assert!(parse_xray_json(&invalid.to_string()).is_err());
+    assert!(parse_xray_json_legacy(&invalid.to_string()).is_err());
 }
 
 /// Xray-core opens the socket in the freedom handler, whose `sockopt` is
@@ -170,7 +173,7 @@ fn an_inlined_fragment_handler_drops_the_callers_socket_options() {
         "customSockopt": [{"opt": "1", "type": "int"}],
         "happyEyeballs": {"tryDelayMs": 250}
     });
-    let parsed = parse_xray_json(&config.to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&config.to_string()).unwrap();
     let options = parsed.config.outbounds[0]
         .stream
         .socket_options
@@ -212,7 +215,7 @@ fn unsupported_masks_and_unbounded_values_fail_closed() {
         let mut value_settings = settings();
         value_settings[key] = value;
         let raw = profile(value_settings).to_string();
-        assert!(parse_xray_json(&raw).is_err(), "{raw}");
+        assert!(parse_xray_json_legacy(&raw).is_err(), "{raw}");
     }
     for mask in [
         json!({}),
@@ -221,17 +224,17 @@ fn unsupported_masks_and_unbounded_values_fail_closed() {
     ] {
         let mut config = profile(settings());
         config["outbounds"][0]["streamSettings"]["finalmask"]["tcp"] = mask;
-        assert!(parse_xray_json(&config.to_string()).is_err());
+        assert!(parse_xray_json_legacy(&config.to_string()).is_err());
     }
     for protocol in ["dns", "blackhole"] {
         let mut config = profile(settings());
         config["outbounds"][0]["protocol"] = json!(protocol);
-        assert!(parse_xray_json(&config.to_string()).is_err());
+        assert!(parse_xray_json_legacy(&config.to_string()).is_err());
     }
     let mut config = legacy_profile();
     config["outbounds"][0]["streamSettings"]["network"] = json!("xhttp");
     config["outbounds"][0]["streamSettings"]["tlsSettings"]["alpn"] = json!(["h3"]);
-    assert!(parse_xray_json(&config.to_string()).is_err());
+    assert!(parse_xray_json_legacy(&config.to_string()).is_err());
 }
 
 /// `packets` as Xray-core reads it: `tlshello` in any case, empty or absent
@@ -239,7 +242,7 @@ fn unsupported_masks_and_unbounded_values_fail_closed() {
 #[test]
 fn write_selectors_read_as_xray_reads_them() {
     let packets = |config: &Value| {
-        parse_xray_json(&config.to_string())
+        parse_xray_json_legacy(&config.to_string())
             .unwrap()
             .config
             .outbounds[0]
@@ -269,7 +272,7 @@ fn write_selectors_read_as_xray_reads_them() {
     // handler's selector reaches the outbound that dials through it.
     let mut legacy = legacy_profile();
     legacy["outbounds"][1]["settings"]["fragment"]["packets"] = json!("1-3");
-    let parsed = parse_xray_json(&legacy.to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&legacy.to_string()).unwrap();
     assert_eq!(
         parsed.config.outbounds[0]
             .stream
@@ -291,7 +294,7 @@ fn raw_pieces_need_a_tcp_carrier_but_no_tls() {
                 {"packets":packets,"length":"1-5","delay":0}}]}}}]})
     };
     let refused = |config: &Value, message: &str| {
-        let error = parse_xray_json(&config.to_string()).unwrap_err();
+        let error = parse_xray_json_legacy(&config.to_string()).unwrap_err();
         assert!(
             error
                 .diagnostics
@@ -301,12 +304,12 @@ fn raw_pieces_need_a_tcp_carrier_but_no_tls() {
             error.diagnostics
         );
     };
-    assert!(parse_xray_json(&socks("1-3").to_string()).is_ok());
-    assert!(parse_xray_json(&socks("").to_string()).is_ok());
+    assert!(parse_xray_json_legacy(&socks("1-3").to_string()).is_ok());
+    assert!(parse_xray_json_legacy(&socks("").to_string()).is_ok());
     refused(&socks("tlshello"), "tlshello fragmentation requires");
     let mut websocket = socks("1-3");
     websocket["outbounds"][0]["streamSettings"]["network"] = json!("ws");
-    assert!(parse_xray_json(&websocket.to_string()).is_ok());
+    assert!(parse_xray_json_legacy(&websocket.to_string()).is_ok());
 
     let mut kcp = socks("1-3");
     kcp["outbounds"][0]["streamSettings"]["network"] = json!("kcp");
@@ -323,5 +326,5 @@ fn raw_pieces_need_a_tcp_carrier_but_no_tls() {
     // A raw freedom outbound cuts the writes it sends to the destination.
     let mut freedom = settings();
     freedom["packets"] = json!("1-2");
-    assert!(parse_xray_json(&profile(freedom).to_string()).is_ok());
+    assert!(parse_xray_json_legacy(&profile(freedom).to_string()).is_ok());
 }

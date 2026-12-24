@@ -37,7 +37,7 @@ fn trojan_uri_projects_stream_settings_through_the_shared_validator() {
             &[],
         )
         .unwrap();
-        assert!(xray_config::parse_xray_json(&profile.config_json).is_ok());
+        assert!(xray_config::parse_xray_json_legacy(&profile.config_json).is_ok());
     }
 }
 

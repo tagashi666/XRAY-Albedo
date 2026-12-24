@@ -378,7 +378,7 @@ impl ReferenceServer {
             TransportDialer::with_tls_connector(self.connector.clone())
                 .with_socket_protector(protector.clone()),
         );
-        let config = xray_config::parse_xray_json(&self.profile().to_string())
+        let config = xray_config::parse_xray_json_legacy(&self.profile().to_string())
             .unwrap()
             .config;
         (

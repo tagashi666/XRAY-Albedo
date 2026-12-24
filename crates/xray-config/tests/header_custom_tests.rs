@@ -2,8 +2,8 @@
 //! `HeaderCustomTCP.Build` reads it.
 use serde_json::{json, Value};
 use xray_config::{
-    parse_xray_json, DiagnosticSeverity, HeaderCustomArg, HeaderCustomExpr, HeaderCustomItem,
-    HeaderCustomTcp,
+    parse_xray_json_legacy, DiagnosticSeverity, HeaderCustomArg, HeaderCustomExpr,
+    HeaderCustomItem, HeaderCustomTcp,
 };
 
 fn config(tcp: Value) -> String {
@@ -16,7 +16,7 @@ fn config(tcp: Value) -> String {
 }
 
 fn header(settings: Value) -> Result<HeaderCustomTcp, Vec<String>> {
-    match parse_xray_json(&config(
+    match parse_xray_json_legacy(&config(
         json!([{"type": "header-custom", "settings": settings}]),
     )) {
         Ok(parsed) => Ok(parsed.config.outbounds[0]
@@ -77,7 +77,7 @@ fn absent_or_null_parts_are_empty() {
     // Go leaves a null item as the zero item, in either form.
     assert_eq!(item(json!(null)).unwrap(), plain());
     let udp = udp_config(json!({"client": [null], "server": [null, {}]}));
-    let parsed = parse_xray_json(&udp.to_string()).unwrap();
+    let parsed = parse_xray_json_legacy(&udp.to_string()).unwrap();
     let parsed = parsed.config.outbounds[0]
         .stream
         .udp_header_custom
@@ -280,7 +280,8 @@ fn transforms_need_an_op_and_args_each_with_one_value() {
 fn the_mask_list_takes_a_fragment_first_then_header_custom() {
     let fragment = json!({"type": "fragment", "settings": {"packets": "tlshello", "length": "100-200", "delay": "10-20"}});
     let header = json!({"type": "header-custom", "settings": {"clients": [[{"packet": [1]}]]}});
-    let parsed = parse_xray_json(&config(json!([fragment.clone(), header.clone()]))).unwrap();
+    let parsed =
+        parse_xray_json_legacy(&config(json!([fragment.clone(), header.clone()]))).unwrap();
     let stream = &parsed.config.outbounds[0].stream;
     assert!(stream.tcp_fragment.is_some() && stream.tcp_header_custom.is_some());
     for (masks, expected) in [
@@ -297,7 +298,7 @@ fn the_mask_list_takes_a_fragment_first_then_header_custom() {
             "sudoku must be the last TCP mask",
         ),
     ] {
-        let errors = parse_xray_json(&config(masks.clone()))
+        let errors = parse_xray_json_legacy(&config(masks.clone()))
             .unwrap_err()
             .diagnostics;
         assert!(
@@ -307,7 +308,7 @@ fn the_mask_list_takes_a_fragment_first_then_header_custom() {
     }
     // Case-insensitive type, as there.
     let upper = json!([{"type": "HEADER-CUSTOM", "settings": null}]);
-    assert!(parse_xray_json(&config(upper)).is_ok());
+    assert!(parse_xray_json_legacy(&config(upper)).is_ok());
 }
 
 #[test]
@@ -351,7 +352,7 @@ fn udp_modes_and_items_are_parsed_in_mask_order() {
                 0,
                 json!({"type":"mkcp-legacy","settings":{"header":"srtp"}}),
             );
-        let parsed = parse_xray_json(&cfg.to_string()).unwrap();
+        let parsed = parse_xray_json_legacy(&cfg.to_string()).unwrap();
         let stream = &parsed.config.outbounds[0].stream;
         let header = stream.udp_header_custom.as_ref().unwrap();
         assert_eq!(header.standalone, standalone);
@@ -374,7 +375,7 @@ fn udp_modes_and_items_are_parsed_in_mask_order() {
         json!({}),
         json!({"mode":null,"client":null,"server":null}),
     ] {
-        let parsed = parse_xray_json(&udp_config(settings).to_string()).unwrap();
+        let parsed = parse_xray_json_legacy(&udp_config(settings).to_string()).unwrap();
         assert_eq!(
             parsed.config.outbounds[0].stream.udp_header_custom,
             Some(Default::default())
@@ -395,7 +396,7 @@ fn udp_rejects_invalid_settings_tcp_fields_and_other_carriers() {
             "exactly one item kind",
         ),
     ] {
-        let errors = parse_xray_json(&udp_config(settings).to_string()).unwrap_err();
+        let errors = parse_xray_json_legacy(&udp_config(settings).to_string()).unwrap_err();
         assert!(
             errors
                 .diagnostics
@@ -406,7 +407,7 @@ fn udp_rejects_invalid_settings_tcp_fields_and_other_carriers() {
     }
     let mut cfg = udp_config(json!({}));
     cfg["outbounds"][0]["streamSettings"]["network"] = "raw".into();
-    let errors = parse_xray_json(&cfg.to_string()).unwrap_err();
+    let errors = parse_xray_json_legacy(&cfg.to_string()).unwrap_err();
     assert!(errors
         .diagnostics
         .iter()
@@ -416,7 +417,7 @@ fn udp_rejects_invalid_settings_tcp_fields_and_other_carriers() {
         .as_array_mut()
         .unwrap();
     masks.push(masks[0].clone());
-    assert!(parse_xray_json(&cfg.to_string()).is_err());
+    assert!(parse_xray_json_legacy(&cfg.to_string()).is_err());
 }
 
 fn quic_config(network: &str, alpn: &[&str], udp: Value) -> Value {
@@ -447,8 +448,9 @@ fn udp_header_custom_takes_its_place_on_hysteria_and_xhttp_h3() {
         (json!([noise, header, salamander]), true, false),
         (json!([header, noise]), false, true),
     ] {
-        let parsed = parse_xray_json(&quic_config("hysteria", &["h3"], udp.clone()).to_string())
-            .unwrap_or_else(|e| panic!("{udp}: {e:?}"));
+        let parsed =
+            parse_xray_json_legacy(&quic_config("hysteria", &["h3"], udp.clone()).to_string())
+                .unwrap_or_else(|e| panic!("{udp}: {e:?}"));
         let parsed = parsed.config.outbounds[0]
             .stream
             .udp_header_custom
@@ -462,7 +464,7 @@ fn udp_header_custom_takes_its_place_on_hysteria_and_xhttp_h3() {
         );
     }
     let parsed =
-        parse_xray_json(&quic_config("xhttp", &["h3"], json!([noise, header])).to_string())
+        parse_xray_json_legacy(&quic_config("xhttp", &["h3"], json!([noise, header])).to_string())
             .unwrap();
     let parsed = parsed.config.outbounds[0]
         .stream
@@ -472,7 +474,8 @@ fn udp_header_custom_takes_its_place_on_hysteria_and_xhttp_h3() {
     assert!(!parsed.before_noise);
     // XHTTP over TCP has no datagrams to mask.
     let errors =
-        parse_xray_json(&quic_config("xhttp", &["h2"], json!([header])).to_string()).unwrap_err();
+        parse_xray_json_legacy(&quic_config("xhttp", &["h2"], json!([header])).to_string())
+            .unwrap_err();
     assert!(errors
         .diagnostics
         .iter()
@@ -480,7 +483,7 @@ fn udp_header_custom_takes_its_place_on_hysteria_and_xhttp_h3() {
     // Xray-core's state never matches under udphop: refused.
     let hop = json!({"type":"udphop","settings":{"mode":"intervalLocal","remotePorts":"443,8443"}});
     let errors =
-        parse_xray_json(&quic_config("hysteria", &["h3"], json!([header, hop])).to_string())
+        parse_xray_json_legacy(&quic_config("hysteria", &["h3"], json!([header, hop])).to_string())
             .unwrap_err();
     assert!(errors
         .diagnostics
@@ -497,13 +500,13 @@ fn tcp_proxy_protocol_mask_parses_versions_and_defaults() {
                 "finalmask":{"tcp":[{"type":"proxy-protocol","settings":settings}]}}}]})
         .to_string()
     };
-    let v1 = parse_xray_json(&config(json!({"version":1}))).unwrap();
+    let v1 = parse_xray_json_legacy(&config(json!({"version":1}))).unwrap();
     assert_eq!(
         v1.config.outbounds[0].stream.tcp_proxy_protocol,
         Some(xray_config::ProxyProtocolVersion::V1)
     );
     for default in [json!({}), json!({"version":0}), Value::Null] {
-        let parsed = parse_xray_json(&config(default.clone())).unwrap();
+        let parsed = parse_xray_json_legacy(&config(default.clone())).unwrap();
         assert_eq!(
             parsed.config.outbounds[0].stream.tcp_proxy_protocol,
             Some(xray_config::ProxyProtocolVersion::V2),
@@ -516,7 +519,7 @@ fn tcp_proxy_protocol_mask_parses_versions_and_defaults() {
         json!({"version":"2"}),
         json!([]),
     ] {
-        let error = parse_xray_json(&config(bad.clone())).unwrap_err();
+        let error = parse_xray_json_legacy(&config(bad.clone())).unwrap_err();
         assert!(
             error.diagnostics.iter().any(|d| d.path.as_deref()
                 == Some("$.outbounds[0].streamSettings.finalmask.tcp[0].settings")

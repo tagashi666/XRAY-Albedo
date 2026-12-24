@@ -73,20 +73,25 @@ oracle and CI pins now name the new tag and commit.
 
 ## Upstream v26.12.22 behaviour not fully ported yet
 
-- Shadowsocks `settings.servers` is now rejected on every spelling (alone,
-  mixed with flat fields, null or empty) with the Xray-core v26.12.22
-  removed-feature error, checked by `tests/fixtures/shadowsocks/config-verdicts.json`
-  and its parser comparison test. Other removed legacy config forms
-  (HTTP/SOCKS/Trojan `servers`, VLESS/VMess `vnext`, blackhole alias) remain
-  accepted as compatibility extensions here; the new Xray-core rejects them.
-  Top-level `mux` now matches v26.12.22 (warning and ignore).
-  Runtime fields such as `h2Params` are still accepted without full wire
-  behavior.
+- Strict config validation now matches Xray-core v26.12.22 by default:
+  Shadowsocks `settings.servers`, VLESS/VMess `settings.vnext`,
+  Trojan/HTTP/SOCKS `settings.servers`, and outbound `proxySettings` are
+  rejected with the reference removed-feature diagnostics. Supported legacy
+  forms are accepted only with explicit opt-in (`ParseOptions::legacy()` /
+  CLI `--legacy-config`); Shadowsocks `settings.servers` remains rejected even
+  then. `tests/fixtures/strict-contract/config-verdicts.json` and
+  `scripts/check-strict-config-parity.sh` are the Stage 0 differential gate.
+  Top-level `mux` matches v26.12.22 (warning and ignore). Runtime fields such
+  as `h2Params` are still accepted without full wire behavior; see the
+  [parity matrix](parity-matrix.md).
 - Vision record boundaries, Chromium TLS/QUIC impersonation defaults, uTLS
   profile updates and XHTTP `h2Params` runtime handling are not fully
   synchronized. The v26.12.22 decimal bandwidth units, `scMaxEachPostBytes`
   range checks, TUN `guid` validation, top-level `mux` ignoring, MASQUE AnyIP
   address defaults, browser masquerade header defaults and TCP
   `proxy-protocol` / XDNS `alphabet` runtime support are synchronized.
-- New TURN finalmask and XMC Yggdrasil/padding wire execution are not
+- XDRIVE now implements `XDRVSL07/08` frames, lazy `generateIds` rings,
+  tagged media streams, Google Drive HTTP/2 and HTTP/3 slots, child-first S3
+  session deletion and template `nextPagePath` pagination/response limits.
+  New TURN finalmask and XMC Yggdrasil/padding wire execution are not
   implemented; unsupported combinations remain fail-closed where enforced.

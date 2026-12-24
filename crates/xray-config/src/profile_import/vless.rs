@@ -178,13 +178,19 @@ pub(super) fn import(text: &str, dns: &[String]) -> Result<ImportedProfile, Impo
     }
     let fm = stream.0.get("finalmask").is_some();
     // The user ID goes straight into the guarded tree: `json!` serializes a
-    // copy of any `Value` it embeds, which nothing would wipe.
-    let mut root = SecretJson(
-        json!({"inbounds":[inbound()],"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":host,"port":port,"users":[{"id":id.as_str(),"encryption":encryption.as_str()}]}]},"streamSettings":stream.0.take()}],"routing":{"domainStrategy":"AsIs","rules":[]}}),
-    );
+    // copy of any `Value` it embeds, which nothing would wipe. Emit the
+    // flattened v26.12.22 settings shape so imported profiles pass strict
+    // validation without legacy opt-in.
+    let mut settings = json!({
+        "address": host, "port": port,
+        "id": id.as_str(), "encryption": encryption.as_str()
+    });
     if let Some(flow) = &flow {
-        root.0["outbounds"][0]["settings"]["vnext"][0]["users"][0]["flow"] = json!(flow.as_str());
+        settings["flow"] = json!(flow.as_str());
     }
+    let mut root = SecretJson(
+        json!({"inbounds":[inbound()],"outbounds":[{"tag":"proxy","protocol":"vless","settings":settings,"streamSettings":stream.0.take()}],"routing":{"domainStrategy":"AsIs","rules":[]}}),
+    );
     root.0["dns"] = if dns.is_empty() {
         json!({"queryStrategy":"UseIPv4","fakeIp":{"enabled":true,"ipv4Pool":"198.19.0.0/16","poolSize":32768,"ttl":60}})
     } else {

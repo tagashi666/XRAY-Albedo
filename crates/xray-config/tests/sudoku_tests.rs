@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use xray_config::{parse_xray_json, KcpMask, StreamTransport};
+use xray_config::{parse_xray_json_legacy, KcpMask, StreamTransport};
 
 fn config(stream: Value) -> String {
     json!({"outbounds":[{"tag":"proxy","protocol":"vless",
@@ -17,7 +17,7 @@ fn tcp(masks: Value) -> String {
 }
 
 fn errors(text: &str) -> Vec<String> {
-    parse_xray_json(text)
+    parse_xray_json_legacy(text)
         .unwrap_err()
         .diagnostics
         .into_iter()
@@ -27,7 +27,7 @@ fn errors(text: &str) -> Vec<String> {
 
 #[test]
 fn settings_read_camel_case_or_their_snake_case_names() {
-    let parsed = parse_xray_json(&tcp(json!([{"type":"Sudoku","settings":{
+    let parsed = parse_xray_json_legacy(&tcp(json!([{"type":"Sudoku","settings":{
         "password":"secret","ascii":"Prefer_Entropy","customTables":["xppvvvvx"],
         "custom_table":"vvxpvxpv","paddingMin":0,"padding_min":7,"paddingMax":30}}])))
     .unwrap();
@@ -43,7 +43,7 @@ fn settings_read_camel_case_or_their_snake_case_names() {
     assert_eq!((mask.padding_min, mask.padding_max), (7, 30));
     assert!(!format!("{mask:?}").contains("secret"));
     // Set both ways, the camelCase field wins.
-    let parsed = parse_xray_json(&tcp(json!([{"type":"sudoku","settings":{
+    let parsed = parse_xray_json_legacy(&tcp(json!([{"type":"sudoku","settings":{
         "customTable":"xppvvvvx","custom_table":"vvxpvxpv",
         "customTables":["xppvvvvx"],"custom_tables":["vvxpvxpv"],
         "paddingMax":30,"padding_max":40}}])))
@@ -58,7 +58,8 @@ fn settings_read_camel_case_or_their_snake_case_names() {
     assert_eq!(mask.padding_max, 30);
     // Null or absent settings are the zero settings.
     for settings in [json!(null), json!({})] {
-        let parsed = parse_xray_json(&tcp(json!([{"type":"sudoku","settings":settings}]))).unwrap();
+        let parsed =
+            parse_xray_json_legacy(&tcp(json!([{"type":"sudoku","settings":settings}]))).unwrap();
         assert!(parsed.config.outbounds[0].stream.tcp_sudoku.is_some());
     }
 }
@@ -83,9 +84,11 @@ fn unknown_modes_tables_and_fields_are_refused() {
         );
     }
     // ASCII mode never reads the custom tables, as in Xray-core.
-    assert!(parse_xray_json(&tcp(json!([{"type":"sudoku","settings":{
+    assert!(
+        parse_xray_json_legacy(&tcp(json!([{"type":"sudoku","settings":{
         "ascii":"ascii","customTable":"bad"}}])))
-    .is_ok());
+        .is_ok()
+    );
 }
 
 #[test]
@@ -93,7 +96,7 @@ fn sudoku_is_the_last_tcp_mask() {
     let header = json!({"type":"header-custom","settings":{"clients":[[{"packet":[1]}]]}});
     let fragment = json!({"type":"fragment","settings":{"packets":"tlshello","length":"100-200","delay":"10-20"}});
     let sudoku = json!({"type":"sudoku","settings":{"password":"secret"}});
-    let parsed = parse_xray_json(&tcp(json!([fragment, header, sudoku]))).unwrap();
+    let parsed = parse_xray_json_legacy(&tcp(json!([fragment, header, sudoku]))).unwrap();
     let stream = &parsed.config.outbounds[0].stream;
     assert!(stream.tcp_fragment.is_some());
     assert!(stream.tcp_header_custom.is_some());
@@ -112,7 +115,7 @@ fn sudoku_is_the_last_tcp_mask() {
 fn the_udp_mask_takes_its_place_on_udp_carriers() {
     let sudoku = json!({"type":"sudoku","settings":{"password":"secret"}});
     let legacy = json!({"type":"mkcp-legacy","settings":{"header":"srtp"}});
-    let parsed = parse_xray_json(&config(json!({"network":"kcp",
+    let parsed = parse_xray_json_legacy(&config(json!({"network":"kcp",
         "finalmask":{"udp":[legacy, sudoku]}})))
     .unwrap();
     let stream = &parsed.config.outbounds[0].stream;
@@ -150,7 +153,7 @@ fn the_udp_mask_takes_its_place_on_udp_carriers() {
             (false, false, false),
         ),
     ] {
-        let parsed = parse_xray_json(&hysteria(masks.clone())).unwrap();
+        let parsed = parse_xray_json_legacy(&hysteria(masks.clone())).unwrap();
         let sudoku = parsed.config.outbounds[0]
             .stream
             .udp_sudoku

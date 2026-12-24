@@ -1886,9 +1886,7 @@
      ]
     }
    },
-   "xray": "common/errors: The feature VLESS outbound \"settings.vnext\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation.",
-   "ours": "ok",
-   "why": "Deliberate: xray-rust still accepts legacy settings.vnext for VLESS/VMess outbounds; no reverse configured."
+   "xray": "common/errors: The feature VLESS outbound \"settings.vnext\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation."
   },
   {
    "name": "vnext form leaves the flat reverse unread",
@@ -1942,9 +1940,7 @@
      ]
     }
    },
-   "xray": "common/errors: The feature VLESS outbound \"settings.vnext\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation.",
-   "ours": "ok",
-   "why": "Deliberate: xray-rust still accepts legacy settings.vnext; the flat reverse field is left unread as before."
+   "xray": "common/errors: The feature VLESS outbound \"settings.vnext\" has been removed and migrated to flat \"settings\" (\"address\", \"port\", ... directly in \"settings\"). Please update your config(s) according to release note and documentation."
   },
   {
    "name": "vnext form still decodes the flat reverse",

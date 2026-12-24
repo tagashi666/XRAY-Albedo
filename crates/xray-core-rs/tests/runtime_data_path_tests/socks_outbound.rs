@@ -41,7 +41,7 @@ fn chain_config(upstream_port: u16, pass: &str, upstream_inbound: bool) -> CoreC
         ]}}
     }}"#
     );
-    parse_xray_json(&raw)
+    parse_xray_json_legacy(&raw)
         .expect("synthetic SOCKS chain config parses")
         .config
 }
@@ -403,7 +403,8 @@ async fn socks_outbound_udp_unspecified_relay_uses_the_connected_server_candidat
                 "user": "synthetic-user", "pass": "synthetic-pass"
             }, "streamSettings": {"sockopt": {"happyEyeballs": {"tryDelayMs": 10}}}}]
         });
-        let mut core = Core::new(parse_xray_json(&profile.to_string()).unwrap().config).unwrap();
+        let mut core =
+            Core::new(parse_xray_json_legacy(&profile.to_string()).unwrap().config).unwrap();
         core.start().await.unwrap();
         let client = UdpClient::associate(core.inbound_addr(Some("client-in")).unwrap()).await;
         client.send(SYNTHETIC_UDP_TARGET, b"fallback").await;
@@ -445,7 +446,7 @@ async fn socks_runtime_tun_udp_and_dns_against_pinned_xray() {
                 .with_socket_protector(protector.clone()),
         );
         let mut core = Core::with_transport_dialer_and_tun_options(
-            parse_xray_json(&profile.to_string()).unwrap().config,
+            parse_xray_json_legacy(&profile.to_string()).unwrap().config,
             dialer,
             TunRuntimeOptions {
                 dns_bootstrap: DnsBootstrapMode::StaticOnly,
@@ -560,7 +561,7 @@ async fn socks_outbound_udp_associates_over_a_transport_and_names_its_server() {
             }, "streamSettings": {"network": "httpupgrade",
                 "httpupgradeSettings": {"path": "/socks-upgrade"}}}]
         });
-        let mut core = Core::new(parse_xray_json(&profile.to_string()).unwrap().config).unwrap();
+        let mut core = Core::new(parse_xray_json_legacy(&profile.to_string()).unwrap().config).unwrap();
         core.start().await.unwrap();
         let client = UdpClient::associate(core.inbound_addr(Some("client-in")).unwrap()).await;
         client.send(SYNTHETIC_UDP_TARGET, b"upgraded").await;
@@ -609,7 +610,8 @@ async fn socks_outbound_udp_moves_on_from_a_relay_of_the_other_family() {
                 "user": "synthetic-user", "pass": "synthetic-pass"
             }}]
         });
-        let mut core = Core::new(parse_xray_json(&profile.to_string()).unwrap().config).unwrap();
+        let mut core =
+            Core::new(parse_xray_json_legacy(&profile.to_string()).unwrap().config).unwrap();
         core.start().await.unwrap();
         let client = UdpClient::associate(core.inbound_addr(Some("client-in")).unwrap()).await;
         client.send(SYNTHETIC_UDP_TARGET, b"next family").await;
