@@ -4549,14 +4549,6 @@ lets one through after 5 seconds, doubling up to `interval`, until a ping
 produces a sample again. A sample older than two periods no longer counts; an
 outbound whose samples have all expired is not alive until a ping succeeds.
 
-A real-traffic failure reported through an observed outbound is also recorded
-as one failed sample of that outbound's burst window and wakes the observer to
-re-probe it once a 10-second cooldown has passed since its last probe. A
-report arriving during a probe leaves a re-probe pending for the next
-cooldown; the re-probe result is another burst sample. Real failure reports
-use the generic `Transport` failure category in health snapshots. Xray-core's
-burst observer does not consume real-traffic failures.
-
 When the host reports a network change (`rebind_quic`), xray-rust starts a new
 period. Each subject gets a re-probe scheduled 1 to 3 seconds later. Its
 regular pings are spread over the rest of the period, starting at that
