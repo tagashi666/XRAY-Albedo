@@ -2484,7 +2484,7 @@ fn link_outbound_proxies(
             (
                 _,
                 StreamSettings {
-            tcp_proxy_protocol: None,
+                    tcp_proxy_protocol: None,
                     transport: StreamTransport::Xhttp(_),
                     security,
                     ..
@@ -3267,57 +3267,11 @@ impl OutboundSelectionOverlay {
     /// Tells the observatory that a flow could not open through leaf `node`.
     /// Unless the observatory watches `node`, which it does only for an
     /// outbound with a server of its own, this is one atomic load, and it
-    /// never changes health by itself under the classic observatory: that
-    /// observatory probes `node` again. Under a burst observatory it also
-    /// records the failed open as a failure sample of the burst window.
+    /// never changes health by itself: the observatory probes `node` again.
     pub(crate) fn report_dial_failure(&self, node: OutboundNodeId) {
         if let Some(index) = self.leaf_index(node) {
-            if self.failure_reports.is_watched(index) {
-                self.record_burst_traffic_failure(index);
-            }
             self.failure_reports.report(index);
         }
-    }
-
-    /// Records a real traffic failure as a failed sample of a burst
-    /// observatory's window, if one is running. The report carries no typed
-    /// probe error, so the snapshot names the generic transport category and
-    /// keeps the window's average delay from its successful samples.
-    fn record_burst_traffic_failure(&self, index: usize) {
-        let Some(burst) = self.burst_health.get().copied() else {
-            return;
-        };
-        let Some(health) = self.health.get(index) else {
-            return;
-        };
-        let _update = self
-            .update_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let now = Instant::now();
-        let mut history = health
-            .history
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        history.record(
-            OutboundHealthSample {
-                delay_ms: None,
-                at: now,
-            },
-            burst.sampling,
-            self.health_epoch.load(Ordering::Acquire),
-        );
-        let metrics = history.metrics(Some(burst), now);
-        drop(history);
-        health.store_window_health(metrics);
-        health
-            .last_try_unix_ms
-            .store(crate::health::unix_ms_now(), Ordering::Release);
-        health.consecutive_failures.fetch_add(1, Ordering::AcqRel);
-        health
-            .last_failure
-            .store(OutboundHealthFailure::Transport.encode(), Ordering::Release);
-        self.revision.fetch_add(1, Ordering::AcqRel);
     }
 
     fn is_eligible(&self, node: OutboundNodeId) -> bool {
@@ -3467,7 +3421,7 @@ impl OutboundSelectionOverlay {
         } else {
             let mut count = 0usize;
             for baseline in &settings.baselines {
-                // One score unit is a millionth of a square millisecond (10^6 ns²).
+                // One score unit is a millionth of a square millisecond (10^6 nsВІ).
                 // Round the threshold up so a score strictly below it stays eligible.
                 let threshold = baseline.as_nanos().saturating_pow(2).div_ceil(1_000_000);
                 while count < candidates.len() && candidates[count].0 < threshold {
@@ -10810,7 +10764,7 @@ mod tests {
     ///
     /// The empty string is not an omitted header. grpc-go falls back to the
     /// resolver endpoint, which Xray builds as `passthrough:///host:port`
-    /// (`dial.go:188-191`), so what goes out carries the port — confirmed on
+    /// (`dial.go:188-191`), so what goes out carries the port вЂ” confirmed on
     /// the wire against grpc-go v1.81.0. Under REALITY that fallback is the
     /// default path rather than an edge case, which is why the last row is not
     /// a curiosity. [`carrier::grpc_authority`] has the rest of the reasoning, including
@@ -10863,7 +10817,7 @@ mod tests {
     /// `ConnectorConfig::Tls.server_name` is already filled from the
     /// destination domain when the key is absent
     /// (`build_vless_tcp_outbound`), where Xray's `tls.ConfigFromStreamSettings`
-    /// hands `dial.go:162` the raw proto field and it reads empty — the
+    /// hands `dial.go:162` the raw proto field and it reads empty вЂ” the
     /// mutation that copies the domain in happens later, inside the dial
     /// closure, on a `*gotls.Config` the authority chain never sees. So
     /// upstream takes branch 3 where a connector-driven port would take
@@ -11010,14 +10964,14 @@ mod tests {
     }
 
     /// The refusal above is defensible only for the value the *user typed*.
-    /// Everything else in `dial.go:159-167` is derived on their behalf — the
-    /// TLS server name, the destination domain, the `host:port` last resort —
+    /// Everything else in `dial.go:159-167` is derived on their behalf вЂ” the
+    /// TLS server name, the destination domain, the `host:port` last resort вЂ”
     /// and blaming `grpcSettings.authority` for one of those sends the user
     /// looking for a key their config does not contain.
     ///
     /// An IDN destination is the plain case: `Authority` rejects every byte
-    /// above 0x7f, and grpc-go sends the same name happily — verified on the
-    /// wire against grpc-go v1.81.0, which delivers `:authority: 例え.jp` when
+    /// above 0x7f, and grpc-go sends the same name happily вЂ” verified on the
+    /// wire against grpc-go v1.81.0, which delivers `:authority: дѕ‹гЃ€.jp` when
     /// `WithAuthority` carries it and `:authority: %E4%BE%8B%E3%81%88.jp:443`
     /// when it is empty and `encodeAuthority` escapes the endpoint.
     ///
@@ -11029,8 +10983,8 @@ mod tests {
     /// than rebuild them.
     ///
     /// Row 2 is the last-resort branch, whose value is composed out of an
-    /// address and a port, so it names both keys — printing only the address
-    /// key beside `例え.jp:443` would send the user hunting for a `:443` that
+    /// address and a port, so it names both keys вЂ” printing only the address
+    /// key beside `дѕ‹гЃ€.jp:443` would send the user hunting for a `:443` that
     /// key does not hold.
     ///
     /// Row 4 is the row that pins
@@ -11046,19 +11000,19 @@ mod tests {
         for (security, server, key, value) in [
             (
                 StreamSecurity::None,
-                TargetAddr::Domain("例え.jp".to_owned()),
+                TargetAddr::Domain("дѕ‹гЃ€.jp".to_owned()),
                 "settings.vnext[0].address",
-                "例え.jp",
+                "дѕ‹гЃ€.jp",
             ),
             (
                 StreamSecurity::Reality(reality_settings()),
-                TargetAddr::Domain("例え.jp".to_owned()),
+                TargetAddr::Domain("дѕ‹гЃ€.jp".to_owned()),
                 "settings.vnext[0].address and settings.vnext[0].port",
-                "例え.jp:443",
+                "дѕ‹гЃ€.jp:443",
             ),
             (
                 StreamSecurity::Tls(TlsSettings {
-                    server_name: Some("例え.jp".to_owned()),
+                    server_name: Some("дѕ‹гЃ€.jp".to_owned()),
                     fingerprint: None,
                     allow_insecure: false,
                     pinned_peer_cert_sha256: Vec::new(),
@@ -11067,7 +11021,7 @@ mod tests {
                 }),
                 TargetAddr::Domain("dest.example.com".to_owned()),
                 "streamSettings.tlsSettings.serverName",
-                "例え.jp",
+                "дѕ‹гЃ€.jp",
             ),
             (
                 StreamSecurity::Tls(TlsSettings {
@@ -11078,9 +11032,9 @@ mod tests {
                     verify_peer_cert_by_name: Vec::new(),
                     alpn: Vec::new(),
                 }),
-                TargetAddr::Domain("例え.jp".to_owned()),
+                TargetAddr::Domain("дѕ‹гЃ€.jp".to_owned()),
                 "settings.vnext[0].address",
-                "例え.jp",
+                "дѕ‹гЃ€.jp",
             ),
         ] {
             let outbound = grpc_vless(grpc_settings(None), security, server.clone());
@@ -11122,14 +11076,14 @@ mod tests {
     /// The same IDN string, this time *typed by the user*, and the message
     /// names the key they typed it in.
     ///
-    /// Both halves of the chain refuse it — the wall is `http::Uri`, not a
-    /// policy either half can relax — so what has to differ is who gets
+    /// Both halves of the chain refuse it вЂ” the wall is `http::Uri`, not a
+    /// policy either half can relax вЂ” so what has to differ is who gets
     /// blamed. Pinned against the rows above so the two cannot quietly
     /// collapse back into one error.
     #[test]
     fn a_configured_authority_is_refused_under_the_key_the_user_wrote() {
         let outbound = grpc_vless(
-            grpc_settings(Some("例え.jp")),
+            grpc_settings(Some("дѕ‹гЃ€.jp")),
             StreamSecurity::None,
             TargetAddr::Domain("dest.example.com".to_owned()),
         );
@@ -11138,11 +11092,11 @@ mod tests {
             .expect_err("an IDN authority is not one `http` can hold");
         assert!(matches!(
             &error,
-            CoreError::InvalidGrpcAuthority(value) if value == "例え.jp"
+            CoreError::InvalidGrpcAuthority(value) if value == "дѕ‹гЃ€.jp"
         ));
         let message = error.to_string();
         assert!(message.contains("grpcSettings.authority"), "{message}");
-        assert!(message.contains("例え.jp"), "{message}");
+        assert!(message.contains("дѕ‹гЃ€.jp"), "{message}");
     }
 
     /// Neither `:authority` refusal may print the value it rejected raw.
@@ -11152,7 +11106,7 @@ mod tests {
     /// (`crates/xray-config/src/parser.rs:2869-2872`) and copies
     /// `tlsSettings.serverName` unchecked (`parser.rs:3157-3160`), so a CR LF in
     /// either arrives here intact. Rendered with `{0}` or `{value}` it would let
-    /// a profile forge a line in whatever shows the error — the exposure
+    /// a profile forge a line in whatever shows the error вЂ” the exposure
     /// [`CoreError::InvalidGrpcUserAgent`] was born Debug-formatted to avoid and
     /// its two older neighbours carried until this test.
     ///
@@ -11207,7 +11161,7 @@ mod tests {
     /// every stream carrying one with a control character in it, which
     /// `tests/fixtures/grpc/user_agent_validity.json` records from sixteen real
     /// dials. So the profiles refused here are the profiles that failed
-    /// upstream — every flow, forever, with an error naming neither the key nor
+    /// upstream вЂ” every flow, forever, with an error naming neither the key nor
     /// the character.
     ///
     /// Like the authority, it has to survive `CachedOutboundError`, which
@@ -11260,7 +11214,7 @@ mod tests {
     /// on one of them would be refusing a value the user did not write. The
     /// last two rows are the other half: `http`'s byte constructor and
     /// `httpguts` both accept a byte above `0x7f` and a tab, so an outbound
-    /// whose user agent is not ASCII at all still builds — a divergence would
+    /// whose user agent is not ASCII at all still builds вЂ” a divergence would
     /// be silently narrowing what runs. `http` 1.6.0 made its string
     /// constructors ASCII-only, which is the divergence this row caught.
     #[test]
@@ -11272,7 +11226,7 @@ mod tests {
             Some("edge"),
             Some("golang"),
             Some(""),
-            Some("Mozilla/5.0 (例え)"),
+            Some("Mozilla/5.0 (дѕ‹гЃ€)"),
             Some("grpc-go/1.81.0\tspaced"),
         ] {
             let outbound = grpc_vless(
@@ -12217,7 +12171,7 @@ mod tests {
         // Xray's VLESS outbound reaches into the private `input`/`rawInput`
         // fields of the security connection the dialer returns, so a dialer
         // that wraps that connection rather than returning it gets "XTLS only
-        // supports TLS and REALITY directly for now." — which is every non-raw
+        // supports TLS and REALITY directly for now." вЂ” which is every non-raw
         // transport implemented here.
         let error = validate_connector_flow(
             Some(VISION_FLOW),
