@@ -71,17 +71,20 @@ fn settings_read_as_xray_builds_them() {
             domain("x.example.net", 100, 20, vec![], 0),
         ]
     );
-    let resolver = |protocol, address: &str| XdnsResolver {
+    let resolver = |protocol, address: &str, worker| XdnsResolver {
         protocol,
-        address: address.parse().unwrap(),
+        address: address.to_owned(),
+        worker,
+        tls: None,
+        quic: None,
     };
     assert_eq!(
         mask.resolvers,
         [
-            resolver(XdnsProtocol::Udp, "1.1.1.1:53"),
-            resolver(XdnsProtocol::Udp, "8.8.8.8:5353"),
-            resolver(XdnsProtocol::Tcp, "9.9.9.9:53"),
-            resolver(XdnsProtocol::Udp, "[2001:db8::1]:53"),
+            resolver(XdnsProtocol::Udp, "1.1.1.1:53", 32),
+            resolver(XdnsProtocol::Udp, "8.8.8.8:5353", 32),
+            resolver(XdnsProtocol::Tcp, "9.9.9.9:53", 8),
+            resolver(XdnsProtocol::Udp, "[2001:db8::1]:53", 8),
         ]
     );
     assert_eq!(mask.extra_poll, 3);
@@ -176,18 +179,87 @@ fn domains_are_checked_as_new_domain_checks_them() {
 }
 
 #[test]
-fn resolvers_are_ip_addresses_over_udp_or_tcp() {
-    for (resolver, expected) in [
-        (json!({"addrs":["dns.google"]}), "must be an IP address"),
+fn resolvers_read_as_xray_build_reads_them() {
+    // Resolver names, HTTPS URLs, zero/unbounded ports and empty hosts are
+    // accepted by Xray's XDNS.Build; invalid schemes, URL ports and TLS or
+    // QUIC configs are refused at config check.
+    let parsed = |resolver: Value| {
+        parse_xray_json_legacy(&kcp(json!([xdns(json!({
+            "domains":[{"names":["t.example.com"]}],
+            "resolvers":[resolver]
+        }))])))
+        .map(|parsed| {
+            parsed.config.outbounds[0]
+                .stream
+                .udp_xdns
+                .clone()
+                .unwrap()
+                .resolvers
+        })
+    };
+    let accepted = [
+        (
+            json!({"addrs":["dns.google"]}),
+            XdnsProtocol::Udp,
+            "dns.google:53",
+        ),
         (
             json!({"addrs":["https://dns.google/dns-query"]}),
-            "DNS over HTTPS resolvers are not supported",
+            XdnsProtocol::Https,
+            "https://dns.google/dns-query",
         ),
-        (json!({"addrs":["tls://1.1.1.1"]}), "udp:// or tcp://"),
-        (json!({"addrs":["1.1.1.1:0"]}), "port from 1 to 65535"),
         (
-            json!({"addrs":["1.1.1.1"],"tlsConfig":{"serverName":"x"}}),
-            "for DNS over HTTPS",
+            json!({"addrs":["https://dns.google/dns-query"],"tlsConfig":{}}),
+            XdnsProtocol::Https,
+            "https://dns.google/dns-query",
+        ),
+        (
+            json!({"addrs":["https://dns.google/dns-query"],"worker":0,"tlsConfig":{}}),
+            XdnsProtocol::Https,
+            "https://dns.google/dns-query",
+        ),
+        (
+            json!({"addrs":["https://dns.google/dns-query"],"worker":-1,"tlsConfig":{}}),
+            XdnsProtocol::Https,
+            "https://dns.google/dns-query",
+        ),
+        (
+            json!({"addrs":["1.1.1.1:0"]}),
+            XdnsProtocol::Udp,
+            "1.1.1.1:0",
+        ),
+        (
+            json!({"addrs":["1.1.1.1:65536"]}),
+            XdnsProtocol::Udp,
+            "1.1.1.1:65536",
+        ),
+        (
+            json!({"addrs":["8.8.8.8:5:3"]}),
+            XdnsProtocol::Udp,
+            "[8.8.8.8:5]:3",
+        ),
+        (json!({"addrs":["udp://:53"]}), XdnsProtocol::Udp, ":53"),
+    ];
+    for (resolver, protocol, address) in accepted {
+        let parsers = parsed(resolver.clone()).unwrap_or_else(|e| panic!("{resolver}: {e:?}"));
+        assert_eq!(parsers.len(), 1);
+        assert_eq!(parsers[0].protocol, protocol, "{resolver}");
+        assert_eq!(parsers[0].address, address, "{resolver}");
+    }
+    for (resolver, expected) in [
+        (json!({"addrs":["tls://1.1.1.1"]}), "invalid protocol"),
+        (json!({"addrs":["udp://8.8.8.8:+53"]}), "invalid port"),
+        (
+            json!({"addrs":["1.1.1.1"],"tlsConfig":{"allowInsecure":true}}),
+            "allowInsecure=true was removed",
+        ),
+        (
+            json!({"addrs":["1.1.1.1"],"tlsConfig":{"fingerprint":"nope"}}),
+            "unsupported tls fingerprint",
+        ),
+        (
+            json!({"addrs":["https://dns.google/dns-query"],"tlsConfig":{"alpn":["h3"]},"quicConfig":{"congestion":"brutal"}}),
+            "XDNS: \"brutal\" is for Hysteria",
         ),
         (
             json!({"addrs":["1.1.1.1"],"worker":"many"}),

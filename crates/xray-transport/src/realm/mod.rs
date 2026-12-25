@@ -8,6 +8,7 @@
 //! happens on the carrier's own socket before the carrier starts, as
 //! `realm.NewConnClient` does it inside the dial.
 mod candidates;
+pub mod portmap;
 mod punch;
 pub(crate) mod quic;
 mod rendezvous;
@@ -17,7 +18,10 @@ use std::{
     collections::HashSet,
     fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -58,6 +62,9 @@ pub struct RealmConfig {
     /// unless `tlsConfig` names another.
     pub tls: Option<TlsClientConfig>,
     pub family: RealmFamily,
+    /// `portMapping`: a UDP mapping on the local gateway through UPnP or
+    /// NAT-PMP, renewed every half lifetime.
+    pub port_mapping: Option<RealmPortMapping>,
 }
 
 impl fmt::Debug for RealmConfig {
@@ -69,8 +76,18 @@ impl fmt::Debug for RealmConfig {
             .field("id", &self.id)
             .field("stun_servers", &self.stun_servers)
             .field("family", &self.family)
+            .field("port_mapping", &self.port_mapping)
             .finish_non_exhaustive()
     }
+}
+
+/// `portMapping`: seconds; zero takes the defaults of 10 seconds and 10
+/// minutes. Negative values fail the mapper init as in Xray-core.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RealmPortMapping {
+    pub enabled: bool,
+    pub timeout_secs: i64,
+    pub lifetime_secs: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +154,7 @@ pub enum RealmError {
 pub(crate) struct RealmUdp {
     socket: UdpSocket,
     dual_stack: bool,
+    port_map: Mutex<Option<Arc<PortMapRuntime>>>,
 }
 
 impl RealmUdp {
@@ -154,6 +172,7 @@ impl RealmUdp {
         Ok(Self {
             socket: UdpSocket::from_std(socket).map_err(crate::TransportError::RealmSocket)?,
             dual_stack,
+            port_map: Mutex::new(None),
         })
     }
 
@@ -189,8 +208,18 @@ impl RealmUdp {
         self.local_addr().is_ok_and(|local| local.is_ipv6())
     }
 
-    /// The socket back for a carrier that drives it itself.
+    /// The socket back for a carrier that drives it itself. A port mapping
+    /// keeps renewing on its own for the socket's new owner; the socket's
+    /// close cannot be observed through `StdUdpSocket`.
     pub(crate) fn into_std(self) -> io::Result<StdUdpSocket> {
+        if let Some(runtime) = self
+            .port_map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            runtime.detach();
+        }
         self.socket.into_std()
     }
 }
@@ -216,6 +245,92 @@ fn open_std(family: RealmFamily) -> io::Result<(StdUdpSocket, bool)> {
     }
 }
 
+struct PortMapRuntime {
+    mapper: Arc<portmap::PortMapper>,
+    task: tokio::task::JoinHandle<()>,
+    detached: AtomicBool,
+}
+
+impl PortMapRuntime {
+    fn start(mapper: Arc<portmap::PortMapper>) -> Arc<Self> {
+        let mut interval = mapper.lifetime() / 2;
+        if interval.is_zero() {
+            interval = Duration::from_secs(60);
+        }
+        let renewing = Arc::clone(&mapper);
+        let task = tokio::spawn(async move {
+            let start = Instant::now() + interval;
+            let mut ticker = tokio::time::interval_at(start, interval);
+            loop {
+                ticker.tick().await;
+                let _ = renewing.renew().await;
+            }
+        });
+        Arc::new(Self {
+            mapper,
+            task,
+            detached: AtomicBool::new(false),
+        })
+    }
+
+    fn detach(&self) {
+        self.detached.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for PortMapRuntime {
+    fn drop(&mut self) {
+        if self.detached.load(Ordering::Acquire) {
+            return;
+        }
+        self.task.abort();
+        let mapper = Arc::clone(&self.mapper);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            drop(tokio::spawn(async move {
+                let _ = mapper.close().await;
+            }));
+        }
+    }
+}
+
+async fn ensure_port_mapping(udp: &RealmUdp, config: &RealmConfig) {
+    let Some(mapping) = config.port_mapping else {
+        return;
+    };
+    if !mapping.enabled || mapping.timeout_secs < 0 || mapping.lifetime_secs < 0 {
+        return;
+    }
+    if udp
+        .port_map
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+    {
+        return;
+    }
+    let Ok(local) = udp.local_addr() else {
+        return;
+    };
+    let timeout = if mapping.timeout_secs == 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(mapping.timeout_secs as u64)
+    };
+    let lifetime = if mapping.lifetime_secs == 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(mapping.lifetime_secs as u64)
+    };
+    let Ok(mapper) = portmap::PortMapper::new(local.port(), timeout, lifetime).await else {
+        return;
+    };
+    let runtime = PortMapRuntime::start(Arc::new(mapper));
+    let mut slot = udp.port_map.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(runtime);
+    }
+}
+
 /// `getpeer`: the STUN servers, their answers, the rendezvous, the
 /// candidates and the punch. Returns the peer the carrier sends to.
 pub(crate) async fn establish(
@@ -223,11 +338,21 @@ pub(crate) async fn establish(
     config: &RealmConfig,
     env: &RealmEnv,
 ) -> Result<SocketAddr, RealmError> {
+    ensure_port_mapping(udp, config).await;
     let servers = resolve_stun_servers(udp, config, env).await;
     if servers.is_empty() {
         return Err(RealmError::NoLocals);
     }
-    let locals = discover(udp, &servers).await;
+    let mut locals = discover(udp, &servers).await;
+    let external = udp
+        .port_map
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|runtime| runtime.mapper.external_addr());
+    if let Some(external) = external {
+        insert_addr_sorted(&mut locals, external);
+    }
     if locals.is_empty() {
         return Err(RealmError::NoLocals);
     }
@@ -284,6 +409,15 @@ async fn resolve_stun_servers(
         }
     }
     servers
+}
+
+/// `insertAddr`: keeps the sorted address list unique.
+fn insert_addr_sorted(addrs: &mut Vec<SocketAddr>, addr: SocketAddr) {
+    let key = addr.to_string();
+    match addrs.binary_search_by(|probe| probe.to_string().cmp(&key)) {
+        Ok(_) => {}
+        Err(at) => addrs.insert(at, addr),
+    }
 }
 
 /// `discover`: a Binding request to every server, then the answers to them

@@ -94,7 +94,7 @@ impl MaskedUdpSocket {
     ) -> io::Result<Self> {
         Self::validate(masks)?;
         let mut session = CarrierSession::new(masks)?;
-        session.open_xdns(masks, protector.clone()).await?;
+        session.open_xdns(masks, protector.clone(), None).await?;
         session
             .open_xicmp(masks, peer.ip(), protector.clone())
             .await?;

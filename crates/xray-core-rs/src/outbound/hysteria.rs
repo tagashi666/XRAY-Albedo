@@ -368,12 +368,8 @@ impl HysteriaOutbound {
         let mut last = HysteriaError::Connect;
         // A realm socket goes to the punched peer whatever the address, so one
         // introduction is all a dial makes.
-        let realm = self
-            .inner
-            .carrier
-            .realm
-            .as_ref()
-            .map(|_| dialer.realm_env());
+        let realm = (self.inner.carrier.realm.is_some() || self.inner.carrier.xdns.is_some())
+            .then(|| dialer.realm_env());
         // Nor does an xicmp client, which sends to its own addresses or to
         // the one literal address it needs.
         let attempts = if realm.is_some() || self.inner.carrier.xicmp.is_some() {

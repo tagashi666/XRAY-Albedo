@@ -304,7 +304,8 @@ impl ServiceDialer {
         let remote_addr = *candidates
             .first()
             .ok_or_else(|| ServiceError::Network(format!("no address for {}", url.hostname)))?;
-        let realm = quic.udp_realm.as_ref().map(|_| self.dialer.realm_env());
+        let realm = (quic.udp_realm.is_some() || quic.udp_xdns.is_some())
+            .then(|| self.dialer.realm_env());
         let config = crate::stream::H3ConnectConfig {
             remote_addr,
             server_name: material.server_name,

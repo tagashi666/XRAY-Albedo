@@ -6,6 +6,7 @@
 //! The mask replaces the socket: the carrier's packets never go to the
 //! server's address, only to the resolvers.
 mod client;
+mod doh;
 mod domain;
 mod message;
 pub(crate) mod quic;
@@ -50,7 +51,26 @@ pub enum XdnsResolver {
     /// DNS over TCP to the first address that connects, as Go's dialer
     /// tries them.
     Tcp(Vec<SocketAddr>),
+    /// DNS over UDP to a resolver named in the config, resolved at dial.
+    NamedUdp { host: String, port: String },
+    /// DNS over TCP to a resolver named in the config, resolved at dial.
+    NamedTcp { host: String, port: String },
+    /// DNS over HTTPS, as Xray-core's `DOHResolver`:
+    /// `worker` concurrent POSTs (`worker < 1` fails the dial), the TLS
+    /// config (`None` fails the dial with `empty tls config`), and for
+    /// `alpn: ["h3"]` the QUIC transport config.
+    Doh {
+        url: String,
+        worker: i32,
+        tls: Option<crate::TlsClientConfig>,
+        h3: Option<Box<crate::stream::H3QuicConfig>>,
+    },
 }
+
+/// What a DoH resolver's dials take from the carrier that opened it: the
+/// resolver for names, the TLS connector for shaped/pinned TLS, and the
+/// platform's socket protection. Same shape as a realm introduction's env.
+pub type XdnsEnv = crate::realm::RealmEnv;
 
 #[derive(Debug, thiserror::Error)]
 pub enum XdnsError {

@@ -540,7 +540,8 @@ impl MasqueOutbound {
                         warp: warp.clone(),
                         // A realm introduction counts toward the ten seconds,
                         // as it runs under the context of Xray's dial.
-                        realm: quic.udp_realm.as_ref().map(|_| dialer.realm_env()),
+                        realm: (quic.udp_realm.is_some() || quic.udp_xdns.is_some())
+                            .then(|| dialer.realm_env()),
                         network_changes: Some(dialer.network_changes().clone()),
                     },
                     dialer.tls_connector(),

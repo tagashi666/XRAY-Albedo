@@ -683,10 +683,9 @@ Deliberate differences and remaining follow-ups:
   Xray-core accepts the configuration and fails every login.
 - The login runs as the carrier connects. Xray-core's runs on the first read
   or write, which every client protocol makes at once.
-- The client writes proxied bytes immediately instead of coalescing them into
-  upstream's 50 ms tick batches with an idle padding frame. The frame format
-  and channels are compatible with the upstream server, and all live checks
-  pass; tick-shape timing is a remaining follow-up.
+- The client writes proxied bytes on the 50 ms tick, batching complete
+  `xmc:data` frames up to 24 KiB and sending idle `xmc:pad` frames, as the
+  upstream server expects.
 
 Evidence: `tools/xmc-oracle` records the key Xray-core derives from four
 passwords, which `scripts/check-xmc-interop.sh` compares on every run. Live
@@ -770,8 +769,12 @@ differences:
 - It must be the last UDP mask, and runs neither with udphop nor, on QUIC,
   with sudoku: Xray-core dials the masks after it for nothing, and sudoku's
   datagrams exceed the 4096 bytes an xdns packet takes.
-- Resolvers are IP addresses over UDP or TCP. Names, DNS over HTTPS and its
-  `tlsConfig` and `quicConfig` are not supported yet.
+- Resolver names and DNS over HTTPS are supported. Named `udp`/`tcp`
+  resolvers are resolved at dial through the carrier's resolver rather than
+  Go's system dialer; `https://` resolvers run over our HTTP/2/HTTP/1.1/HTTP/3
+  stacks and rustls/utls shapes with `tlsConfig` and `quicConfig`, worker
+  pools and 429 `Retry-After` cooldowns. Redirects are not followed by this
+  DoH client, while Go's `http.Client` follows them.
 - A packet waiting for a full resolver queue is dropped, as a datagram
   would be; Xray-core's writer waits.
 
@@ -1089,10 +1092,13 @@ client writes it over HTTP/1.1 and its answer read as `encoding/json` reads
 it, the candidates and predictable symmetric-NAT ports it punches, and punch
 packets with their salt, padding and SHA-256 mask. Deliberate differences:
 
-- `portMapping` is not acted on yet: no UPnP or NAT-PMP mapping is made and
-  the gateway's external address is never offered, as when Xray-core finds
-  no gateway. Xray-core spends up to twice the timeout looking for one at
-  every dial.
+- `portMapping` is applied through UPnP IGD (SSDP discovery and SOAP) or
+  NAT-PMP: the mapping is renewed every half lifetime, the gateway's external
+  address joins the STUN local set, and the mapping is removed when the
+  owning socket closes. The HTTP/1.1 SOAP and SSDP implementation is our own
+  instead of `libp2p/go-nat`/`goupnp`; on HTTP/3 carriers the renewal task is
+  detached when the socket is handed to Quinn and lives until the process
+  exits rather than being removed when the QUIC connection closes.
 - It must be the last UDP mask, and runs neither with udphop, xdns nor
   header-custom: Xray-core sends STUN and punch packets through the masks
   after it, udphop and xdns send elsewhere, and header-custom keys its state
@@ -2447,16 +2453,16 @@ close an untested compatibility item.
   v26.12.22. Known unknown-field acceptance differences and the planned
   runtime gaps are tracked in the [parity matrix](parity-matrix.md).
 - XMC v26.12.22 login/padding/channel protocol/probe and Yggdrasil runtime
-  behavior are implemented; client 50 ms tick batching remains a wire-timing
-  follow-up. XHTTP `h2Params` runtime is implemented and checked against
+  behavior and the client 50 ms tick batching are implemented. XHTTP
+  `h2Params` runtime is implemented and checked against
   pinned v26.12.22 config semantics and Chromium HTTP/2 defaults (dial-time
   Go JSON decoding, SETTINGS/window/timeout/strict concurrency, H1/H3 ignore
   and independent download settings); Chromium's arrival-time connection
-  credit hold/refund remains a documented flow-control nuance. XDNS `alphabet`, proxy-protocol
+  credit hold/refund is implemented in the vendored `h2` fork. XDNS `alphabet`, proxy-protocol
   TCP headers, decimal bandwidth units, TUN `guid` validation and
   `scMaxEachPostBytes` range checks are applied.
 - Other v26.12.22 wire/profile updates (Chromium TLS/QUIC impersonation
-  defaults, uTLS profile set) are not yet synchronized; Vision record
+  defaults, uTLS profile set) are synchronized, and Vision record
   boundaries are implemented as above. MASQUE `address` follows v26.12.22's
   AnyIP default, and the browser masquerade headers/version distribution
   follow v26.12.22's 16-day Chrome/Firefox cadence and `Edg/` spacing.

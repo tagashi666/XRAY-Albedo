@@ -1,11 +1,11 @@
 //! The resolvers a client queries: DNS over UDP, as Xray-core's
 //! `UDPResolver` sends it, and over TCP with the two-byte length RFC 1035
 //! puts before each message, which Xray's `TCPResolver` means to write.
-use super::{client::MAX_PACKET, XdnsError, XdnsResolver};
-use crate::SocketProtector;
+use super::{client::MAX_PACKET, XdnsEnv, XdnsError, XdnsResolver};
+use crate::{DnsQueryStrategy, SocketProtector};
 use std::{
     io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -18,9 +18,6 @@ use tokio::{
     task::JoinHandle,
 };
 
-/// Responses read and not yet decoded. Xray's readers hand each over
-/// unbuffered; these wait once this many are queued.
-const RESPONSE_QUEUE: usize = 64;
 /// Queries waiting for a TCP resolver's connection. Xray writes them under
 /// a lock instead, so its sender waits; these are dropped once this many
 /// wait, as a datagram would be.
@@ -34,19 +31,101 @@ pub(crate) trait Resolver: Send + Sync {
     fn close(&self);
 }
 
+/// Resolves a named UDP/TCP resolver at dial, as Go's dialer resolves
+/// `ResolverProto.Addr` through its system resolver.
+pub(crate) async fn resolve_named(
+    host: &str,
+    port: &str,
+    env: &XdnsEnv,
+) -> Result<Vec<SocketAddr>, XdnsError> {
+    let invalid_port = || {
+        XdnsError::Resolver(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid xdns resolver port {port:?}"),
+        ))
+    };
+    let port_number = port
+        .parse::<u16>()
+        .ok()
+        .filter(|&port| port != 0)
+        .ok_or_else(invalid_port)?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.is_empty() {
+        return Err(XdnsError::Resolver(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "xdns resolver address needs a host",
+        )));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port_number)]);
+    }
+    let lookup = env
+        .resolver
+        .resolve_all_with_strategy(host, port_number, DnsQueryStrategy::UseIp)
+        .await
+        .map_err(|error| XdnsError::Resolver(io::Error::other(error)))?;
+    let candidates: Vec<SocketAddr> = lookup
+        .socket_addrs()
+        .iter()
+        .map(|address| SocketAddr::new(address.ip(), port_number))
+        .collect();
+    if candidates.is_empty() {
+        return Err(XdnsError::Resolver(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "no address for the resolver",
+        )));
+    }
+    Ok(candidates)
+}
+
 /// Opens a resolver, its responses arriving on the receiver.
 pub(crate) async fn open(
     endpoint: &XdnsResolver,
-    protector: Option<Arc<dyn SocketProtector>>,
-) -> Result<(Box<dyn Resolver>, mpsc::Receiver<Vec<u8>>), XdnsError> {
-    let (tx, rx) = mpsc::channel(RESPONSE_QUEUE);
+    env: &XdnsEnv,
+    responses: mpsc::Sender<Vec<u8>>,
+) -> Result<Box<dyn Resolver>, XdnsError> {
     let resolver: Box<dyn Resolver> = match endpoint {
-        XdnsResolver::Udp(candidates) => Box::new(UdpResolver::open(candidates, protector, tx)?),
+        XdnsResolver::Udp(candidates) => Box::new(UdpResolver::open(
+            candidates,
+            env.protector.clone(),
+            responses,
+        )?),
         XdnsResolver::Tcp(candidates) => {
-            Box::new(TcpResolver::open(candidates.clone(), protector, tx).await?)
+            Box::new(TcpResolver::open(candidates.clone(), env.protector.clone(), responses).await?)
         }
+        XdnsResolver::NamedUdp { host, port } => {
+            let candidates = resolve_named(host, port, env).await?;
+            Box::new(UdpResolver::open(
+                &candidates,
+                env.protector.clone(),
+                responses,
+            )?)
+        }
+        XdnsResolver::NamedTcp { host, port } => {
+            let candidates = resolve_named(host, port, env).await?;
+            Box::new(TcpResolver::open(candidates, env.protector.clone(), responses).await?)
+        }
+        XdnsResolver::Doh {
+            url,
+            worker,
+            tls,
+            h3,
+        } => Box::new(
+            super::doh::DohResolver::open(
+                url.clone(),
+                *worker,
+                tls.clone(),
+                h3.as_deref(),
+                env,
+                responses,
+            )
+            .await?,
+        ),
     };
-    Ok((resolver, rx))
+    Ok(resolver)
 }
 
 /// `UDPResolver`: an unconnected socket sending to the resolver and reading

@@ -113,6 +113,7 @@ fn config(rendezvous: SocketAddr, stun: SocketAddr) -> RealmConfig {
         }],
         tls: None,
         family: RealmFamily::V4,
+        port_mapping: None,
     }
 }
 

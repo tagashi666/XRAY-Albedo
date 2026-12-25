@@ -38,37 +38,36 @@ fn punycode_decodes_as_go_does() {
 
 #[test]
 fn resolver_addresses_read_as_xray_reads_them() {
-    let udp = |addr: &str| XdnsResolver {
-        protocol: XdnsProtocol::Udp,
-        address: addr.parse().unwrap(),
-    };
-    let tcp = |addr: &str| XdnsResolver {
-        protocol: XdnsProtocol::Tcp,
-        address: addr.parse().unwrap(),
-    };
+    let udp = |addr: &str| (XdnsProtocol::Udp, addr.to_owned());
+    let tcp = |addr: &str| (XdnsProtocol::Tcp, addr.to_owned());
+    let https = |url: &str| (XdnsProtocol::Https, url.to_owned());
     for (input, expected) in [
         ("1.1.1.1", udp("1.1.1.1:53")),
         ("1.1.1.1:5353", udp("1.1.1.1:5353")),
+        ("dns.google", udp("dns.google:53")),
         ("udp://8.8.8.8", udp("8.8.8.8:53")),
-        ("UDP://8.8.8.8:0053/path?x#y", udp("8.8.8.8:53")),
+        ("UDP://8.8.8.8:0053/path?x#y", udp("8.8.8.8:0053")),
         ("udp://user@8.8.8.8:54", udp("8.8.8.8:54")),
         ("tcp://9.9.9.9", tcp("9.9.9.9:53")),
         ("tcp://[2001:db8::1]:853", tcp("[2001:db8::1]:853")),
         ("udp://[2001:db8::1]", udp("[2001:db8::1]:53")),
         ("8.8.8.8:", udp("8.8.8.8:53")),
+        ("udp://:53", udp(":53")),
+        ("1.1.1.1:0", udp("1.1.1.1:0")),
+        ("1.1.1.1:65536", udp("1.1.1.1:65536")),
+        ("8.8.8.8:5:3", udp("[8.8.8.8:5]:3")),
+        ("2001:db8::1", udp("[2001:db8:]:1")),
+        (
+            "https://dns.google/dns-query",
+            https("https://dns.google/dns-query"),
+        ),
+        ("https://dns.google", https("https://dns.google")),
     ] {
         assert_eq!(resolver_address(input), Ok(expected), "{input}");
     }
     for input in [
-        "https://dns.google/dns-query",
         "tls://1.1.1.1",
-        "dns.google",
-        "udp://:53",
-        "udp://8.8.8.8:0",
-        "udp://8.8.8.8:65536",
         "udp://8.8.8.8:+53",
-        "udp://8.8.8.8:5:3",
-        "2001:db8::1",
         "udp://[2001:db8::1",
         "udp://[2001:db8::1]x",
     ] {

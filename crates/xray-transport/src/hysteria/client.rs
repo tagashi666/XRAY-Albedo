@@ -420,7 +420,11 @@ impl HysteriaClient {
         let mut session = super::carrier::CarrierSession::new(&config.carrier)
             .map_err(|_| HysteriaError::Configuration)?;
         session
-            .open_xdns(&config.carrier, tls.socket_protector_arc())
+            .open_xdns(
+                &config.carrier,
+                tls.socket_protector_arc(),
+                config.realm.as_ref(),
+            )
             .await
             .map_err(|_| HysteriaError::Connect)?;
         // Opened with the session, so a rebind keeps the id the server

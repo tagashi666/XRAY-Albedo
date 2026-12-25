@@ -5636,12 +5636,11 @@
     },
     {
       "name": "xdns-resolver-name",
-      "accepted": false,
+      "accepted": true,
       "base": "xdns-udp-kcp",
       "set": {
         "/outbounds/0/streamSettings/finalmask/udp/1/settings/resolvers/0/addrs/0": "dns.example"
-      },
-      "errorPath": "$.outbounds[0].streamSettings.finalmask.udp[1].settings.resolvers[0].addrs[0]"
+      }
     },
     {
       "name": "xdns-extra-poll",

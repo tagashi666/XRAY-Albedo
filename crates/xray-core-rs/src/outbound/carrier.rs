@@ -921,9 +921,73 @@ fn udp_header_config(
     })
 }
 
-/// The `xdns` mask's client settings.
+/// The `xdns` mask's client settings, keeping Go's `ResolverProto` fields:
+/// named UDP/TCP addresses are resolved at dial, HTTPS goes through the
+/// DoH resolver with its TLS and QUIC configs.
 pub(super) fn xdns_config(xdns: &xray_config::XdnsMask) -> Arc<xray_transport::xdns::XdnsConfig> {
     use xray_transport::xdns::{XdnsDomain, XdnsResolver};
+    let resolvers = xdns
+        .resolvers
+        .iter()
+        .map(|resolver| {
+            let tls = resolver
+                .tls
+                .as_ref()
+                .map(|tls| xray_transport::TlsClientConfig {
+                    server_name: tls.server_name.clone().unwrap_or_default(),
+                    allow_insecure: tls.allow_insecure,
+                    pinned_peer_cert_sha256: tls.pinned_peer_cert_sha256.clone(),
+                    verify_peer_cert_by_name: tls.verify_peer_cert_by_name.clone(),
+                    alpn: tls.alpn.clone(),
+                    fingerprint: tls.fingerprint.clone(),
+                });
+            match resolver.protocol {
+                xray_config::XdnsProtocol::Https => {
+                    let h3 = (tls
+                        .as_ref()
+                        .is_some_and(|tls| tls.alpn == ["h3".to_owned()]))
+                    .then(|| {
+                        Box::new(
+                            super::xhttp::xhttp_h3_quic_config(resolver.quic.as_ref())
+                                .unwrap_or_else(|_| xray_transport::stream::H3QuicConfig {
+                                    chrome_parrot: true,
+                                    ..Default::default()
+                                }),
+                        )
+                    });
+                    XdnsResolver::Doh {
+                        url: resolver.address.clone(),
+                        worker: resolver.worker,
+                        tls,
+                        h3,
+                    }
+                }
+                protocol => {
+                    let (host, port) = split_host_port(&resolver.address);
+                    let fixed = host
+                        .parse::<std::net::IpAddr>()
+                        .ok()
+                        .zip(port.parse::<u16>().ok().filter(|&port| port != 0))
+                        .map(|(ip, port)| std::net::SocketAddr::new(ip, port));
+                    match (protocol, fixed) {
+                        (xray_config::XdnsProtocol::Udp, Some(address)) => {
+                            XdnsResolver::Udp(vec![address])
+                        }
+                        (xray_config::XdnsProtocol::Tcp, Some(address)) => {
+                            XdnsResolver::Tcp(vec![address])
+                        }
+                        (xray_config::XdnsProtocol::Udp, None) => {
+                            XdnsResolver::NamedUdp { host, port }
+                        }
+                        (xray_config::XdnsProtocol::Tcp, None) => {
+                            XdnsResolver::NamedTcp { host, port }
+                        }
+                        (xray_config::XdnsProtocol::Https, _) => unreachable!(),
+                    }
+                }
+            }
+        })
+        .collect();
     Arc::new(xray_transport::xdns::XdnsConfig {
         domains: xdns
             .domains
@@ -937,16 +1001,25 @@ pub(super) fn xdns_config(xdns: &xray_config::XdnsMask) -> Arc<xray_transport::x
                 alphabet: domain.alphabet.clone(),
             })
             .collect(),
-        resolvers: xdns
-            .resolvers
-            .iter()
-            .map(|resolver| match resolver.protocol {
-                xray_config::XdnsProtocol::Udp => XdnsResolver::Udp(vec![resolver.address]),
-                xray_config::XdnsProtocol::Tcp => XdnsResolver::Tcp(vec![resolver.address]),
-            })
-            .collect(),
+        resolvers,
         extra_poll: xdns.extra_poll,
     })
+}
+
+/// Splits `net.JoinHostPort`'s address into host and port text.
+fn split_host_port(address: &str) -> (String, String) {
+    if let Some(rest) = address.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            return (
+                host.to_owned(),
+                tail.strip_prefix(':').unwrap_or_default().to_owned(),
+            );
+        }
+    }
+    match address.rsplit_once(':') {
+        Some((host, port)) => (host.to_owned(), port.to_owned()),
+        None => (address.to_owned(), String::new()),
+    }
 }
 
 /// The `realm` mask's client settings. Its rendezvous's TLS names the
@@ -1000,6 +1073,13 @@ pub(super) fn realm_config(
             xray_config::RealmIpMode::V4 => RealmFamily::V4,
             xray_config::RealmIpMode::V6 => RealmFamily::V6,
         },
+        port_mapping: realm
+            .port_mapping
+            .map(|mapping| xray_transport::realm::RealmPortMapping {
+                enabled: mapping.enabled,
+                timeout_secs: mapping.timeout,
+                lifetime_secs: mapping.lifetime,
+            }),
     })
 }
 

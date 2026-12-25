@@ -5,7 +5,7 @@ use super::{
     domain::{type_bits, Domain},
     message::{self, Read},
     resolver::{self, Resolver},
-    XdnsConfig, XdnsError,
+    XdnsConfig, XdnsEnv, XdnsError,
 };
 use crate::SocketProtector;
 use rand::{Rng, RngCore};
@@ -32,6 +32,8 @@ pub(crate) const MAX_PACKET: usize = 4096;
 /// Packets read and not yet taken. Xray hands each over unbuffered, so a
 /// resolver's reader waits; here it waits once this many are queued.
 const RECEIVE_QUEUE: usize = 64;
+/// Responses read and not yet decoded; one per resolver.
+const RESPONSE_QUEUE: usize = 64;
 
 /// A packet the client read and the resolver it came through.
 #[derive(Debug)]
@@ -73,6 +75,36 @@ impl XdnsClient {
         config: &XdnsConfig,
         protector: Option<Arc<dyn SocketProtector>>,
     ) -> Result<Self, XdnsError> {
+        let tls = {
+            let mut tls = crate::TlsConnector::system()
+                .map_err(|error| XdnsError::Resolver(io::Error::other(error)))?;
+            if let Some(protector) = protector.clone() {
+                tls = tls.with_socket_protector(protector);
+            }
+            tls
+        };
+        let env = XdnsEnv {
+            resolver: Arc::new(crate::SystemDnsResolver),
+            tls,
+            protector,
+        };
+        Self::connect_env(config, &env).await
+    }
+
+    /// Like [`Self::connect`], with the resolver and TLS connector a carrier
+    /// lends its masks. Without one, system DNS and TLS are used.
+    pub(crate) async fn connect_with_env(
+        config: &XdnsConfig,
+        env: Option<&XdnsEnv>,
+        protector: Option<Arc<dyn SocketProtector>>,
+    ) -> Result<Self, XdnsError> {
+        let Some(env) = env else {
+            return Self::connect(config, protector).await;
+        };
+        Self::connect_env(config, env).await
+    }
+
+    async fn connect_env(config: &XdnsConfig, env: &XdnsEnv) -> Result<Self, XdnsError> {
         let domains = config.domains()?;
         if config.resolvers.is_empty() {
             return Err(XdnsError::Config("xdns needs a resolver"));
@@ -85,9 +117,10 @@ impl XdnsClient {
         let mut resolvers = Vec::with_capacity(config.resolvers.len());
         let mut responses = Vec::with_capacity(config.resolvers.len());
         for endpoint in &config.resolvers {
-            let (resolver, rx) = resolver::open(endpoint, protector.clone()).await?;
+            let (response_tx, response_rx) = mpsc::channel(RESPONSE_QUEUE);
+            let resolver = resolver::open(endpoint, env, response_tx).await?;
             resolvers.push(resolver);
-            responses.push(rx);
+            responses.push(response_rx);
         }
         let shared = Arc::new(Shared {
             client_id: client_id(),

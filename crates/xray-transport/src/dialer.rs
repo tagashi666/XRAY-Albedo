@@ -688,7 +688,7 @@ impl TransportDialer {
         if candidates.is_empty() {
             return Err(no_resolved_candidates_error(original_target));
         }
-        let realm = kcp.realm.as_ref().map(|_| self.realm_env());
+        let realm = (kcp.realm.is_some() || kcp.xdns.is_some()).then(|| self.realm_env());
         let stream: BoxedTransportStream = Box::new(
             crate::kcp::connect(
                 candidates,

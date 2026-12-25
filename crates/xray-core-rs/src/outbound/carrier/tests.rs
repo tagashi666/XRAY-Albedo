@@ -879,3 +879,73 @@ fn an_http_header_wraps_the_raw_carrier_and_keeps_vision_off_it() {
         Err(CoreError::UnsupportedOutboundFlow)
     ));
 }
+
+#[test]
+fn xdns_named_and_doh_resolvers_and_realm_port_mapping_reach_the_runtime() {
+    use xray_transport::xdns::XdnsResolver;
+    let xdns = json!({"type":"xdns","settings":{
+    "domains":[{"names":["t.example.com"]}],
+    "resolvers":[
+        {"addrs":["dns.example"],"worker":4},
+        {"addrs":["https://doh.example/dns-query"],"worker":2,
+         "tlsConfig":{"serverName":"doh.example","alpn":["h3"],
+           "pinnedPeerCertSha256":"11".repeat(32)},
+         "quicConfig":{"maxIdleTimeout":30}}
+    ]}});
+    let server = TargetAddr::Domain("server.example".into());
+    let outbound = vless(json!({"network":"kcp","finalmask":{"udp":[xdns]}}));
+    let transport = build_connector(&outbound.stream.security, &server);
+    let TransportLayer::Kcp(layer) =
+        build_transport_layer(&outbound.stream, &server, 443, &transport, VLESS_PATHS).unwrap()
+    else {
+        panic!("not mKCP")
+    };
+    let resolvers = &layer.xdns.as_ref().unwrap().resolvers;
+    assert_eq!(
+        resolvers[0],
+        XdnsResolver::NamedUdp {
+            host: "dns.example".into(),
+            port: "53".into()
+        }
+    );
+    let XdnsResolver::Doh {
+        url,
+        worker,
+        tls,
+        h3,
+    } = &resolvers[1]
+    else {
+        panic!("not DoH: {:?}", resolvers[1]);
+    };
+    assert_eq!(url, "https://doh.example/dns-query");
+    assert_eq!(*worker, 2);
+    let tls = tls.as_ref().unwrap();
+    assert_eq!(tls.server_name, "doh.example");
+    assert_eq!(tls.alpn, ["h3"]);
+    assert_eq!(tls.pinned_peer_cert_sha256, vec![[0x11; 32]]);
+    assert_eq!(tls.fingerprint.as_deref(), Some("chrome"));
+    let h3 = h3.as_deref().unwrap();
+    assert_eq!(h3.max_idle_timeout, std::time::Duration::from_secs(30));
+    assert!(h3.chrome_parrot);
+    let realm = json!({"type":"realm","settings":{
+        "url":"realm+http://t@192.0.2.1/x",
+        "stunServers":["192.0.2.2:3478"],
+        "portMapping":{"enabled":true,"timeout":5,"lifetime":600}}});
+    let outbound = vless(json!({"network":"kcp","finalmask":{"udp":[realm]}}));
+    let transport = build_connector(&outbound.stream.security, &server);
+    let TransportLayer::Kcp(layer) =
+        build_transport_layer(&outbound.stream, &server, 443, &transport, VLESS_PATHS).unwrap()
+    else {
+        panic!("not mKCP")
+    };
+    let realm = layer.realm.as_deref().unwrap();
+    assert_eq!(
+        realm.port_mapping,
+        Some(xray_transport::realm::RealmPortMapping {
+            enabled: true,
+            timeout_secs: 5,
+            lifetime_secs: 600,
+        })
+    );
+    assert_eq!(realm.stun_servers[0].host, "192.0.2.2");
+}

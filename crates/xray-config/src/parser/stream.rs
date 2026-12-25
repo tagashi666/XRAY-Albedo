@@ -872,6 +872,17 @@ impl Parser<'_> {
         }
         self.reject_unknown_fields(quic, &quic_path, &surface::QUIC_PARAMS);
 
+        self.parse_quic_params_object(quic, &quic_path, network, is_quic, true)
+    }
+
+    pub(super) fn parse_quic_params_object(
+        &mut self,
+        quic: &Value,
+        quic_path: &str,
+        network: StreamNetwork,
+        is_quic: bool,
+        parse_udp_hop: bool,
+    ) -> Option<QuicParamsSettings> {
         // Go's encoding/json treats null for scalar struct fields as their
         // existing zero value. The nullable helpers below preserve that rule.
         let congestion = match crate::go_lowercase(self.nullable_string_at(
@@ -915,8 +926,8 @@ impl Parser<'_> {
             }
         };
 
-        let brutal_up_bytes_per_sec = self.quic_bandwidth_at(quic, "brutalUp", &quic_path)?;
-        let brutal_down_bytes_per_sec = self.quic_bandwidth_at(quic, "brutalDown", &quic_path)?;
+        let brutal_up_bytes_per_sec = self.quic_bandwidth_at(quic, "brutalUp", quic_path)?;
+        let brutal_down_bytes_per_sec = self.quic_bandwidth_at(quic, "brutalDown", quic_path)?;
         if brutal_up_bytes_per_sec > 0 && brutal_up_bytes_per_sec < 65_536 {
             self.error(
                 format!("{quic_path}.brutalUp"),
@@ -942,15 +953,19 @@ impl Parser<'_> {
             );
         }
 
-        let udp_hop = self.parse_quic_udp_hop(quic, &quic_path, is_quic)?;
+        let udp_hop = if parse_udp_hop {
+            self.parse_quic_udp_hop(quic, quic_path, is_quic)?
+        } else {
+            QuicUdpHopSettings::default()
+        };
         let init_stream_receive_window =
-            self.quic_u64_at(quic, "initStreamReceiveWindow", &quic_path)?;
+            self.quic_u64_at(quic, "initStreamReceiveWindow", quic_path)?;
         let max_stream_receive_window =
-            self.quic_u64_at(quic, "maxStreamReceiveWindow", &quic_path)?;
+            self.quic_u64_at(quic, "maxStreamReceiveWindow", quic_path)?;
         let init_connection_receive_window =
-            self.quic_u64_at(quic, "initConnectionReceiveWindow", &quic_path)?;
+            self.quic_u64_at(quic, "initConnectionReceiveWindow", quic_path)?;
         let max_connection_receive_window =
-            self.quic_u64_at(quic, "maxConnectionReceiveWindow", &quic_path)?;
+            self.quic_u64_at(quic, "maxConnectionReceiveWindow", quic_path)?;
         for (key, value) in [
             ("initStreamReceiveWindow", init_stream_receive_window),
             ("maxStreamReceiveWindow", max_stream_receive_window),
@@ -968,21 +983,21 @@ impl Parser<'_> {
             }
         }
 
-        let max_idle_timeout_secs = self.quic_i64_at(quic, "maxIdleTimeout", &quic_path)?;
+        let max_idle_timeout_secs = self.quic_i64_at(quic, "maxIdleTimeout", quic_path)?;
         if max_idle_timeout_secs != 0 && !(4..=120).contains(&max_idle_timeout_secs) {
             self.error(
                 format!("{quic_path}.maxIdleTimeout"),
                 "maxIdleTimeout must be zero or between 4 and 120 seconds",
             );
         }
-        let keep_alive_period_secs = self.quic_i64_at(quic, "keepAlivePeriod", &quic_path)?;
+        let keep_alive_period_secs = self.quic_i64_at(quic, "keepAlivePeriod", quic_path)?;
         if keep_alive_period_secs != 0 && !(2..=60).contains(&keep_alive_period_secs) {
             self.error(
                 format!("{quic_path}.keepAlivePeriod"),
                 "keepAlivePeriod must be zero or between 2 and 60 seconds",
             );
         }
-        let max_incoming_streams = self.quic_i64_at(quic, "maxIncomingStreams", &quic_path)?;
+        let max_incoming_streams = self.quic_i64_at(quic, "maxIncomingStreams", quic_path)?;
         if max_incoming_streams != 0 && max_incoming_streams < 8 {
             self.error(
                 format!("{quic_path}.maxIncomingStreams"),
@@ -1005,22 +1020,18 @@ impl Parser<'_> {
             disable_path_mtu_discovery: self.quic_bool_at(
                 quic,
                 "disablePathMTUDiscovery",
-                &quic_path,
+                quic_path,
             )?,
             max_incoming_streams,
-            disable_chrome_parrot: self.quic_bool_at(quic, "disableChromeParrot", &quic_path)?,
-            disable_gso: self.quic_bool_at(quic, "disableGSO", &quic_path)?,
-            disable_stateless_reset: self.quic_bool_at(
-                quic,
-                "disableStatelessReset",
-                &quic_path,
-            )?,
+            disable_chrome_parrot: self.quic_bool_at(quic, "disableChromeParrot", quic_path)?,
+            disable_gso: self.quic_bool_at(quic, "disableGSO", quic_path)?,
+            disable_stateless_reset: self.quic_bool_at(quic, "disableStatelessReset", quic_path)?,
             brutal_disable_loss_compensation: self.quic_bool_at(
                 quic,
                 "brutalDisableLossCompensation",
-                &quic_path,
+                quic_path,
             )?,
-            debug: self.quic_bool_at(quic, "debug", &quic_path)?,
+            debug: self.quic_bool_at(quic, "debug", quic_path)?,
         })
     }
 

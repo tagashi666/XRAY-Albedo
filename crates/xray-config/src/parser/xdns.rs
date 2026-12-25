@@ -1,4 +1,5 @@
 //! The `xdns` UDP mask, as Xray-core v26.10.31's `XDNS.Build` reads it.
+use super::go_url;
 use super::*;
 use crate::{go_lowercase, XdnsDomain, XdnsMask, XdnsProtocol, XdnsResolver};
 
@@ -178,8 +179,9 @@ impl Parser<'_> {
         Some(types)
     }
 
-    /// `resolvers`: every address of every entry. `worker` is read and, as
-    /// Xray reads it, only DNS over HTTPS would use it.
+    /// `resolvers`: every address of every entry, as `XDNS.Build` reads
+    /// them. `tlsConfig` and `quicConfig` are built for every entry, even a
+    /// UDP or TCP one that never uses them.
     fn xdns_resolvers(&mut self, settings: &Value, path: &str) -> Option<Vec<XdnsResolver>> {
         let entries = match settings.get("resolvers") {
             None | Some(Value::Null) => return Some(Vec::new()),
@@ -202,29 +204,75 @@ impl Parser<'_> {
                 continue;
             }
             self.reject_unknown_fields(entry, &path, &surface::XDNS_RESOLVER);
-            for key in ["tlsConfig", "quicConfig"] {
-                if entry.get(key).is_some_and(|value| !value.is_null()) {
-                    self.error(
-                        format!("{path}.{key}"),
-                        "tlsConfig and quicConfig are for DNS over HTTPS resolvers, which xray-rust does not support yet",
-                    );
+            let worker = match self.go_int32_at(entry, "worker", format!("{path}.worker")) {
+                Some(0) => Some(32),
+                Some(worker) => Some(worker),
+                None => {
                     valid = false;
+                    None
                 }
-            }
-            if self
-                .go_int32_at(entry, "worker", format!("{path}.worker"))
-                .is_none()
-            {
-                valid = false;
-            }
+            };
+            let tls_path = format!("{path}.tlsConfig");
+            let tls = match entry.get("tlsConfig") {
+                None | Some(Value::Null) => Some(None),
+                Some(value) if value.is_object() => {
+                    Some(Some(self.parse_tls_object(Some(value), &tls_path)))
+                }
+                Some(_) => {
+                    self.error(&tls_path, "xdns tlsConfig must be an object or null");
+                    None
+                }
+            };
+            let quic_path = format!("{path}.quicConfig");
+            let quic = match entry.get("quicConfig") {
+                None | Some(Value::Null) => Some(None),
+                Some(value) if value.is_object() => {
+                    match self.parse_quic_params_object(
+                        value,
+                        &quic_path,
+                        StreamNetwork::Raw,
+                        false,
+                        false,
+                    ) {
+                        Some(quic) => {
+                            if quic.congestion == crate::QuicCongestion::Brutal {
+                                self.error(
+                                    &quic_path,
+                                    "XDNS: \"brutal\" is for Hysteria, use \"force-brutal\", \"bbr\" or \"reno\"",
+                                );
+                                valid = false;
+                            }
+                            Some(Some(quic))
+                        }
+                        None => {
+                            valid = false;
+                            Some(None)
+                        }
+                    }
+                }
+                Some(_) => {
+                    self.error(&quic_path, "xdns quicConfig must be an object or null");
+                    None
+                }
+            };
             let Some(addrs) = self.go_string_list_at(entry, "addrs", format!("{path}.addrs"))
             else {
                 valid = false;
                 continue;
             };
+            let (Some(worker), Some(tls), Some(quic)) = (worker, tls, quic) else {
+                valid = false;
+                continue;
+            };
             for (j, addr) in addrs.iter().enumerate() {
                 match resolver_address(addr) {
-                    Ok(resolver) => resolvers.push(resolver),
+                    Ok((protocol, address)) => resolvers.push(XdnsResolver {
+                        protocol,
+                        address,
+                        worker,
+                        tls: tls.clone(),
+                        quic: quic.clone(),
+                    }),
                     Err(message) => {
                         self.error(format!("{path}.addrs[{j}]"), message);
                         valid = false;
@@ -476,67 +524,37 @@ fn punycode_decode(encoded: &str) -> Option<String> {
 }
 
 /// One `addrs` entry, as `XDNS.Build` parses it with `url.Parse`: `udp://`
-/// when it names no scheme, port 53 when it names none. The host must be
-/// an IP address here; Xray-core also resolves a name.
-fn resolver_address(addr: &str) -> Result<XdnsResolver, String> {
+/// when it names no scheme, port 53 when it names none. `udp`/`tcp` keep
+/// `net.JoinHostPort(u.Hostname(), u.Port())`, names included; `https`
+/// keeps `u.String()`.
+fn resolver_address(addr: &str) -> Result<(XdnsProtocol, String), String> {
     let url = if addr.contains("://") {
-        addr.to_owned()
+        go_url::parse(addr)?
     } else {
-        format!("udp://{addr}")
+        go_url::parse(&format!("udp://{addr}"))?
     };
-    let (scheme, rest) = url.split_once("://").expect("a scheme");
-    let protocol = match scheme.to_ascii_lowercase().as_str() {
-        "udp" => XdnsProtocol::Udp,
-        "tcp" => XdnsProtocol::Tcp,
-        "https" => {
-            return Err("DNS over HTTPS resolvers are not supported by xray-rust yet".into());
+    match url.scheme.as_str() {
+        "udp" | "tcp" => {
+            let protocol = if url.scheme == "udp" {
+                XdnsProtocol::Udp
+            } else {
+                XdnsProtocol::Tcp
+            };
+            let host = url.hostname();
+            let port = match url.port() {
+                "" => "53",
+                port => port,
+            };
+            let host = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.to_owned()
+            };
+            Ok((protocol, format!("{host}:{port}")))
         }
-        _ => {
-            return Err(format!(
-                "xdns resolvers are udp:// or tcp://, not {scheme}://"
-            ))
-        }
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let (host, port) = if let Some(bracketed) = host_port.strip_prefix('[') {
-        let (host, after) = bracketed
-            .split_once(']')
-            .ok_or("an xdns resolver's IPv6 address is missing its ]")?;
-        let port = match after {
-            "" => "",
-            _ => after
-                .strip_prefix(':')
-                .ok_or("an xdns resolver's port follows a colon")?,
-        };
-        let ip = host
-            .parse::<std::net::Ipv6Addr>()
-            .map_err(|_| format!("{host:?} is not an IPv6 address"))?;
-        (std::net::IpAddr::V6(ip), port)
-    } else {
-        let (host, port) = host_port.rsplit_once(':').unwrap_or((host_port, ""));
-        let ip = host.parse::<std::net::Ipv4Addr>().map_err(|_| {
-            format!("an xdns resolver must be an IP address, not {host:?}: xray-rust does not resolve resolver names yet")
-        })?;
-        (std::net::IpAddr::V4(ip), port)
-    };
-    // Go's URL port is digits; Xray reads it as a 16-bit number.
-    let port = if port.is_empty() {
-        53
-    } else {
-        port.bytes()
-            .all(|byte| byte.is_ascii_digit())
-            .then(|| port.parse::<u16>().ok())
-            .flatten()
-            .filter(|&port| port != 0)
-            .ok_or_else(|| format!("{port:?} is not a port from 1 to 65535"))?
-    };
-    Ok(XdnsResolver {
-        protocol,
-        address: std::net::SocketAddr::new(host, port),
-    })
+        "https" => Ok((XdnsProtocol::Https, url.to_go_string())),
+        _ => Err("invalid protocol".to_owned()),
+    }
 }
 
 #[cfg(test)]

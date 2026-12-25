@@ -56,10 +56,11 @@ use bytes::Bytes;
 use xray_routing::TargetAddr;
 use zeroize::Zeroizing;
 
+pub(crate) use client::{Http1Hosts, ServiceClient, ServiceDialer, ServiceRequest, ServiceUrl};
 pub use params::XdriveTuning;
+pub(crate) use s3::parse_http_date;
 pub use s3::XdriveS3;
 
-use client::ServiceDialer;
 use drive::{DriveShared, DriveStorage};
 use http_storage::HttpShared;
 use local::LocalStorage;

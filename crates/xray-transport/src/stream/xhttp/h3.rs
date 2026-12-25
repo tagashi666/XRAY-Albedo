@@ -1592,7 +1592,11 @@ pub(crate) async fn connect_quic_transport_with_datagrams(
         // An xdns client opens with the connection, unless the caller's
         // session brought one.
         session
-            .open_xdns(carrier, config.socket_protector.clone())
+            .open_xdns(
+                carrier,
+                config.socket_protector.clone(),
+                config.realm.as_ref(),
+            )
             .await
             .map_err(H3Error::UdpSocket)?;
         session

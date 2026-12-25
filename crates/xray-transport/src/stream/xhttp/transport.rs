@@ -526,7 +526,8 @@ impl XhttpTransport {
             let candidates = candidates.to_vec();
             let happy_eyeballs = happy_eyeballs.copied();
             let quic = self.h3_quic.clone();
-            let realm = quic.udp_realm.as_ref().map(|_| dialer.realm_env());
+            let realm =
+                (quic.udp_realm.is_some() || quic.udp_xdns.is_some()).then(|| dialer.realm_env());
             let dial: XhttpH3Dial = Arc::new(move || {
                 let candidates = candidates.clone();
                 let material = material.clone();

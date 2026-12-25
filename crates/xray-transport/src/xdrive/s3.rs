@@ -487,7 +487,7 @@ const HTTP_DATE_LAYOUTS: [&[DatePart]; 3] = {
 /// its layouts the text fits, each read as `time.Parse` reads it. A zone's
 /// abbreviation leaves the time as UTC's, as Go leaves it for any zone but
 /// the machine's own.
-pub(super) fn parse_http_date(raw: &str) -> Option<(i64, u32)> {
+pub(crate) fn parse_http_date(raw: &str) -> Option<(i64, u32)> {
     HTTP_DATE_LAYOUTS
         .iter()
         .find_map(|layout| parse_date_layout(raw.as_bytes(), layout))

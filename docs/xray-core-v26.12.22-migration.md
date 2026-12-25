@@ -41,7 +41,7 @@ oracle and CI pins now name the new tag and commit.
   Yggdrasil authenticate/refresh/join/texture-signature verification. Live
   checks cover custom channels, configured/default padding, status probing and
   every TCP carrier against pinned v26.12.22. Client write-side 50 ms tick
-  batching remains a wire-timing follow-up.
+  batching is implemented.
 - **TURN finalmask** (`infra/conf/transport_finalmask.go`,
   `transport/internet/finalmask/turn`): `servers` (`server` normalized by
   `ParseServer`, `username`, `password`), `timeout` (ms), `lifetime` (s),
@@ -92,7 +92,7 @@ oracle and CI pins now name the new tag and commit.
   Windows CRLF working copy. Full real-Xray live interop gates beyond the
   recorded config-verdict corpora were not completed.
 
-## Upstream v26.12.22 behaviour not fully ported yet
+## Upstream v26.12.22 behaviour ported in this sync
 
 - Strict config validation now matches Xray-core v26.12.22 by default:
   Shadowsocks `settings.servers`, VLESS/VMess `settings.vnext`,
@@ -122,8 +122,8 @@ oracle and CI pins now name the new tag and commit.
   defaults and TCP `proxy-protocol` / XDNS `alphabet` runtime support are
   synchronized.
 - XMC v26.12.22 padding/channel/protocol/Yggdrasil runtime behavior is
-  implemented; client 50 ms tick batching is a remaining wire-timing
-  follow-up. TURN finalmask parsing and the client UDP runtime are
+  implemented, including the client 50 ms tick batching. TURN finalmask
+  parsing and the client UDP runtime are
   implemented and checked against pinned config verdicts, an independent
   Pion TURN server and a normalized wire-trace comparison with pinned
   Xray-core's own TURN client; pinned Xray-core has no TURN server mask for
@@ -134,7 +134,7 @@ oracle and CI pins now name the new tag and commit.
   are covered. XHTTP `h2Params` runtime is implemented with Chromium
   HTTP/2 defaults, Go JSON dial-time decoding, SETTINGS/window/timeout/strict
   concurrency and independent download settings; Chromium's arrival-time
-  connection-credit hold/refund remains a documented flow-control nuance.
+  connection-credit hold/refund is implemented in the vendored `h2` fork.
   XDNS `alphabet`, proxy-protocol TCP headers, decimal bandwidth
   units, TUN `guid` validation and `scMaxEachPostBytes` range checks are
   applied.

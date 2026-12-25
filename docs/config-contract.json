@@ -858,7 +858,7 @@
         "quicConfig"
       ],
       "id": "XDNS_RESOLVER",
-      "notes": "addrs are udp:// (the default) or tcp:// with an IP address and an optional port, 53 by default. DNS over TCP sends each message after its two-byte length, which Xray-core's client fails to write. Names, https:// resolvers and their tlsConfig and quicConfig are not supported yet. worker is read and, as in Xray-core, only DNS over HTTPS would use it."
+      "notes": "addrs are udp:// (the default) or tcp:// addresses (an IP or a name, port 53 by default), or https:// URLs for DNS over HTTPS. worker is the DoH worker count (0 reads 32; below 1 fails the DoH dial). tlsConfig is tlsSettings' fields for a DoH resolver; absent fails the DoH dial with empty tls config. quicConfig overrides the DoH QUIC parameters when alpn is exactly [\"h3\"] (brutal is refused)."
     },
     {
       "context": "streamSettings.finalmask.udp[].settings (realm)",
@@ -880,7 +880,7 @@
         "lifetime"
       ],
       "id": "REALM_PORT_MAPPING",
-      "notes": "Read as Xray-core reads it, enabled a boolean and timeout and lifetime 64-bit integers of seconds, but not acted on yet: no UPnP or NAT-PMP mapping is made, as when Xray-core finds no gateway."
+      "notes": "enabled requests a UDP mapping on the local gateway through UPnP or NAT-PMP; timeout (default 10 seconds) bounds discovery and each request, lifetime (default 600 seconds) is the lease and renews every half lifetime. Negative values fail mapper init while dialing continues without a mapping."
     },
     {
       "context": "streamSettings.finalmask.udp[].settings (xicmp)",

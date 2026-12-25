@@ -180,9 +180,10 @@ impl CarrierSession {
         &mut self,
         config: &HysteriaCarrierConfig,
         protector: Option<Arc<dyn crate::SocketProtector>>,
+        env: Option<&crate::xdns::XdnsEnv>,
     ) -> io::Result<()> {
         if let (Some(xdns), None) = (&config.xdns, &self.xdns) {
-            let client = crate::xdns::XdnsClient::connect(xdns, protector)
+            let client = crate::xdns::XdnsClient::connect_with_env(xdns, env, protector)
                 .await
                 .map_err(io::Error::other)?;
             self.xdns = Some(Arc::new(client));
@@ -1354,6 +1355,7 @@ mod tests {
             }],
             tls: None,
             family: crate::realm::RealmFamily::Dual,
+            port_mapping: None,
         }));
         assert!(config.validate().is_err(), "realm");
         config.realm = None;
@@ -1400,6 +1402,7 @@ mod tests {
             }],
             tls: None,
             family: crate::realm::RealmFamily::Dual,
+            port_mapping: None,
         });
         let mut config = HysteriaCarrierConfig {
             realm: Some(realm.clone()),
@@ -2017,6 +2020,7 @@ mod tests {
             }],
             tls: None,
             family: crate::realm::RealmFamily::Dual,
+            port_mapping: None,
         }));
         assert!(config.validate().is_err(), "realm");
         config.realm = None;

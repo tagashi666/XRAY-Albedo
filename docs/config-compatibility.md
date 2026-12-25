@@ -3047,10 +3047,15 @@ its queries to recursive resolvers:
   (28), TXT when empty. `edns0` is 0 or 512 to 4096, the UDP size an OPT
   record advertises. Sizes and types keep their low 16 bits, as Go converts
   them.
-- `resolvers`: `udp://` (the default) or `tcp://` with an IP address and an
-  optional port, 53 by default. The client picks the next resolver that has
-  sent fewer queries since it last answered, as Xray-core does. `worker` is
-  read and only DNS over HTTPS would use it.
+- `resolvers`: `udp://` (the default) or `tcp://` with an IP address or a
+  resolver name and an optional port, 53 by default, or an `https://` URL
+  for DNS over HTTPS. Names are resolved at dial. The client picks the next
+  resolver that has sent fewer queries since it last answered, as
+  Xray-core does. `worker` (default 32; below 1 fails the DoH dial) is the
+  number of concurrent DoH POSTs. `tlsConfig` takes `tlsSettings`' fields and
+  is required by the DoH dial; `quicConfig` takes `quicParams`' fields for
+  DoH when `tlsConfig.alpn` is exactly `["h3"]` (`congestion: "brutal"` is
+  refused as in Xray-core).
 - `extraPoll`: 0 to 3 polls after each packet and each poll.
 
 Every datagram goes out in base32 in the names of queries: the client's
@@ -3066,12 +3071,15 @@ client opens its own sockets to the resolvers, and Xray-core dials the masks
 listed after it for nothing. The
 masks listed before it work inside it. It cannot run with udphop, nor with
 sudoku on QUIC carriers, whose datagrams exceed the 4096 bytes one xdns
-packet takes. Not supported yet: resolver names, DNS over HTTPS and its
-`tlsConfig` and `quicConfig`. DNS over TCP sends each message after its
-two-byte length; Xray-core's client fails to write the length, so its TCP
-resolvers reach no real resolver. `scripts/check-xdns-interop.sh` compares
-the encoding with Xray-core's own code and runs each carrier against its
-server.
+packet takes. DNS over HTTPS sends each query as a POST of
+`application/dns-message` (no user agent) up to 4096 response bytes over
+HTTP/2, HTTP/1.1 when that is the ALPN pick, or HTTP/3 for exact
+`alpn: ["h3"]`; a 429 `Retry-After` (seconds or HTTP-date) holds the
+worker's cooldown, and `worker` tasks share one queue. DNS over TCP sends
+each message after its two-byte length; Xray-core's client fails to write
+the length, so its TCP resolvers reach no real resolver.
+`scripts/check-xdns-interop.sh` compares the encoding with Xray-core's own
+code and runs each carrier against its server.
 
 ### MASQUE
 
@@ -3512,9 +3520,13 @@ The rendezvous carries no traffic.
   rendezvous is spoken over HTTP/1.1.
 - `ipMode`: `dual` (the default, a dual-stack socket), `v4` or `v6`,
   case-insensitive. Xray-core reads any other value as `dual`.
-- `portMapping`: `enabled`, `timeout` and `lifetime` (seconds) are read as
-  Xray-core reads them, but no UPnP or NAT-PMP mapping is made yet, as when
-  Xray-core finds no gateway, so the gateway's address is never offered.
+- `portMapping`: `enabled` requests a UDP mapping on the local gateway
+  through UPnP IGD (SSDP and SOAP) or NAT-PMP; `timeout` (seconds, default
+  10) bounds discovery and each request, and `lifetime` (seconds, default
+  600) is the lease, renewed every half lifetime. The gateway's external
+  address is offered to the rendezvous as an additional public address.
+  Negative values fail mapper init, and dialing continues without a
+  mapping, as when Xray-core finds no gateway.
 
 An attempt sends Binding requests to the STUN servers over the carrier's
 socket, then `POST /v1/{name}/connect` to the rendezvous with the addresses

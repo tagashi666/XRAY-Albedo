@@ -252,7 +252,7 @@ pub async fn connect(
                 "no mKCP server address",
             ))
         })?;
-        let client = crate::xdns::XdnsClient::connect(xdns, protector)
+        let client = crate::xdns::XdnsClient::connect_with_env(xdns, realm, protector)
             .await
             .map_err(|error| TransportError::Kcp(io::Error::other(error)))?;
         return Ok(KcpStream::start(

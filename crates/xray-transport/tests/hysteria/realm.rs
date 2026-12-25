@@ -35,6 +35,7 @@ fn realm(rendezvous: &Rendezvous, name: &str, stun: std::net::SocketAddr) -> Arc
         }],
         tls: None,
         family: RealmFamily::Dual,
+        port_mapping: None,
     })
 }
 

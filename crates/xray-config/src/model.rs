@@ -2220,8 +2220,8 @@ pub struct UdpSudoku {
     pub before_header_custom: bool,
 }
 
-/// The `xdns` mask, as Xray-core v26.10.31's `XDNS.Build` reads it: one
-/// domain per name, with the defaults filled in.
+/// `xdns` mask, as Xray-core v26.10.31's `XDNS.Build` reads it, with
+/// Xray-core v26.12.22's resolver names and DNS over HTTPS resolvers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct XdnsMask {
     pub domains: Vec<XdnsDomain>,
@@ -2248,17 +2248,23 @@ pub struct XdnsDomain {
     pub alphabet: String,
 }
 
-/// A resolver the client sends its queries to.
+/// A resolver the client sends its queries to, as Go's `ResolverProto`:
+/// `address` is `host:port` for `udp`/`tcp` (port 53 when absent) or the
+/// normalized URL for `https`, and `worker` is 32 when the config gives 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XdnsResolver {
     pub protocol: XdnsProtocol,
-    pub address: std::net::SocketAddr,
+    pub address: String,
+    pub worker: i32,
+    pub tls: Option<TlsSettings>,
+    pub quic: Option<QuicParamsSettings>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XdnsProtocol {
     Udp,
     Tcp,
+    Https,
 }
 
 /// The `turn` mask, as Xray-core v26.12.22's `Turn.Build` reads it: every
@@ -2344,7 +2350,7 @@ pub struct RealmMask {
     /// `tlsConfig`, for an HTTPS rendezvous.
     pub tls: Option<TlsSettings>,
     pub ip_mode: RealmIpMode,
-    /// `portMapping`, which xray-rust reads but does not act on yet.
+    /// `portMapping`, applied through UPnP or NAT-PMP.
     pub port_mapping: Option<RealmPortMapping>,
 }
 
