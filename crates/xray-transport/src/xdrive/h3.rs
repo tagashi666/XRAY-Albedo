@@ -11,7 +11,10 @@ use std::task::{ready, Context, Poll};
 
 use bytes::{Buf, Bytes};
 
-use super::client::{read_body, ChunkedBody, Prepared, Progress, ServiceError, ServiceResponse};
+use super::client::{
+    read_body, read_body_partial, read_body_stream, ChunkedBody, Prepared, Progress, ServiceError,
+    ServiceResponse, ServiceResponseHead,
+};
 use super::h2::build_request;
 use crate::stream::xhttp::H3Client;
 
@@ -20,10 +23,21 @@ const PROGRESS_CHUNK: usize = 16 << 10;
 
 /// One exchange on `client`: the request, its body, and the answer read
 /// up to the request's limit and one byte past it.
+#[allow(dead_code)]
 pub(crate) async fn send(
     client: &H3Client,
     prepared: &Prepared<'_>,
     progress: &Progress,
+) -> Result<ServiceResponse, ServiceError> {
+    send_with_sink(client, prepared, progress, None, &mut None).await
+}
+
+pub(crate) async fn send_with_sink(
+    client: &H3Client,
+    prepared: &Prepared<'_>,
+    progress: &Progress,
+    sink: Option<&tokio::sync::mpsc::Sender<Bytes>>,
+    head: &mut Option<tokio::sync::oneshot::Sender<ServiceResponseHead>>,
 ) -> Result<ServiceResponse, ServiceError> {
     let failed = |error: h3::error::StreamError| ServiceError::Network(format!("http3: {error}"));
     let request = build_request(prepared)?;
@@ -47,6 +61,10 @@ pub(crate) async fn send(
     };
     let retry_after = header(http::header::RETRY_AFTER);
     let location = header(http::header::LOCATION);
+    let date = header(http::header::DATE);
+    let content_range = header(http::header::CONTENT_RANGE);
+    let content_length =
+        header(http::header::CONTENT_LENGTH).and_then(|value| value.trim().parse::<u64>().ok());
     let gzip = prepared.gzip
         && response
             .headers()
@@ -64,7 +82,31 @@ pub(crate) async fn send(
             Err(error) => Some(Err(io::Error::other(format!("http3: {error}")))),
         })
     });
-    let body = read_body(chunks, gzip, limit).await?;
+    let media = prepared.request.url.target.contains("alt=media");
+    let streaming = sink.is_some() && matches!(response.status().as_u16(), 200 | 206);
+    if streaming {
+        if let Some(tx) = Option::take(head) {
+            let _ = tx.send(ServiceResponseHead {
+                status: response.status().as_u16(),
+                retry_after: retry_after.clone(),
+                location: location.clone(),
+                date: date.clone(),
+                content_range: content_range.clone(),
+                content_length,
+            });
+        }
+    }
+    let (body, truncated) = if let Some(sink) = sink.filter(|_| streaming) {
+        let _ = media;
+        (
+            Vec::new(),
+            read_body_stream(chunks, gzip, limit, sink).await,
+        )
+    } else if media {
+        read_body_partial(chunks, gzip, limit).await
+    } else {
+        (read_body(chunks, gzip, limit).await?, false)
+    };
     // A body read only up to the limit is cancelled, as quic-go's client
     // cancels one whose body was closed early.
     if body.len() >= limit {
@@ -74,6 +116,10 @@ pub(crate) async fn send(
         status: response.status().as_u16(),
         retry_after,
         location,
+        date,
         body: Bytes::from(body),
+        content_range,
+        content_length,
+        truncated,
     })
 }

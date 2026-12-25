@@ -424,10 +424,6 @@ fn malformed_pools_fail_as_xray_core_fails_them() {
             json!({"ipPool": "198.18.0.0/24", "poolSize": 1000}),
             "$.fakeDns.poolSize",
         ),
-        (
-            json!({"ipPool": "198.18.0.0/15", "lruSize": 10}),
-            "$.fakeDns.lruSize",
-        ),
         (json!([{"ipPool": "198.18.0.0/15"}, 7]), "$.fakeDns[1]"),
     ] {
         let raw = profile(json!({"fakeDns": fake_dns, "dns": {"servers": ["fakedns"]}}));
@@ -441,7 +437,7 @@ fn malformed_pools_fail_as_xray_core_fails_them() {
     }));
     assert_eq!(error_paths(&raw), ["$.fakedns"]);
 
-    // A fakedns entry is checked as an object server is.
+    // Unknown object keys are ignored as Go's decoder ignores them.
     let raw = profile(json!({"dns": {"servers": [{"address": "fakedns", "pool": "x"}]}}));
-    assert_eq!(error_paths(&raw), ["$.dns.servers[0].pool"]);
+    assert!(parse_xray_json_legacy(&raw.to_string()).is_ok());
 }

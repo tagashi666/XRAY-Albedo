@@ -54,6 +54,9 @@ pub struct HysteriaCarrierConfig {
     /// The `xicmp` mask, the outermost: the datagrams go out in ICMP echo
     /// requests, never in UDP.
     pub xicmp: Option<Arc<crate::xicmp::XicmpConfig>>,
+    /// The `turn` mask, the outermost: every datagram rides a TURN
+    /// allocation shared by connections using this config.
+    pub turn: Option<Arc<crate::turn::TurnConfig>>,
 }
 
 /// A `salamander` UDP mask outside Hysteria, which keeps its own in
@@ -108,6 +111,7 @@ impl fmt::Debug for HysteriaCarrierConfig {
             .field("xdns", &self.xdns.is_some())
             .field("realm", &self.realm.is_some())
             .field("xicmp", &self.xicmp.is_some())
+            .field("turn", &self.turn.is_some())
             .finish()
     }
 }
@@ -133,6 +137,9 @@ pub(crate) struct CarrierSession {
     /// The xicmp client, whose id the server knows the connection by, as
     /// the xdns client's.
     pub(crate) xicmp: Option<Arc<crate::xicmp::XicmpClient>>,
+    /// The TURN socket carrying every datagram when the config has a turn
+    /// mask.
+    pub(crate) turn: Option<Arc<dyn AsyncUdpSocket>>,
 }
 
 impl fmt::Debug for CarrierSession {
@@ -142,6 +149,7 @@ impl fmt::Debug for CarrierSession {
             .field("header", &self.header.is_some())
             .field("xdns", &self.xdns.is_some())
             .field("xicmp", &self.xicmp.is_some())
+            .field("turn", &self.turn.is_some())
             .finish()
     }
 }
@@ -162,6 +170,7 @@ impl CarrierSession {
                 .transpose()?,
             xdns: None,
             xicmp: None,
+            turn: None,
         })
     }
 
@@ -177,6 +186,22 @@ impl CarrierSession {
                 .await
                 .map_err(io::Error::other)?;
             self.xdns = Some(Arc::new(client));
+        }
+        Ok(())
+    }
+
+    /// Opens the TURN socket `config` asks for, to `peer`, unless there is
+    /// one.
+    pub(crate) async fn open_turn(
+        &mut self,
+        config: &HysteriaCarrierConfig,
+        peer: SocketAddr,
+        protector: Option<Arc<dyn crate::SocketProtector>>,
+    ) -> io::Result<()> {
+        if let (Some(turn), None) = (&config.turn, &self.turn) {
+            let conn = crate::turn::connect(turn, peer, protector).await?;
+            let socket: Arc<dyn AsyncUdpSocket> = crate::turn::TurnUdpSocket::new(conn);
+            self.turn = Some(socket);
         }
         Ok(())
     }
@@ -238,6 +263,16 @@ impl HysteriaCarrierConfig {
             // while replies come without one; sudoku's datagrams exceed what
             // an echo carries.
             return Err(HysteriaError::Configuration);
+        }
+        if let Some(turn) = &self.turn {
+            turn.validate().map_err(|_| HysteriaError::Configuration)?;
+            if self.udp_hop.is_active()
+                || self.xdns.is_some()
+                || self.realm.is_some()
+                || self.xicmp.is_some()
+            {
+                return Err(HysteriaError::Configuration);
+            }
         }
         if let Some(realm) = &self.realm {
             // Its socket goes to the punched peer, never hops, and is no
@@ -305,6 +340,7 @@ impl HysteriaCarrierConfig {
             || self.xdns.is_some()
             || self.realm.is_some()
             || self.xicmp.is_some()
+            || self.turn.is_some()
     }
 
     /// What the masks add to every QUIC datagram: Salamander's salt and a
@@ -509,6 +545,12 @@ pub(crate) fn tunnel(
     session: &CarrierSession,
     wire_peer: SocketAddr,
 ) -> io::Result<Option<Arc<dyn AsyncUdpSocket>>> {
+    if config.turn.is_some() {
+        let socket = session.turn.clone().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "the turn socket is not open")
+        })?;
+        return Ok(Some(socket));
+    }
     if config.xicmp.is_some() {
         let client = session.xicmp.clone().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "the xicmp client is not open")
@@ -1931,5 +1973,61 @@ mod tests {
             &bufs[0][..meta[0].len],
             [[b'c'; 35].as_slice(), b"d"].concat()
         );
+    }
+
+    #[test]
+    fn turn_runs_without_other_external_drivers() {
+        let turn = Arc::new(crate::turn::TurnConfig {
+            servers: vec![crate::turn::TurnServer {
+                server: "127.0.0.1:3478".into(),
+                username: "u".into(),
+                password: Zeroizing::new("p".into()),
+            }],
+            timeout_ms: 1000,
+            lifetime_secs: 60,
+            idle_secs: 10,
+            no_channel_bind: false,
+            socket_options: None,
+            network_changes: None,
+        });
+        let mut config = HysteriaCarrierConfig {
+            turn: Some(turn),
+            ..Default::default()
+        };
+        assert!(config.enabled());
+        config.validate().unwrap();
+        config.udp_hop.local = true;
+        config.udp_hop.ports = vec![443];
+        assert!(config.validate().is_err(), "udphop");
+        config.udp_hop = Default::default();
+        config.xdns = Some(Arc::new(crate::xdns::XdnsConfig::default()));
+        assert!(config.validate().is_err(), "xdns");
+        config.xdns = None;
+        config.realm = Some(Arc::new(crate::realm::RealmConfig {
+            scheme: crate::realm::RealmScheme::Http,
+            host: "127.0.0.1".into(),
+            port_text: "80".into(),
+            port: 80,
+            token: Arc::new(Zeroizing::new("t".into())),
+            id: "x".into(),
+            stun_servers: vec![crate::realm::RealmStunServer {
+                host: "127.0.0.1".into(),
+                port_text: "3478".into(),
+                port: 3478,
+            }],
+            tls: None,
+            family: crate::realm::RealmFamily::Dual,
+        }));
+        assert!(config.validate().is_err(), "realm");
+        config.realm = None;
+        config.xicmp = Some(Arc::new(crate::xicmp::XicmpConfig::default()));
+        assert!(config.validate().is_err(), "xicmp");
+        config.xicmp = None;
+        config.validate().unwrap();
+        // The session must open the turn socket before wrapping the carrier.
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let session = CarrierSession::new(&config).unwrap();
+        assert!(wrap(socket, peer, peer, &config, &session).is_err());
     }
 }

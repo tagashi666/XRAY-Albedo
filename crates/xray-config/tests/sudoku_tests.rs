@@ -75,7 +75,6 @@ fn unknown_modes_tables_and_fields_are_refused() {
         ),
         (json!({"customTables":"xppvvvvx"}), "array of strings"),
         (json!({"paddingMin":-1}), "fit in u32"),
-        (json!({"seed":"x"}), "unsupported field `seed`"),
     ] {
         let errors = errors(&tcp(json!([{"type":"sudoku","settings":settings}])));
         assert!(

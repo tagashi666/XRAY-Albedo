@@ -29,16 +29,14 @@ use super::read_gate::{self, ConnectionStreams, FrameCounter, ReadGate, StreamUn
 use crate::stream::h2_bdp::{BdpEstimator, BdpPings, BdpSampler};
 use crate::{BoxedTransportStream, MemoryClass};
 
-use super::config::{
-    h2_stream_receive_window, XhttpConfig, XhttpConfigError, DEFAULT_H2_STREAM_RECEIVE_WINDOW,
-    H2_CONNECTION_RECEIVE_WINDOW,
-};
+use super::config::{h2_stream_receive_window, XhttpConfig, XhttpConfigError};
+use super::h2_params::{H2ClientParams, CHROMIUM_MAX_HEADER_LIST_SIZE, CHROMIUM_READ_FRAME_SIZE};
 
 /// Matches x/net/http2's default stream receive credit. The HTTP/2 default
 /// (65,535 bytes) limits a download to about 4.6 Mbit/s at RTT 113 ms even
 /// when the connection window is larger (issue #28). Credit is replenished
 /// only as the caller reads; this does not eagerly allocate a 4 MiB buffer.
-const STREAM_WINDOW_SIZE: u32 = DEFAULT_H2_STREAM_RECEIVE_WINDOW;
+const STREAM_WINDOW_SIZE: u32 = 4 << 20;
 
 /// Aggregate unread DATA credit remains bounded at 16 MiB per connection.
 /// At the 4 MiB default, three full unread responses leave a complete stream
@@ -46,7 +44,7 @@ const STREAM_WINDOW_SIZE: u32 = DEFAULT_H2_STREAM_RECEIVE_WINDOW;
 /// this is not an RSS bound (TLS, framing and application buffers add to it).
 /// A constrained host's gated connections keep it on top of what their
 /// streams hold and withhold (see `read_gate`).
-const CONNECTION_WINDOW_SIZE: u32 = H2_CONNECTION_RECEIVE_WINDOW;
+const CONNECTION_WINDOW_SIZE: u32 = 16 << 20;
 
 /// Stream credit goes back once a sixteenth of the opening window has been
 /// read, so the sender keeps at least 15/16 of it. h2 alone waits for half the
@@ -163,19 +161,13 @@ impl H2ReceiveWindow {
 const INITIAL_MAX_SEND_STREAMS: usize = 100;
 
 /// x/net/http2's `defaultMaxReadFrameSize`, which Xray's `http2.Transport`
-/// (no `MaxReadFrameSize` set, `transport/internet/splithttp/dialer.go`)
-/// advertises as `SETTINGS_MAX_FRAME_SIZE`.
-const GO_MAX_READ_FRAME_SIZE: u32 = 1 << 20;
-
-/// x/net/http2's `Transport.maxHeaderListSize` default (10 MiB), advertised as
-/// `SETTINGS_MAX_HEADER_LIST_SIZE`.
+/// advertises as `SETTINGS_MAX_FRAME_SIZE` for HTTP/2 CONNECT tunnels.
+const GO_MAX_FRAME_SIZE: u32 = 1 << 20;
 const GO_MAX_HEADER_LIST_SIZE: u32 = 10 << 20;
+const CHROMIUM_MAX_HEADER_LIST_SIZE_WIRE: u32 = CHROMIUM_MAX_HEADER_LIST_SIZE;
 
 /// Bounds the copy made by one [`AsyncWrite::poll_write`] call.
 const MAX_UPLOAD_DATA_BYTES: usize = 16 * 1024;
-
-/// x/net/http2's default `Transport.PingTimeout`.
-const PING_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// HTTP/2 connection, request, and response failures.
 #[derive(Debug, Error)]
@@ -412,6 +404,17 @@ pub async fn connect_h2_with_keepalive(
     connect_h2_with_receive_window(io, read_idle, STREAM_WINDOW_SIZE).await
 }
 
+/// Opens H2 with an explicit effective `h2Params` configuration.
+pub async fn connect_h2_with_options(
+    io: BoxedTransportStream,
+    read_idle: Option<Duration>,
+    window: H2ReceiveWindow,
+    connection_window: u32,
+    params: &H2ClientParams,
+) -> Result<H2Client, H2Error> {
+    connect_h2_with_policy(io, read_idle, window, connection_window, params, None).await
+}
+
 /// Opens H2 with fixed per-stream receive credit and optional keepalive.
 /// Invalid windows fail before any handshake; connection credit stays 16 MiB.
 pub async fn connect_h2_with_receive_window(
@@ -436,13 +439,50 @@ pub async fn connect_h2_with_window(
     connect_h2_with_gate(io, read_idle, window, gate).await
 }
 
+/// Opens H2 with Xray's Go HTTP/2 client SETTINGS for HTTP/2 CONNECT
+/// tunnels: no header table entry, 1 MiB max frame, 10 MiB max header list.
+pub(crate) async fn connect_h2_with_go_defaults(
+    io: BoxedTransportStream,
+    read_idle: Option<Duration>,
+    window: H2ReceiveWindow,
+) -> Result<H2Client, H2Error> {
+    let gate = matches!(window, H2ReceiveWindow::Adaptive { .. }).then(ReadGate::constrained);
+    let connection_window = window.connection();
+    let params = H2ClientParams {
+        max_decoder_header_table_size: 0,
+        max_read_frame_size: GO_MAX_FRAME_SIZE,
+        ..H2ClientParams::default()
+    };
+    connect_h2_with_policy(io, read_idle, window, connection_window, &params, gate).await
+}
+
 /// [`connect_h2_with_window`] whose reads pause while the connections
 /// sharing `gate` hold its limit of response DATA unread. With an adaptive
 /// window its streams' windows follow their readers.
 pub async fn connect_h2_with_gate(
+    io: BoxedTransportStream,
+    read_idle: Option<Duration>,
+    window: H2ReceiveWindow,
+    gate: Option<Arc<ReadGate>>,
+) -> Result<H2Client, H2Error> {
+    let connection_window = window.connection();
+    connect_h2_with_policy(
+        io,
+        read_idle,
+        window,
+        connection_window,
+        &H2ClientParams::default(),
+        gate,
+    )
+    .await
+}
+
+async fn connect_h2_with_policy(
     mut io: BoxedTransportStream,
     read_idle: Option<Duration>,
     window: H2ReceiveWindow,
+    connection_window: u32,
+    params: &H2ClientParams,
     gate: Option<Arc<ReadGate>>,
 ) -> Result<H2Client, H2Error> {
     // XHTTP cannot use Vision direct mode, so retaining TLS record boundaries
@@ -453,12 +493,11 @@ pub async fn connect_h2_with_gate(
     // A gated adaptive window's streams regulate their own windows (see
     // `read_gate`).
     let streams = gate.map(|gate| match window {
-        H2ReceiveWindow::Adaptive { connection, .. } => {
-            ConnectionStreams::with_stream_windows(gate, connection as usize, window.max())
+        H2ReceiveWindow::Adaptive { .. } => {
+            ConnectionStreams::with_stream_windows(gate, connection_window as usize, window.max())
         }
         H2ReceiveWindow::Fixed(_) => ConnectionStreams::new(gate),
     });
-    let connection_window = window.connection();
     // Regulated streams open with the protocol's window and are granted
     // more one by one (see `read_gate`); nothing is left for SETTINGS or the
     // BDP estimator to set.
@@ -468,7 +507,12 @@ pub async fn connect_h2_with_gate(
     } else {
         window.initial()
     };
-    let (io, last_read) = WatchedIo::new(io, read_idle.is_some(), streams.clone());
+    let (io, last_read) = WatchedIo::new(
+        io,
+        read_idle.is_some(),
+        streams.clone(),
+        params.write_byte_timeout,
+    );
     let windows = streams
         .as_ref()
         .filter(|streams| streams.regulates())
@@ -477,15 +521,30 @@ pub async fn connect_h2_with_gate(
     // `Transport.newClientConn` writes, in the same order: ENABLE_PUSH=0,
     // INITIAL_WINDOW_SIZE, MAX_FRAME_SIZE, MAX_HEADER_LIST_SIZE. h2 encodes
     // set values in identifier order, which is Go's order here.
+    let go_defaults = params.max_decoder_header_table_size == 0;
     let mut builder = client::Builder::new();
     builder
         .enable_push(false)
-        .max_frame_size(GO_MAX_READ_FRAME_SIZE)
-        .max_header_list_size(GO_MAX_HEADER_LIST_SIZE)
+        .max_header_list_size(if go_defaults {
+            GO_MAX_HEADER_LIST_SIZE
+        } else {
+            CHROMIUM_MAX_HEADER_LIST_SIZE_WIRE
+        })
         .initial_window_size(stream_window)
         .initial_connection_window_size(connection_window)
+        .send_header_table_size_limit(params.max_encoder_header_table_size)
         .stream_window_update_threshold(window.update_threshold())
         .initial_max_send_streams(INITIAL_MAX_SEND_STREAMS);
+    if !go_defaults {
+        builder.header_table_size(params.max_decoder_header_table_size);
+    }
+    if params.max_read_frame_size != CHROMIUM_READ_FRAME_SIZE {
+        builder.max_frame_size(params.max_read_frame_size);
+    }
+    if params.refund_on_arrival {
+        let hold = connection_window / 2 - connection_window / 64;
+        builder.refund_on_arrival(hold);
+    }
     let (send_request, mut connection) = builder
         .handshake::<_, Bytes>(io)
         .await
@@ -502,6 +561,7 @@ pub async fn connect_h2_with_gate(
             ping_pong,
             read_idle,
             last_read,
+            ping_timeout: params.ping_timeout,
         },
     );
     let bdp = match window {
@@ -608,6 +668,8 @@ struct WatchedIo {
     /// The streams whose DATA counts against the read gate, and the frame
     /// counter that follows the reads.
     gate: Option<(Arc<ConnectionStreams>, FrameCounter)>,
+    write_timeout: Option<Duration>,
+    write_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl WatchedIo {
@@ -615,6 +677,7 @@ impl WatchedIo {
         io: BoxedTransportStream,
         enabled: bool,
         streams: Option<Arc<ConnectionStreams>>,
+        write_timeout: Option<Duration>,
     ) -> (Self, Option<Arc<LastRead>>) {
         let last_read = enabled.then(|| Arc::new(LastRead::new()));
         (
@@ -622,9 +685,27 @@ impl WatchedIo {
                 io,
                 last_read: last_read.clone(),
                 gate: streams.map(|streams| (streams, FrameCounter::default())),
+                write_timeout,
+                write_deadline: None,
             },
             last_read,
         )
+    }
+
+    fn poll_write_deadline(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let Some(timeout) = self.write_timeout else {
+            return Poll::Pending;
+        };
+        let deadline = self
+            .write_deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+        match deadline.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP/2 write byte timeout",
+            ))),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
@@ -683,15 +764,39 @@ impl AsyncWrite for WatchedIo {
         cx: &mut Context<'_>,
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, input)
+        match Pin::new(&mut self.io).poll_write(cx, input) {
+            Poll::Ready(result) => {
+                self.write_deadline = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => self.poll_write_deadline(cx),
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
+        match Pin::new(&mut self.io).poll_flush(cx) {
+            Poll::Ready(result) => {
+                self.write_deadline = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => match self.poll_write_deadline(cx) {
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                _ => Poll::Pending,
+            },
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
+        match Pin::new(&mut self.io).poll_shutdown(cx) {
+            Poll::Ready(result) => {
+                self.write_deadline = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => match self.poll_write_deadline(cx) {
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                _ => Poll::Pending,
+            },
+        }
     }
 
     fn poll_write_vectored(
@@ -711,6 +816,7 @@ struct H2Keepalive {
     ping_pong: Arc<tokio::sync::Mutex<PingPong>>,
     read_idle: Duration,
     last_read: Arc<LastRead>,
+    ping_timeout: Duration,
 }
 
 impl H2Keepalive {
@@ -725,7 +831,7 @@ impl H2Keepalive {
                 continue;
             }
 
-            let pong = tokio::time::timeout(PING_TIMEOUT, async {
+            let pong = tokio::time::timeout(self.ping_timeout, async {
                 self.ping_pong.lock().await.ping(Ping::opaque()).await
             });
             if !matches!(pong.await, Ok(Ok(_))) {
@@ -1495,10 +1601,10 @@ mod tests {
     }
 
     #[test]
-    fn a_standard_host_keeps_gos_fixed_window() {
+    fn a_standard_host_keeps_chromiums_fixed_window() {
         assert_eq!(
             H2ReceiveWindow::for_config(&config(None), MemoryClass::Standard),
-            H2ReceiveWindow::Fixed(4 << 20)
+            H2ReceiveWindow::Fixed(6 << 20)
         );
     }
 
@@ -1506,15 +1612,22 @@ mod tests {
     fn a_constrained_host_opens_smaller_and_grows_to_the_default() {
         let default = H2ReceiveWindow::Adaptive {
             initial: 1 << 20,
-            max: 4 << 20,
+            max: 6 << 20,
             connection: 16 << 20,
         };
         assert_eq!(
             H2ReceiveWindow::for_config(&config(None), MemoryClass::Constrained),
             default
         );
-        assert_eq!(H2ReceiveWindow::for_host(MemoryClass::Constrained), default);
-        assert_eq!(H2ReceiveWindow::Fixed(4 << 20).connection(), 16 << 20);
+        assert_eq!(
+            H2ReceiveWindow::for_host(MemoryClass::Constrained),
+            H2ReceiveWindow::Adaptive {
+                initial: 1 << 20,
+                max: 4 << 20,
+                connection: 16 << 20,
+            }
+        );
+        assert_eq!(H2ReceiveWindow::Fixed(6 << 20).connection(), 16 << 20);
     }
 
     #[test]
@@ -1528,5 +1641,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn write_byte_timeout_closes_a_stalled_handshake() {
+        let params = H2ClientParams {
+            write_byte_timeout: Some(Duration::from_millis(30)),
+            ..H2ClientParams::default()
+        };
+        // The peer never reads, so the duplex pipe fills and the preface
+        // write stays pending until the configured byte timeout fires.
+        let (client, _server) = tokio::io::duplex(1);
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_h2_with_options(
+                Box::new(client),
+                None,
+                H2ReceiveWindow::Fixed(4 << 20),
+                15 << 20,
+                &params,
+            ),
+        )
+        .await
+        .expect("write timeout should settle the handshake");
+        assert!(result.is_err(), "the stalled handshake must fail");
+        assert!(started.elapsed() >= Duration::from_millis(20));
     }
 }

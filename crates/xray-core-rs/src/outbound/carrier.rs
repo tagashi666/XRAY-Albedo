@@ -57,12 +57,33 @@ pub(super) struct StreamCarrier {
 }
 
 impl StreamCarrier {
+    #[cfg(test)]
+    pub(super) fn turn_config(&self) -> Option<&Arc<xray_transport::turn::TurnConfig>> {
+        match &self.transport_layer {
+            TransportLayer::Kcp(kcp) => kcp.turn.as_ref(),
+            TransportLayer::Xhttp(xhttp) => xhttp.h3_quic_config().udp_turn.as_ref(),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
     pub(super) fn new(
         stream: &StreamSettings,
         server: &TargetAddr,
         port: u16,
         unencrypted_payload: bool,
         paths: ServerConfigPaths,
+    ) -> Result<Self, CoreError> {
+        Self::new_with_network_changes(stream, server, port, unencrypted_payload, paths, None)
+    }
+
+    pub(super) fn new_with_network_changes(
+        stream: &StreamSettings,
+        server: &TargetAddr,
+        port: u16,
+        unencrypted_payload: bool,
+        paths: ServerConfigPaths,
+        network_changes: Option<&crate::NetworkChanges>,
     ) -> Result<Self, CoreError> {
         if stream.network != Network::Tcp {
             return Err(CoreError::UnsupportedOutboundNetwork);
@@ -80,7 +101,14 @@ impl StreamCarrier {
             .map(|mask| Arc::new(sudoku_config(mask)));
         let xmc = stream.tcp_xmc.as_ref().map(xmc_config).transpose()?;
         let transport = build_connector(&stream.security, server);
-        let transport_layer = build_transport_layer(stream, server, port, &transport, paths)?;
+        let transport_layer = build_transport_layer_with_network_changes(
+            stream,
+            server,
+            port,
+            &transport,
+            paths,
+            network_changes,
+        )?;
         // Only TCP carriers take TCP masks; a split XHTTP download keeps its
         // own dialer, which does not run the handshake.
         if (header_custom.is_some()
@@ -125,7 +153,7 @@ impl StreamCarrier {
             sudoku,
             xmc,
             transport,
-            download: build_xhttp_download(stream, unencrypted_payload)?,
+            download: build_xhttp_download(stream, unencrypted_payload, network_changes)?,
             happy_eyeballs: happy_eyeballs_config(stream),
             socket_options: socket_options::compile(stream),
             address_port: address_port_strategy(stream),
@@ -411,12 +439,24 @@ pub(super) fn build_connector(
 /// chain, its own view of REALITY, and a fallback that does carry the port.
 /// [`grpc_authority`] has it, and `host_fallback` below is the wrong answer to
 /// it in three separate ways.
+#[allow(dead_code)]
 fn build_transport_layer(
     stream: &StreamSettings,
     server: &TargetAddr,
     port: u16,
     connector: &ConnectorConfig,
     paths: ServerConfigPaths,
+) -> Result<TransportLayer, CoreError> {
+    build_transport_layer_with_network_changes(stream, server, port, connector, paths, None)
+}
+
+fn build_transport_layer_with_network_changes(
+    stream: &StreamSettings,
+    server: &TargetAddr,
+    port: u16,
+    connector: &ConnectorConfig,
+    paths: ServerConfigPaths,
+    network_changes: Option<&crate::NetworkChanges>,
 ) -> Result<TransportLayer, CoreError> {
     check_xicmp_server(stream, server)?;
     let host_fallback = || match connector {
@@ -448,7 +488,11 @@ fn build_transport_layer(
             return Err(CoreError::UnsupportedOutboundNetwork)
         }
         StreamTransport::Xdrive(xdrive) => {
-            TransportLayer::Xdrive(super::xdrive::build_xdrive_transport(xdrive, stream)?)
+            TransportLayer::Xdrive(super::xdrive::build_xdrive_transport_with_network_changes(
+                xdrive,
+                stream,
+                network_changes,
+            )?)
         }
         StreamTransport::WebSocket(websocket) => TransportLayer::WebSocket(WebSocketConfig {
             path: websocket.path.clone(),
@@ -478,17 +522,31 @@ fn build_transport_layer(
             permit_without_stream: grpc.permit_without_stream,
             initial_windows_size: grpc.initial_windows_size,
         })),
-        StreamTransport::Xhttp(xhttp) => {
-            TransportLayer::Xhttp(build_xhttp_transport(xhttp, stream, server)?)
-        }
-        StreamTransport::Kcp(kcp) => TransportLayer::Kcp(Arc::new(kcp_config(kcp, stream)?)),
+        StreamTransport::Xhttp(xhttp) => TransportLayer::Xhttp(build_xhttp_transport(
+            xhttp,
+            stream,
+            server,
+            network_changes,
+        )?),
+        StreamTransport::Kcp(kcp) => TransportLayer::Kcp(Arc::new(
+            kcp_config_with_network_changes(kcp, stream, network_changes)?,
+        )),
     })
 }
 
 /// mKCP's settings and masks, with the stream's noise and custom sequences.
+#[allow(dead_code)]
 fn kcp_config(
     kcp: &xray_config::KcpSettings,
     stream: &StreamSettings,
+) -> Result<xray_transport::kcp::KcpConfig, CoreError> {
+    kcp_config_with_network_changes(kcp, stream, None)
+}
+
+fn kcp_config_with_network_changes(
+    kcp: &xray_config::KcpSettings,
+    stream: &StreamSettings,
+    network_changes: Option<&crate::NetworkChanges>,
 ) -> Result<xray_transport::kcp::KcpConfig, CoreError> {
     use xray_config::{KcpHeader, KcpMask};
     use xray_transport::kcp::{KcpHeader as Header, KcpMask as Mask};
@@ -551,6 +609,9 @@ fn kcp_config(
         xdns: stream.udp_xdns.as_ref().map(xdns_config),
         realm: stream.udp_realm.as_ref().map(realm_config),
         xicmp: stream.udp_xicmp.as_ref().map(xicmp_config),
+        turn: stream.udp_turn.as_ref().map(|turn| {
+            turn_config_with_options(turn, socket_options::compile(stream), network_changes)
+        }),
     })
 }
 
@@ -792,12 +853,44 @@ pub(super) fn xmc_config(
             textures_signature: profile.textures_signature.clone(),
         })
         .collect();
-    xray_transport::xmc::XmcConfig::with_options(
+    let paddings = mask
+        .paddings
+        .iter()
+        .map(|padding| xray_transport::xmc::XmcPadding {
+            length_min: padding.length_min as usize,
+            length_max: padding.length_max as usize,
+            client_sends: padding.direction == 1,
+            delay_min: std::time::Duration::from_millis(padding.delay_min as u64),
+            delay_max: std::time::Duration::from_millis(padding.delay_max as u64),
+        })
+        .collect();
+    let yggdrasil = mask
+        .yggdrasil
+        .as_ref()
+        .map(|auth| xray_transport::xmc::XmcYggdrasil {
+            api: auth.api.clone(),
+            username: auth.username.clone(),
+            password: auth.password.clone(),
+            player: auth.player.clone(),
+            allow: auth
+                .allow
+                .iter()
+                .map(|entry| xray_transport::xmc::XmcYggdrasilAllow {
+                    uuid: entry.uuid,
+                    name: entry.name.clone(),
+                })
+                .collect(),
+        });
+    xray_transport::xmc::XmcConfig::with_configured_options(
         mask.hostname.clone(),
         profiles,
         mask.password.as_str(),
         mask.protocol_version,
         mask.no_padding,
+        mask.data_channel.as_str(),
+        mask.padding_channel.as_str(),
+        paddings,
+        yggdrasil,
     )
     .map(Arc::new)
     .map_err(|_| CoreError::UnsupportedOutboundNetwork)
@@ -920,6 +1013,31 @@ pub(super) fn xicmp_config(
     })
 }
 
+/// The `turn` mask's client settings.
+pub(super) fn turn_config_with_options(
+    turn: &xray_config::TurnMask,
+    socket_options: Option<Arc<xray_transport::SocketOptions>>,
+    network_changes: Option<&crate::NetworkChanges>,
+) -> Arc<xray_transport::turn::TurnConfig> {
+    Arc::new(xray_transport::turn::TurnConfig {
+        servers: turn
+            .servers
+            .iter()
+            .map(|server| xray_transport::turn::TurnServer {
+                server: server.server.clone(),
+                username: server.username.clone(),
+                password: server.password.clone(),
+            })
+            .collect(),
+        timeout_ms: turn.timeout_ms,
+        lifetime_secs: turn.lifetime_secs,
+        idle_secs: turn.idle_secs,
+        no_channel_bind: turn.no_channel_bind,
+        socket_options,
+        network_changes: network_changes.cloned(),
+    })
+}
+
 /// Xray-core's xicmp client sends to its `ips`, else to the outbound's
 /// address, which it never resolves: a name there fails every dial.
 pub(super) fn check_xicmp_server(
@@ -1024,8 +1142,16 @@ pub(super) fn quic_salamander(
 /// The UDP masks of a socket that carries plain datagrams, freedom's flows
 /// and WireGuard's, as Xray-core's `FinalMask.DialUDP` wraps it: `None`
 /// without masks. udphop and realm need a QUIC carrier.
+#[allow(dead_code)]
 pub(crate) fn direct_udp_masks(
     stream: &StreamSettings,
+) -> Result<Option<Arc<xray_transport::hysteria::HysteriaCarrierConfig>>, CoreError> {
+    direct_udp_masks_with_network_changes(stream, None)
+}
+
+pub(crate) fn direct_udp_masks_with_network_changes(
+    stream: &StreamSettings,
+    network_changes: Option<&crate::NetworkChanges>,
 ) -> Result<Option<Arc<xray_transport::hysteria::HysteriaCarrierConfig>>, CoreError> {
     if stream.udp_noise.is_none()
         && stream.udp_header_custom.is_none()
@@ -1033,6 +1159,7 @@ pub(crate) fn direct_udp_masks(
         && stream.udp_xdns.is_none()
         && stream.udp_realm.is_none()
         && stream.udp_xicmp.is_none()
+        && stream.udp_turn.is_none()
         && stream.udp_salamander.is_none()
     {
         return Ok(None);
@@ -1061,6 +1188,9 @@ pub(crate) fn direct_udp_masks(
         sudoku: stream.udp_sudoku.as_ref().map(quic_sudoku),
         xdns: stream.udp_xdns.as_ref().map(xdns_config),
         xicmp: stream.udp_xicmp.as_ref().map(xicmp_config),
+        turn: stream.udp_turn.as_ref().map(|turn| {
+            turn_config_with_options(turn, socket_options::compile(stream), network_changes)
+        }),
         ..Default::default()
     };
     xray_transport::MaskedUdpSocket::validate(&masks)

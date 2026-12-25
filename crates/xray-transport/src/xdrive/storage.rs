@@ -16,13 +16,18 @@ pub(crate) enum StorageError {
     /// `authError`: the storage refused the credentials themselves, which no
     /// retry changes.
     Auth(String),
+    /// A template adapter failure that retries cannot fix (4xx other than
+    /// 408/429, malformed token response, response cap exceeded).
+    Permanent(String),
 }
 
 impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound => f.write_str("object not found"),
-            Self::Failed(message) | Self::Auth(message) => f.write_str(message),
+            Self::Failed(message) | Self::Auth(message) | Self::Permanent(message) => {
+                f.write_str(message)
+            }
         }
     }
 }

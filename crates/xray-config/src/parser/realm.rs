@@ -126,7 +126,7 @@ impl Parser<'_> {
 
     /// A Go `int64` field: absent and null are zero, and only an integer
     /// literal within range decodes, as `encoding/json` decodes one.
-    fn go_int64_at(&mut self, value: &Value, key: &str, path: String) -> Option<i64> {
+    pub(super) fn go_int64_at(&mut self, value: &Value, key: &str, path: String) -> Option<i64> {
         match value.get(key) {
             None | Some(Value::Null) => Some(0),
             Some(raw) => match raw.as_i64() {

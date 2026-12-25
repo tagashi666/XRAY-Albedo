@@ -1,0 +1,385 @@
+{
+ "comment": "TURN finalmask config verdicts against Xray-core v26.12.22. \"xray\" is recorded and rechecked by scripts/check-config-verdicts.py; \"ours\" (when present) records a deliberate parser difference fixed by Xray's client at dial time.",
+ "cases": [
+  {
+   "name": "kcp turn valid",
+   "outbound": {
+    "tag": "proxy",
+    "protocol": "vless",
+    "settings": {
+     "address": "10.0.0.9",
+     "port": 443,
+     "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+     "encryption": "none"
+    },
+    "streamSettings": {
+     "network": "kcp",
+     "finalmask": {
+      "udp": [
+       {
+        "type": "turn",
+        "settings": {
+         "servers": [
+          {
+           "server": "turn.example.com",
+           "username": "u",
+           "password": "p"
+          }
+         ],
+         "timeout": 1500,
+         "lifetime": 120,
+         "idle": 30,
+         "noChannelBind": true
+        }
+       }
+      ]
+     }
+    }
+   },
+   "xray": "ok"
+  },
+  {
+   "name": "xhttp h3 turn valid",
+   "outbound": {
+    "tag": "proxy",
+    "protocol": "vless",
+    "settings": {
+     "address": "10.0.0.9",
+     "port": 443,
+     "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+     "encryption": "none"
+    },
+    "streamSettings": {
+     "network": "xhttp",
+     "security": "tls",
+     "tlsSettings": {
+      "serverName": "example.com",
+      "alpn": [
+       "h3"
+      ]
+     },
+     "xhttpSettings": {
+      "path": "/"
+     },
+     "finalmask": {
+      "udp": [
+       {
+        "type": "turn",
+        "settings": {
+         "servers": [
+          {
+           "server": "turn:1.2.3.4:3478?transport=udp",
+           "username": "u",
+           "password": "p"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    }
+   },
+   "xray": "ok"
+  },
+  {
+   "name": "freedom turn valid",
+   "outbound": {
+    "tag": "direct",
+    "protocol": "freedom",
+    "settings": {},
+    "streamSettings": {
+     "finalmask": {
+      "udp": [
+       {
+        "type": "turn",
+        "settings": {
+         "servers": [
+          {
+           "server": "[::1]:3478",
+           "username": "u",
+           "password": "p"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    }
+   },
+   "xray": "ok"
+  },
+  {
+   "name": "hysteria turn valid",
+   "outbound": {
+    "tag": "proxy",
+    "protocol": "hysteria",
+    "settings": {
+     "version": 2,
+     "address": "127.0.0.1",
+     "port": 443
+    },
+    "streamSettings": {
+     "network": "hysteria",
+     "security": "tls",
+     "tlsSettings": {
+      "serverName": "example.com"
+     },
+     "hysteriaSettings": {
+      "version": 2,
+      "auth": "x"
+     },
+     "finalmask": {
+      "udp": [
+       {
+        "type": "turn",
+        "settings": {
+         "servers": [
+          {
+           "server": "turn.example.com",
+           "username": "u",
+           "password": "p"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    }
+   },
+   "xray": "ok"
+  },
+  {
+   "name": "empty servers",
+   "outbound": {
+    "tag": "proxy",
+    "protocol": "vless",
+    "settings": {
+     "address": "10.0.0.9",
+     "port": 443,
+     "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+     "encryption": "none"
+    },
+    "streamSettings": {
+     "network": "kcp",
+     "finalmask": {
+      "udp": [
+       {
+        "type": "turn",
+        "settings": {
+         "servers": []
+        }
+       }
+      ]
+     }
+    }
+   },
+   "xray": "infra/conf: \"servers\" cannot be empty"
+  },
+  {
+   "name": "missing servers",
+   "outbound": {
+    "tag": "proxy",
+    "protocol": "vless",
+    "settings": {
+     "address": "10.0.0.9",
+     "port": 443,
+     "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+     "encryption": "none"
+    },
+    "streamSettings": {
+     "network": "kcp",
+     "finalmask": {
+      "udp": [
+       {
+        "type": "turn",
+        "settings": {}
+       }
+      ]
+     }
+    }
+   },
+   "xray": "infra/conf: \"servers\" cannot be empty"
+  },
+  {
+   "name": "null server entry",
+   "outbound": {
+    "tag": "proxy",
+    "protocol": "vless",
+    "settings": {
+     "address": "10.0.0.9",
+     "port": 443,
+     "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+     "encryption": "none"
+    },
+    "streamSettings": {
+     "network": "kcp",
+     "finalmask": {
+      "udp": [
+       {
+        "type": "turn",
+        "settings": {
+         "servers": [
+          null
+         ]
+        }
+       }
+      ]
+     }
+    }
+   },
+   "xray": "infra/conf: empty entry in \"servers\""
+  },
+  {
+   "name": "tls server refused",
+   "outbound": {
+    "tag": "proxy",
+    "protocol": "vless",
+    "settings": {
+     "address": "10.0.0.9",
+     "port": 443,
+     "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+     "encryption": "none"
+    },
+    "streamSettings": {
+     "network": "kcp",
+     "finalmask": {
+      "udp": [
+       {
+        "type": "turn",
+        "settings": {
+         "servers": [
+          {
+           "server": "turns:turn.example.com",
+           "username": "u",
+           "password": "p"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    }
+   },
+   "xray": "transport/internet/finalmask/turn: TURN over TLS is not supported"
+  },
+  {
+   "name": "missing password",
+   "outbound": {
+    "tag": "proxy",
+    "protocol": "vless",
+    "settings": {
+     "address": "10.0.0.9",
+     "port": 443,
+     "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+     "encryption": "none"
+    },
+    "streamSettings": {
+     "network": "kcp",
+     "finalmask": {
+      "udp": [
+       {
+        "type": "turn",
+        "settings": {
+         "servers": [
+          {
+           "server": "turn.example.com",
+           "username": "u"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    }
+   },
+   "xray": "infra/conf: \"username\" and \"password\" are required for turn.example.com"
+  },
+  {
+   "name": "turn not last is accepted by xray build",
+   "ours": "error",
+   "outbound": {
+    "tag": "proxy",
+    "protocol": "vless",
+    "settings": {
+     "address": "10.0.0.9",
+     "port": 443,
+     "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+     "encryption": "none"
+    },
+    "streamSettings": {
+     "network": "kcp",
+     "finalmask": {
+      "udp": [
+       {
+        "type": "turn",
+        "settings": {
+         "servers": [
+          {
+           "server": "turn.example.com",
+           "username": "u",
+           "password": "p"
+          }
+         ]
+        }
+       },
+       {
+        "type": "noise",
+        "settings": {
+         "noise": [
+          {
+           "rand": "10-20"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    }
+   },
+   "xray": "ok"
+  },
+  {
+   "name": "turn with realm is accepted by xray build",
+   "ours": "error",
+   "outbound": {
+    "tag": "proxy",
+    "protocol": "vless",
+    "settings": {
+     "address": "10.0.0.9",
+     "port": 443,
+     "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+     "encryption": "none"
+    },
+    "streamSettings": {
+     "network": "kcp",
+     "finalmask": {
+      "udp": [
+       {
+        "type": "realm",
+        "settings": {
+         "url": "realm://t@rendezvous.example/x",
+         "stunServers": [
+          "stun.example.net:3478"
+         ]
+        }
+       },
+       {
+        "type": "turn",
+        "settings": {
+         "servers": [
+          {
+           "server": "turn.example.com",
+           "username": "u",
+           "password": "p"
+          }
+         ]
+        }
+       }
+      ]
+     }
+    }
+   },
+   "xray": "ok"
+  }
+ ]
+}

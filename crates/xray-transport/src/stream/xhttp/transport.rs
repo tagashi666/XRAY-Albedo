@@ -36,7 +36,8 @@ use xray_routing::Target;
 use super::super::http_headers::HeaderMap as XhttpHeaderMap;
 use super::config::{XhttpConfig, XhttpEndpoint, XhttpMode, XhttpRange};
 use super::h1::{start_chunked_request, start_fixed_request, H1Error, H1Request, H1ResponseBody};
-use super::h2::{connect_h2_with_window, H2Client, H2Error, H2ReceiveWindow, H2ResponseBody};
+use super::h2::{connect_h2_with_options, H2Client, H2Error, H2ReceiveWindow, H2ResponseBody};
+use super::h2_params::{decode_h2_params, H2ClientParams};
 use super::h3::{
     connect_h3_candidates, H3Client, H3ConnectConfig, H3Error, H3QuicConfig, H3ResponseBody,
 };
@@ -199,6 +200,8 @@ pub enum XhttpTransportError {
     WorkerLimitTooLarge,
     #[error("XHTTP shared HTTP/2 dial failed: {0}")]
     SharedHttp2Dial(Arc<str>),
+    #[error("{0}")]
+    InvalidH2Params(String),
     #[error("XHTTP shared HTTP/3 dial failed: {0}")]
     SharedHttp3Dial(Arc<str>),
     #[error("XHTTP {0} connection source is unavailable for the selected HTTP version")]
@@ -300,7 +303,11 @@ impl XhttpTransport {
             .clamp(PACKET_RESPONSE_CAP_FALLBACK, MAX_H1_IDLE_UPLOAD_STREAMS);
         let xmux = Arc::new(XmuxManager::new(
             xmux_policy,
-            H2ReceiveWindow::for_config(&config, crate::memory_class()),
+            H2PoolSettings {
+                window: H2ReceiveWindow::for_config(&config, crate::memory_class()),
+                params_raw: config.h2_params.clone(),
+                stream_window_configured: config.h2_stream_receive_window_configured,
+            },
             idle_limit,
             Arc::clone(&rng),
             clock,
@@ -321,7 +328,7 @@ impl XhttpTransport {
         let rng = Arc::new(StdMutex::new(rng));
         self.xmux = Arc::new(XmuxManager::new(
             self.xmux.policy,
-            self.xmux.h2_window,
+            self.xmux.h2_settings.clone(),
             self.xmux.h1_idle_limit,
             Arc::clone(&rng),
             Arc::clone(&self.xmux.clock),
@@ -335,7 +342,7 @@ impl XhttpTransport {
     pub fn with_clock(mut self, clock: XhttpClock) -> Result<Self, XhttpTransportError> {
         self.xmux = Arc::new(XmuxManager::new(
             self.xmux.policy,
-            self.xmux.h2_window,
+            self.xmux.h2_settings.clone(),
             self.xmux.h1_idle_limit,
             Arc::clone(&self.rng),
             clock,
@@ -348,7 +355,7 @@ impl XhttpTransport {
     pub fn with_h2_idle_timeout(mut self, timeout: Duration) -> Result<Self, XhttpTransportError> {
         self.xmux = Arc::new(XmuxManager::new(
             self.xmux.policy,
-            self.xmux.h2_window,
+            self.xmux.h2_settings.clone(),
             self.xmux.h1_idle_limit,
             Arc::clone(&self.rng),
             Arc::clone(&self.xmux.clock),
@@ -2275,9 +2282,9 @@ impl AsyncRead for DeferredReader {
 /// that carries none closes its connections as it leaves the manager.
 struct XmuxManager {
     policy: XhttpXmuxPolicy,
-    h2_window: H2ReceiveWindow,
     concurrency: i32,
     connections: i32,
+    h2_settings: H2PoolSettings,
     h1_idle_limit: usize,
     h2_keep_alive_period: Option<Duration>,
     h2_idle_timeout: Duration,
@@ -2293,7 +2300,7 @@ struct XmuxManager {
 impl XmuxManager {
     fn new(
         policy: XhttpXmuxPolicy,
-        h2_window: H2ReceiveWindow,
+        h2_settings: H2PoolSettings,
         h1_idle_limit: usize,
         rng: Arc<StdMutex<Box<dyn RngCore + Send>>>,
         clock: XhttpClock,
@@ -2329,7 +2336,7 @@ impl XmuxManager {
         };
         Ok(Self {
             policy,
-            h2_window,
+            h2_settings,
             concurrency,
             connections,
             h1_idle_limit,
@@ -2463,7 +2470,7 @@ impl XmuxManager {
             h1_pool: H1Pool::new(self.h1_idle_limit),
             h2_pool: H2Pool::new(
                 self.h2_keep_alive_period,
-                self.h2_window,
+                self.h2_settings.clone(),
                 Arc::clone(&self.clock),
                 self.h2_idle_timeout,
             ),
@@ -2609,14 +2616,22 @@ impl H1Pool {
     }
 }
 
+#[derive(Clone)]
+struct H2PoolSettings {
+    window: H2ReceiveWindow,
+    params_raw: Option<String>,
+    stream_window_configured: bool,
+}
+
 struct H2Pool {
     state: Arc<AsyncMutex<H2PoolState>>,
     /// Propagated xmux read-idle/PING policy for every connection opened by
     /// this client slot.
     keep_alive_period: Option<Duration>,
-    window: H2ReceiveWindow,
+    h2_settings: H2PoolSettings,
     clock: XhttpClock,
     idle_timeout: Duration,
+    activity_notify: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Default)]
@@ -2648,16 +2663,18 @@ struct ConnectionLifecycle {
     retired: AtomicBool,
     last_idle: StdMutex<Instant>,
     clock: XhttpClock,
+    activity_notify: Arc<tokio::sync::Notify>,
 }
 
 impl ConnectionLifecycle {
-    fn new(clock: XhttpClock) -> Self {
+    fn new(clock: XhttpClock, activity_notify: Arc<tokio::sync::Notify>) -> Self {
         let now = clock();
         Self {
             active: AtomicUsize::new(0),
             retired: AtomicBool::new(false),
             last_idle: StdMutex::new(now),
             clock,
+            activity_notify,
         }
     }
 
@@ -2698,26 +2715,61 @@ impl Drop for ConnectionActivityLease {
         if self.lifecycle.active.fetch_sub(1, Ordering::AcqRel) == 1 {
             *lock_unpoisoned(&self.lifecycle.last_idle) = (self.lifecycle.clock)();
         }
+        self.lifecycle.activity_notify.notify_waiters();
     }
 }
 
 impl H2Pool {
     fn new(
         keep_alive_period: Option<Duration>,
-        window: H2ReceiveWindow,
+        h2_settings: H2PoolSettings,
         clock: XhttpClock,
         idle_timeout: Duration,
     ) -> Self {
         Self {
             state: Arc::new(AsyncMutex::new(H2PoolState::default())),
             keep_alive_period,
-            window,
+            h2_settings,
             clock,
             idle_timeout,
+            activity_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
+    fn connect_plan(
+        &self,
+    ) -> Result<(H2ClientParams, H2ReceiveWindow, Option<Duration>, u32), XhttpTransportError> {
+        let params = match self.h2_settings.params_raw.as_deref() {
+            Some(raw) => decode_h2_params(raw)
+                .map_err(|error| XhttpTransportError::InvalidH2Params(error.to_string()))?,
+            None => H2ClientParams {
+                refund_on_arrival: true,
+                ..H2ClientParams::default()
+            },
+        };
+        let window = if self.h2_settings.stream_window_configured {
+            self.h2_settings.window
+        } else if params.explicit_stream_window {
+            H2ReceiveWindow::Fixed(params.max_stream_window)
+        } else {
+            self.h2_settings.window
+        };
+        let connection_window = if params.explicit_connection_window {
+            params.max_connection_window
+        } else if self.h2_settings.stream_window_configured {
+            // The Rust-only h2StreamReceiveWindow extension retains its
+            // documented 16 MiB connection credit when h2Params did not set
+            // an explicit connection window.
+            16 << 20
+        } else {
+            params.max_connection_window
+        };
+        let read_idle = params.send_ping_timeout.or(self.keep_alive_period);
+        Ok((params, window, read_idle, connection_window))
+    }
+
     async fn client(&self, dial: XhttpDial) -> Result<H2Checkout, XhttpTransportError> {
+        let (params, window, read_idle, connection_window) = self.connect_plan()?;
         loop {
             let mut state = self.state.lock().await;
             let now = (self.clock)();
@@ -2742,12 +2794,29 @@ impl H2Pool {
                 });
             }
 
+            if params.strict_max_concurrent_requests
+                && state.dialing.is_none()
+                && !state.connections.is_empty()
+            {
+                let notified = self.activity_notify.notified();
+                drop(state);
+                let _ = tokio::time::timeout(Duration::from_millis(100), notified).await;
+                continue;
+            }
+
             let attempt = match &state.dialing {
                 Some(attempt) => Arc::clone(attempt),
                 None => {
                     let attempt = Arc::new(H2DialAttempt::new());
                     state.dialing = Some(Arc::clone(&attempt));
-                    self.spawn_dial(Arc::clone(&dial), Arc::clone(&attempt));
+                    self.spawn_dial(
+                        Arc::clone(&dial),
+                        Arc::clone(&attempt),
+                        params.clone(),
+                        window,
+                        read_idle,
+                        connection_window,
+                    );
                     attempt
                 }
             };
@@ -2757,11 +2826,15 @@ impl H2Pool {
     }
 
     async fn fresh_client(&self, dial: XhttpDial) -> Result<H2Checkout, XhttpTransportError> {
+        let (params, window, read_idle, connection_window) = self.connect_plan()?;
         let io = dial().await.map_err(XhttpTransportError::Dial)?;
-        let client = connect_h2_with_window(io, self.keep_alive_period, self.window)
+        let client = connect_h2_with_options(io, read_idle, window, connection_window, &params)
             .await
             .map_err(XhttpTransportError::Http2)?;
-        let lifecycle = Arc::new(ConnectionLifecycle::new(Arc::clone(&self.clock)));
+        let lifecycle = Arc::new(ConnectionLifecycle::new(
+            Arc::clone(&self.clock),
+            Arc::clone(&self.activity_notify),
+        ));
         let activity = lifecycle.checkout();
         self.state.lock().await.connections.push(H2PoolConnection {
             client: client.clone(),
@@ -2775,15 +2848,22 @@ impl H2Pool {
         })
     }
 
-    fn spawn_dial(&self, dial: XhttpDial, attempt: Arc<H2DialAttempt>) {
+    fn spawn_dial(
+        &self,
+        dial: XhttpDial,
+        attempt: Arc<H2DialAttempt>,
+        params: H2ClientParams,
+        window: H2ReceiveWindow,
+        read_idle: Option<Duration>,
+        connection_window: u32,
+    ) {
         let state = Arc::clone(&self.state);
         let clock = Arc::clone(&self.clock);
-        let keep_alive_period = self.keep_alive_period;
-        let window = self.window;
+        let activity_notify = Arc::clone(&self.activity_notify);
         tokio::spawn(async move {
             let result = async {
                 let io = dial().await.map_err(XhttpTransportError::Dial)?;
-                connect_h2_with_window(io, keep_alive_period, window)
+                connect_h2_with_options(io, read_idle, window, connection_window, &params)
                     .await
                     .map_err(XhttpTransportError::Http2)
             }
@@ -2802,7 +2882,7 @@ impl H2Pool {
                 Ok(client) => {
                     pool_state.connections.push(H2PoolConnection {
                         client,
-                        lifecycle: Arc::new(ConnectionLifecycle::new(clock)),
+                        lifecycle: Arc::new(ConnectionLifecycle::new(clock, activity_notify)),
                         fresh: true,
                     });
                     attempt.complete(H2DialOutcome::Ready);
@@ -2953,7 +3033,10 @@ impl H3Pool {
                 Ok(client) => {
                     pool_state.connections.push(H3PoolConnection {
                         client,
-                        lifecycle: Arc::new(ConnectionLifecycle::new(clock)),
+                        lifecycle: Arc::new(ConnectionLifecycle::new(
+                            clock,
+                            Arc::new(tokio::sync::Notify::new()),
+                        )),
                         fresh: true,
                     });
                     attempt.complete(H3DialOutcome::Ready);
@@ -3300,7 +3383,13 @@ mod xmux_reservation_tests {
         };
         let manager = XmuxManager::new(
             policy,
-            H2ReceiveWindow::Fixed(super::super::config::DEFAULT_H2_STREAM_RECEIVE_WINDOW),
+            H2PoolSettings {
+                window: H2ReceiveWindow::Fixed(
+                    super::super::config::DEFAULT_H2_STREAM_RECEIVE_WINDOW,
+                ),
+                params_raw: None,
+                stream_window_configured: false,
+            },
             MAX_H1_IDLE_UPLOAD_STREAMS,
             rng,
             Arc::new(Instant::now),
@@ -3327,5 +3416,68 @@ mod xmux_reservation_tests {
         drop((first_usage, second_usage));
         assert_eq!(first_client.open_usage.load(Ordering::Acquire), 0);
         assert_eq!(second_client.open_usage.load(Ordering::Acquire), 0);
+    }
+}
+
+#[cfg(test)]
+mod h2_params_runtime_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn strict_max_concurrent_requests_waits_instead_of_dialing_again() {
+        let dials = Arc::new(AtomicUsize::new(0));
+        let dial: XhttpDial = {
+            let dials = Arc::clone(&dials);
+            Arc::new(move || {
+                dials.fetch_add(1, Ordering::AcqRel);
+                let (client, server_io) = tokio::io::duplex(1024 * 1024);
+                tokio::spawn(async move {
+                    let mut builder = h2::server::Builder::new();
+                    builder.max_concurrent_streams(1);
+                    let Ok(mut connection) = builder.handshake::<_, Bytes>(server_io).await else {
+                        return;
+                    };
+                    while connection.accept().await.is_some() {}
+                });
+                Box::pin(async move { Ok(Box::new(client) as BoxedTransportStream) })
+            })
+        };
+        let pool = H2Pool::new(
+            Some(Duration::from_secs(45)),
+            H2PoolSettings {
+                window: H2ReceiveWindow::Fixed(4 << 20),
+                params_raw: Some(r#"{"StrictMaxConcurrentRequests": true}"#.to_owned()),
+                stream_window_configured: false,
+            },
+            Arc::new(Instant::now),
+            Duration::from_secs(300),
+        );
+        let first = tokio::time::timeout(Duration::from_secs(3), pool.client(Arc::clone(&dial)))
+            .await
+            .expect("first H2 checkout")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while first.client.current_max_send_streams() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("server SETTINGS stream limit");
+
+        let mut second = Box::pin(pool.client(Arc::clone(&dial)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut second)
+                .await
+                .is_err(),
+            "strict mode must wait for the existing connection"
+        );
+        assert_eq!(dials.load(Ordering::Acquire), 1);
+
+        drop(first);
+        let _second = tokio::time::timeout(Duration::from_secs(3), second)
+            .await
+            .expect("released slot wakes the strict waiter")
+            .unwrap();
+        assert_eq!(dials.load(Ordering::Acquire), 1);
     }
 }

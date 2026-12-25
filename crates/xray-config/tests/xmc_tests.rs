@@ -146,11 +146,6 @@ fn incomplete_settings_are_refused_as_xray_core_refuses_them() {
             "must be an object or null",
         ),
         (json!("xmc"), "xmc settings must be an object or null"),
-        (with("skin", json!("x")), "unsupported field `skin`"),
-        (
-            json!({"password":"secret","profiles":[profile()],"seed":1}),
-            "unsupported field `seed`",
-        ),
     ] {
         let errors = errors(&xmc(settings.clone()));
         assert!(

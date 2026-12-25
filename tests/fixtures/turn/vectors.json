@@ -1,0 +1,306 @@
+{
+  "parseServer": [
+    {
+      "input": "turn.example.com",
+      "normalized": "turn.example.com:3478"
+    },
+    {
+      "input": "turn.example.com:3479",
+      "normalized": "turn.example.com:3479"
+    },
+    {
+      "input": "turn:turn.example.com:3478",
+      "normalized": "turn.example.com:3478"
+    },
+    {
+      "input": "turn://turn.example.com",
+      "normalized": "turn.example.com:3478"
+    },
+    {
+      "input": "turn:1.2.3.4:3478?transport=udp",
+      "normalized": "1.2.3.4:3478"
+    },
+    {
+      "input": "turn:1.2.3.4:3478?transport=UDP",
+      "normalized": "1.2.3.4:3478"
+    },
+    {
+      "input": "[::1]:3478",
+      "normalized": "[::1]:3478"
+    },
+    {
+      "input": "2001:db8::1",
+      "normalized": "[2001:db8::1]:3478"
+    },
+    {
+      "input": " turn.example.com:3478 ",
+      "normalized": "turn.example.com:3478"
+    },
+    {
+      "input": "turn.example.com:3478?foo=bar\u0026transport=udp",
+      "normalized": "turn.example.com:3478"
+    },
+    {
+      "input": "",
+      "error": "transport/internet/finalmask/turn: empty server"
+    },
+    {
+      "input": "turn:",
+      "error": "transport/internet/finalmask/turn: empty server host"
+    },
+    {
+      "input": "turns:example.com:5349",
+      "error": "transport/internet/finalmask/turn: TURN over TLS is not supported"
+    },
+    {
+      "input": "stun:example.com:3478",
+      "error": "transport/internet/finalmask/turn: a STUN server cannot allocate a relay"
+    },
+    {
+      "input": "stuns:example.com:3478",
+      "error": "transport/internet/finalmask/turn: a STUN server cannot allocate a relay"
+    },
+    {
+      "input": "turn:example.com:3478?transport=tcp",
+      "error": "transport/internet/finalmask/turn: only \"transport=udp\" is supported"
+    },
+    {
+      "input": "turn:example.com:3478?transport",
+      "normalized": "example.com:3478"
+    },
+    {
+      "input": "http://example.com:3478",
+      "error": "transport/internet/finalmask/turn: unsupported scheme"
+    },
+    {
+      "input": "turn:user:pass@example.com:3478",
+      "error": "transport/internet/finalmask/turn: unexpected server address"
+    },
+    {
+      "input": "turn:example.com/path",
+      "error": "transport/internet/finalmask/turn: unexpected server address"
+    },
+    {
+      "input": "example.com:0",
+      "error": "transport/internet/finalmask/turn: invalid server port: 0"
+    },
+    {
+      "input": "example.com:70000",
+      "error": "transport/internet/finalmask/turn: invalid server port: 70000"
+    },
+    {
+      "input": "example.com:abc",
+      "error": "transport/internet/finalmask/turn: invalid server port: abc"
+    },
+    {
+      "input": "[::1]",
+      "normalized": "[::1]:3478"
+    },
+    {
+      "input": "2001:db8::1:3478",
+      "normalized": "[2001:db8::1:3478]:3478"
+    }
+  ],
+  "build": [
+    {
+      "settings": {
+        "servers": [
+          {
+            "server": "turn.example.com",
+            "username": "u",
+            "password": "p"
+          }
+        ]
+      },
+      "normalized": {
+        "servers": [
+          {
+            "server": "turn.example.com:3478",
+            "username": "u",
+            "password": "p"
+          }
+        ],
+        "timeout": 0,
+        "lifetime": 0,
+        "idle": 0,
+        "disableChannelBind": false
+      }
+    },
+    {
+      "settings": {
+        "servers": [
+          {
+            "server": "turn:1.2.3.4:3478?transport=udp",
+            "username": "u",
+            "password": "p"
+          }
+        ],
+        "timeout": 1500,
+        "lifetime": 120,
+        "idle": 30,
+        "noChannelBind": true
+      },
+      "normalized": {
+        "servers": [
+          {
+            "server": "1.2.3.4:3478",
+            "username": "u",
+            "password": "p"
+          }
+        ],
+        "timeout": 1500,
+        "lifetime": 120,
+        "idle": 30,
+        "disableChannelBind": true
+      }
+    },
+    {
+      "settings": {
+        "servers": [
+          {
+            "server": "turn.example.com",
+            "username": "u",
+            "password": "p"
+          },
+          {
+            "server": "[::1]:3478",
+            "username": "u2",
+            "password": "p2"
+          }
+        ],
+        "timeout": -5,
+        "lifetime": 0,
+        "idle": 0
+      },
+      "normalized": {
+        "servers": [
+          {
+            "server": "turn.example.com:3478",
+            "username": "u",
+            "password": "p"
+          },
+          {
+            "server": "[::1]:3478",
+            "username": "u2",
+            "password": "p2"
+          }
+        ],
+        "timeout": -5,
+        "lifetime": 0,
+        "idle": 0,
+        "disableChannelBind": false
+      }
+    },
+    {
+      "settings": {
+        "servers": [
+          {
+            "server": "turn.example.com",
+            "username": "u",
+            "password": ""
+          }
+        ]
+      },
+      "error": "infra/conf: \"username\" and \"password\" are required for turn.example.com"
+    },
+    {
+      "settings": {
+        "servers": [
+          {
+            "server": "turn.example.com",
+            "username": "",
+            "password": "p"
+          }
+        ]
+      },
+      "error": "infra/conf: \"username\" and \"password\" are required for turn.example.com"
+    },
+    {
+      "settings": {
+        "servers": [
+          null
+        ]
+      },
+      "error": "infra/conf: empty entry in \"servers\""
+    },
+    {
+      "settings": {
+        "servers": [
+          "turn.example.com"
+        ]
+      },
+      "error": "json: cannot unmarshal string into Turn.servers.0 of type conf.TurnServer"
+    },
+    {
+      "settings": {
+        "servers": []
+      },
+      "error": "infra/conf: \"servers\" cannot be empty"
+    },
+    {
+      "settings": {},
+      "error": "infra/conf: \"servers\" cannot be empty"
+    },
+    {
+      "settings": null,
+      "error": "infra/conf: \"servers\" cannot be empty"
+    },
+    {
+      "settings": {
+        "servers": [
+          {
+            "server": "turns:turn.example.com",
+            "username": "u",
+            "password": "p"
+          }
+        ]
+      },
+      "error": "infra/conf: invalid \"servers\" entry: turns:turn.example.com \u003e transport/internet/finalmask/turn: TURN over TLS is not supported"
+    },
+    {
+      "settings": {
+        "servers": [
+          {
+            "server": "turn.example.com",
+            "username": "u",
+            "password": "p"
+          }
+        ],
+        "timeout": "5"
+      },
+      "error": "json: cannot unmarshal string into Go struct field Turn.timeout of type int64"
+    },
+    {
+      "settings": {
+        "servers": [
+          {
+            "server": "turn.example.com",
+            "username": "u",
+            "password": "p"
+          }
+        ],
+        "timeout": 1.5
+      },
+      "error": "json: cannot unmarshal number 1.5 into Go struct field Turn.timeout of type int64"
+    },
+    {
+      "settings": {
+        "servers": [
+          {
+            "server": "turn.example.com",
+            "username": "u",
+            "password": "p"
+          }
+        ],
+        "noChannelBind": "yes"
+      },
+      "error": "json: cannot unmarshal string into Go struct field Turn.noChannelBind of type bool"
+    },
+    {
+      "settings": {
+        "servers": {}
+      },
+      "error": "json: cannot unmarshal object into Go struct field Turn.servers of type []*conf.TurnServer"
+    }
+  ]
+}

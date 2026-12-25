@@ -365,6 +365,10 @@ pub struct Builder {
 
     /// xray-rust: request pseudo-headers in the order of Go's client.
     go_request_pseudo_order: bool,
+
+    /// xray-rust: Chromium's `refundOnArrival` connection credit.
+    refund_on_arrival: bool,
+    connection_window_hold: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -699,6 +703,8 @@ impl Builder {
             authority_after_method: false,
             go_hpack_choices: false,
             go_request_pseudo_order: false,
+            refund_on_arrival: false,
+            connection_window_hold: None,
         }
     }
 
@@ -1182,6 +1188,14 @@ impl Builder {
         self
     }
 
+    /// xray-rust: Chromium `refundOnArrival` connection flow control with
+    /// `hold` bytes (`window/2 - window/64`).
+    pub fn refund_on_arrival(&mut self, hold: u32) -> &mut Self {
+        self.refund_on_arrival = true;
+        self.connection_window_hold = Some(hold);
+        self
+    }
+
     /// Sets a connection-level budget for limiting memory overhead from
     /// received small DATA frames.
     ///
@@ -1451,6 +1465,8 @@ where
                 settings: builder.settings,
                 data_frame_budget: builder.data_frame_budget,
                 stream_window_update_threshold: builder.stream_window_update_threshold,
+                local_refund_on_arrival: builder.refund_on_arrival,
+                local_connection_window_hold: builder.connection_window_hold,
             },
         );
         let send_request = SendRequest {

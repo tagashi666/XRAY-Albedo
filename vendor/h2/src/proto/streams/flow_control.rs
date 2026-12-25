@@ -65,6 +65,28 @@ fn a_minimum_update_releases_anything_that_doubles_a_nearly_closed_window() {
     assert_eq!(flow.unclaimed_capacity_at(Some(4096)), Some(1000));
 }
 
+#[test]
+fn refund_on_arrival_hold_waits_until_unclaimed_exceeds_hold() {
+    let hold = (15 << 20) / 2 - (15 << 20) / 64;
+    let mut flow = FlowControl::new();
+    flow.inc_window(15 << 20).unwrap();
+    flow.assign_capacity(15 << 20).unwrap();
+
+    flow.send_data(4 << 20).unwrap();
+    flow.assign_capacity(4 << 20).unwrap();
+    assert_eq!(
+        flow.unclaimed_capacity_with_hold(None, Some(hold)),
+        None
+    );
+
+    flow.send_data(4 << 20).unwrap();
+    flow.assign_capacity(4 << 20).unwrap();
+    assert_eq!(
+        flow.unclaimed_capacity_with_hold(None, Some(hold)),
+        Some(8 << 20)
+    );
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct FlowControl {
     /// Window the peer knows about.
@@ -144,6 +166,24 @@ impl FlowControl {
         } else {
             Some(unclaimed as WindowSize)
         }
+    }
+
+    /// Returns unclaimed capacity to release once it is greater than `hold`
+    /// (Chromium's `refundOnArrival`), or applies `min_update` / the default
+    /// half-window threshold when `hold` is none.
+    pub fn unclaimed_capacity_with_hold(
+        &self,
+        min_update: Option<WindowSize>,
+        hold: Option<WindowSize>,
+    ) -> Option<WindowSize> {
+        if let Some(hold) = hold {
+            if self.window_size >= self.available {
+                return None;
+            }
+            let unclaimed = self.available.0 - self.window_size.0;
+            return (unclaimed > hold as i32).then_some(unclaimed as WindowSize);
+        }
+        self.unclaimed_capacity_at(min_update)
     }
 
     /// [`Self::unclaimed_capacity`], or with `min_update` set, Go's

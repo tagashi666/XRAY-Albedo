@@ -49,7 +49,14 @@ struct SharedHttp2 {
 }
 
 impl HttpOutbound {
+    #[allow(dead_code)]
     pub(super) fn new(config: &OutboundConfig) -> Result<Self, CoreError> {
+        Self::new_with_network_changes(config, None)
+    }
+    pub(super) fn new_with_network_changes(
+        config: &OutboundConfig,
+        network_changes: Option<&crate::NetworkChanges>,
+    ) -> Result<Self, CoreError> {
         let OutboundSettings::Http(settings) = &config.settings else {
             return Err(CoreError::NoSupportedOutbound);
         };
@@ -71,12 +78,13 @@ impl HttpOutbound {
         Ok(Self(Arc::new(Payload {
             // A plaintext public server is accepted for HTTP, so an XHTTP
             // download leg to one is too.
-            carrier: StreamCarrier::new(
+            carrier: StreamCarrier::new_with_network_changes(
                 &config.stream,
                 &settings.server,
                 settings.port,
                 false,
                 carrier::TROJAN_PATHS,
+                network_changes,
             )?,
             account: settings.account.clone(),
             custom: settings.headers.clone(),

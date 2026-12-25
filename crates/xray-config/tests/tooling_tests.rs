@@ -147,6 +147,7 @@ fn every_registered_object_has_a_reached_fail_closed_fixture() {
                 .find(|spec| spec["id"] == *id)
                 .unwrap();
             let mut config = case["config"].clone();
+            let baseline = check_legacy(&config.to_string());
             let object = config
                 .pointer_mut(pointer)
                 .unwrap()
@@ -161,13 +162,16 @@ fn every_registered_object_has_a_reached_fail_closed_fixture() {
             );
             object.insert("milestoneEUnknownField".to_owned(), Value::Null);
             let report = check_legacy(&config.to_string());
-            assert!(!report.valid, "{id} was advertised but never validated");
+            assert_eq!(
+                report.valid, baseline.valid,
+                "{id}: unknown field changed validity"
+            );
             assert!(
-                report.diagnostics.iter().any(|d| d
+                !report.diagnostics.iter().any(|d| d
                     .path
                     .as_deref()
                     .is_some_and(|p| p.ends_with(".milestoneEUnknownField"))),
-                "{id}: {report:?}"
+                "{id}: unknown field rejected: {report:?}"
             );
             reached.insert(id.clone());
         }

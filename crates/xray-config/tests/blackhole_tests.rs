@@ -133,14 +133,6 @@ fn rejects_responses_xray_rejects_and_unknown_fields_with_paths() {
             "$.outbounds[1].settings.response.type",
         ),
         (
-            json!({"responses": {"type": "http"}}),
-            "$.outbounds[1].settings.responses",
-        ),
-        (
-            json!({"response": {"type": "http", "body": "blocked"}}),
-            "$.outbounds[1].settings.response.body",
-        ),
-        (
             json!({"response": {"type": "custom", "customResponseData": 403}}),
             "$.outbounds[1].settings.response.customResponseData",
         ),
@@ -208,20 +200,15 @@ fn custom_response_size_bound_is_inclusive() {
 
 #[test]
 fn blackhole_keeps_the_generic_outbound_guards() {
-    for (field, value) in [
-        ("sendThrough", json!("192.0.2.1")),
-        ("unknownField", json!(true)),
-    ] {
-        let mut block = json!({"tag": "block", "protocol": "blackhole"});
-        block[field] = value;
-        let error = parse_xray_json(&subscription(block).to_string()).unwrap_err();
-        assert!(
-            error.diagnostics.iter().any(|d| d
-                .path
-                .as_deref()
-                .is_some_and(|p| p.starts_with(&format!("$.outbounds[1].{field}")))),
-            "{field}: {:?}",
-            error.diagnostics
-        );
-    }
+    let mut block = json!({"tag": "block", "protocol": "blackhole"});
+    block["sendThrough"] = json!("192.0.2.1");
+    let error = parse_xray_json(&subscription(block).to_string()).unwrap_err();
+    assert!(
+        error.diagnostics.iter().any(|d| d
+            .path
+            .as_deref()
+            .is_some_and(|p| p.starts_with("$.outbounds[1].sendThrough"))),
+        "{:?}",
+        error.diagnostics
+    );
 }

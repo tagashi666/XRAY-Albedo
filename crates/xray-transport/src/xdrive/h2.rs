@@ -1,8 +1,8 @@
-//! One HTTP/2 connection of a storage, opened as Go's `net/http` transport
-//! opens one: its SETTINGS (no push, a 4 MiB stream window, 1 MiB frames, a
-//! 10 MiB header list), the connection window raised by 1 GiB, a PING after
-//! `keep_alive` without a frame from the server, and Go's request rules for
-//! `content-length` and the user agent.
+//! One HTTP/2 connection of a storage, opened like Xray-core's Chromium HTTP/2
+//! client: HEADER_TABLE_SIZE 64 KiB, ENABLE_PUSH off, 6 MiB stream window,
+//! 4 KiB encoder table, 256 KiB header list and a 15 MiB connection window.
+//! A PING follows `keep_alive` without a frame from the server, and Go's
+//! request rules shape `content-length` and the user agent.
 
 use std::io;
 use std::sync::Arc;
@@ -13,21 +13,23 @@ use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Request};
 use tokio::task::{AbortHandle, JoinHandle};
 
-use super::client::{read_body, ChunkedBody, Prepared, Progress, ServiceError, ServiceResponse};
+use super::client::{
+    read_body, read_body_partial, read_body_stream, ChunkedBody, Prepared, Progress, ServiceError,
+    ServiceResponse, ServiceResponseHead,
+};
 use crate::masque::h2::{keep_alive, LastFrame, Watched};
 use crate::BoxedTransportStream;
 
-/// Go's `transportDefaultStreamFlow`.
-const STREAM_WINDOW: u32 = 4 << 20;
-/// Go's `defaultMaxReadFrameSize`.
-const MAX_FRAME_SIZE: u32 = 1 << 20;
-/// Go's default `MAX_HEADER_LIST_SIZE`, 10 MiB.
-const MAX_HEADER_LIST_SIZE: u32 = 10 << 20;
-/// Go's `transportDefaultConnFlow`, the WINDOW_UPDATE that follows its
-/// SETTINGS.
-const CONNECTION_WINDOW_INCREMENT: u32 = 1 << 30;
-/// HTTP/2's initial window, which the increment adds to.
-const DEFAULT_WINDOW: u32 = 65_535;
+/// Chromium's `MaxDecoderHeaderTableSize` default.
+const HEADER_TABLE_SIZE: u32 = 64 << 10;
+/// Chromium's `MaxEncoderHeaderTableSize` default.
+const ENCODER_HEADER_TABLE_SIZE: u32 = 4 << 10;
+/// Chromium's `MaxUploadBufferPerStream` default.
+const STREAM_WINDOW: u32 = 6 << 20;
+/// Chromium's `MaxUploadBufferPerConnection` default.
+const CONNECTION_WINDOW: u32 = 15 << 20;
+/// Chromium's default `MAX_HEADER_LIST_SIZE` (256 KiB).
+const MAX_HEADER_LIST_SIZE: u32 = 256 << 10;
 /// Go reads a request body at most this much at a time.
 const PROGRESS_CHUNK: usize = 16 << 10;
 
@@ -66,10 +68,11 @@ impl H2Connection {
         };
         let (send, mut connection) = h2::client::Builder::new()
             .enable_push(false)
-            .initial_window_size(STREAM_WINDOW)
-            .max_frame_size(MAX_FRAME_SIZE)
+            .header_table_size(HEADER_TABLE_SIZE)
             .max_header_list_size(MAX_HEADER_LIST_SIZE)
-            .initial_connection_window_size(DEFAULT_WINDOW + CONNECTION_WINDOW_INCREMENT)
+            .initial_window_size(STREAM_WINDOW)
+            .initial_connection_window_size(CONNECTION_WINDOW)
+            .send_header_table_size_limit(ENCODER_HEADER_TABLE_SIZE)
             .go_hpack_choices(true)
             .go_request_pseudo_order(true)
             .handshake::<_, Bytes>(io)
@@ -108,10 +111,22 @@ impl H2Connection {
 
     /// One exchange: the request's HEADERS, its body in 16 KiB steps, and
     /// the answer read up to the request's limit.
+    #[allow(dead_code)]
     pub(crate) async fn send(
         &self,
         prepared: &Prepared<'_>,
         progress: &Progress,
+    ) -> Result<ServiceResponse, ServiceError> {
+        self.send_with_sink(prepared, progress, None, &mut None)
+            .await
+    }
+
+    pub(crate) async fn send_with_sink(
+        &self,
+        prepared: &Prepared<'_>,
+        progress: &Progress,
+        sink: Option<&tokio::sync::mpsc::Sender<Bytes>>,
+        head: &mut Option<tokio::sync::oneshot::Sender<ServiceResponseHead>>,
     ) -> Result<ServiceResponse, ServiceError> {
         let failed = |error: h2::Error| ServiceError::Network(format!("http2: {error}"));
         let request = build_request(prepared)?;
@@ -144,6 +159,10 @@ impl H2Connection {
         };
         let retry_after = header(http::header::RETRY_AFTER);
         let location = header(http::header::LOCATION);
+        let date = header(http::header::DATE);
+        let content_range = header(http::header::CONTENT_RANGE);
+        let content_length =
+            header(http::header::CONTENT_LENGTH).and_then(|value| value.trim().parse::<u64>().ok());
         let gzip = prepared.gzip
             && parts
                 .headers
@@ -160,13 +179,42 @@ impl H2Connection {
             }))
         });
         // Dropped before its end, the stream is reset, as Go's transport
-        // resets one whose body was closed early.
-        let body = read_body(chunks, gzip, limit).await?;
+        // resets one whose body was closed early. A media body keeps any
+        // bytes already received so the caller can resume with Range.
+        let media = prepared.request.url.target.contains("alt=media");
+        let streaming = sink.is_some() && matches!(parts.status.as_u16(), 200 | 206);
+        if streaming {
+            if let Some(tx) = Option::take(head) {
+                let _ = tx.send(ServiceResponseHead {
+                    status: parts.status.as_u16(),
+                    retry_after: retry_after.clone(),
+                    location: location.clone(),
+                    date: date.clone(),
+                    content_range: content_range.clone(),
+                    content_length,
+                });
+            }
+        }
+        let (body, truncated) = if let Some(sink) = sink.filter(|_| streaming) {
+            let _ = media;
+            (
+                Vec::new(),
+                read_body_stream(chunks, gzip, limit, sink).await,
+            )
+        } else if media {
+            read_body_partial(chunks, gzip, limit).await
+        } else {
+            (read_body(chunks, gzip, limit).await?, false)
+        };
         Ok(ServiceResponse {
             status: parts.status.as_u16(),
             retry_after,
             location,
+            date,
             body: Bytes::from(body),
+            content_range,
+            content_length,
+            truncated,
         })
     }
 }

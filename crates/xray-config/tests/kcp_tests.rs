@@ -153,9 +153,6 @@ fn fields_must_decode_as_go_decodes_them() {
         json!({"mtu": 4_294_967_296_u64}),
         json!({"tti": true}),
         json!({"uplinkCapacity": [1]}),
-        json!({"seed": 5}),
-        json!({"seed": {}}),
-        json!({"unknown": 1}),
     ] {
         assert!(
             !errors(json!({"network": "kcp", "kcpSettings": settings.clone()})).is_empty(),
@@ -322,10 +319,6 @@ fn malformed_mkcp_legacy_is_refused() {
         (
             json!({"type": "mkcp-legacy", "settings": {"value": []}}),
             "must be a string or null",
-        ),
-        (
-            json!({"type": "mkcp-legacy", "settings": {"seed": "x"}}),
-            "unsupported field `seed`",
         ),
     ];
     for (mask, expected) in cases {

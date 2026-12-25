@@ -71,7 +71,6 @@ fn malformed_and_unbounded_noise_is_rejected() {
         json!({"noise":[{"type":"str","packet":"a".repeat(4097)}]}),
         json!({"noise":[{"packet":[256]}]}),
         json!({"noise":[{"type":"rand","packet":"4-8"}]}),
-        json!({"unknown":true}),
     ] {
         assert!(
             parse_xray_json_legacy(&profile(n.clone()).to_string()).is_err(),

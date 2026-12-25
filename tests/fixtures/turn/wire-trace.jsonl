@@ -1,0 +1,12 @@
+{"dir":"c2s","kind":"stun","method":"Allocate","class":"request","attrs":["FINGERPRINT","LIFETIME=0000003c","REQUESTED-TRANSPORT=11000000"]}
+{"dir":"s2c","kind":"stun","method":"Allocate","class":"error response","attrs":["ERROR-CODE=401:","NONCE","REALM=xray.test"]}
+{"dir":"c2s","kind":"stun","method":"Allocate","class":"request","attrs":["FINGERPRINT","LIFETIME=0000003c","MESSAGE-INTEGRITY","NONCE","REALM=xray.test","REQUESTED-TRANSPORT=11000000","USERNAME=user"]}
+{"dir":"s2c","kind":"stun","method":"Allocate","class":"success response","attrs":["LIFETIME=0000003c","MESSAGE-INTEGRITY","XOR-MAPPED-ADDRESS=ipv4","XOR-RELAYED-ADDRESS=ipv4"]}
+{"dir":"c2s","kind":"stun","method":"CreatePermission","class":"request","attrs":["FINGERPRINT","MESSAGE-INTEGRITY","NONCE","REALM=xray.test","USERNAME=user","XOR-PEER-ADDRESS=ipv4"]}
+{"dir":"s2c","kind":"stun","method":"CreatePermission","class":"success response","attrs":["MESSAGE-INTEGRITY"]}
+{"dir":"c2s","kind":"stun","method":"Send","class":"indication","attrs":["DATA=7475726e2d74726163652d30","FINGERPRINT","XOR-PEER-ADDRESS=ipv4"]}
+{"dir":"s2c","kind":"stun","method":"Data","class":"indication","attrs":["DATA=7475726e2d74726163652d30","XOR-PEER-ADDRESS=ipv4"]}
+{"dir":"c2s","kind":"stun","method":"Send","class":"indication","attrs":["DATA=7475726e2d74726163652d31","FINGERPRINT","XOR-PEER-ADDRESS=ipv4"]}
+{"dir":"s2c","kind":"stun","method":"Data","class":"indication","attrs":["DATA=7475726e2d74726163652d31","XOR-PEER-ADDRESS=ipv4"]}
+{"dir":"c2s","kind":"stun","method":"Send","class":"indication","attrs":["DATA=7475726e2d74726163652d32","FINGERPRINT","XOR-PEER-ADDRESS=ipv4"]}
+{"dir":"s2c","kind":"stun","method":"Data","class":"indication","attrs":["DATA=7475726e2d74726163652d32","XOR-PEER-ADDRESS=ipv4"]}

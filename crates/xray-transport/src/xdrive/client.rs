@@ -135,6 +135,17 @@ pub(crate) struct ServiceRequest {
     pub max_body: usize,
 }
 
+/// The response head a streaming media request reports before its body.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ServiceResponseHead {
+    pub status: u16,
+    pub retry_after: Option<String>,
+    pub location: Option<String>,
+    pub date: Option<String>,
+    pub content_range: Option<String>,
+    pub content_length: Option<u64>,
+}
+
 /// An answer: its status, its first `Retry-After` and `Location` values and
 /// the body read up to the request's limit and one byte past it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -142,7 +153,14 @@ pub(crate) struct ServiceResponse {
     pub status: u16,
     pub retry_after: Option<String>,
     pub location: Option<String>,
+    pub date: Option<String>,
     pub body: Bytes,
+    /// The media body's `Content-Range`, validated on a 206 resume.
+    pub content_range: Option<String>,
+    /// The media body's declared length, checked against the wire span.
+    pub content_length: Option<u64>,
+    /// A media body ended early; `body` holds the bytes received so far.
+    pub truncated: bool,
 }
 
 /// Why a request failed before an answer came back.
@@ -410,9 +428,36 @@ impl ServiceClient {
         &self,
         request: &ServiceRequest,
     ) -> Result<ServiceResponse, ServiceError> {
+        self.send_with_sink(request, None, None).await
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn send_stream(
+        &self,
+        request: &ServiceRequest,
+        sink: tokio::sync::mpsc::Sender<Bytes>,
+    ) -> Result<ServiceResponse, ServiceError> {
+        self.send_with_sink(request, Some(sink), None).await
+    }
+
+    pub(crate) async fn send_stream_with_head(
+        &self,
+        request: &ServiceRequest,
+        sink: tokio::sync::mpsc::Sender<Bytes>,
+        head: Option<tokio::sync::oneshot::Sender<ServiceResponseHead>>,
+    ) -> Result<ServiceResponse, ServiceError> {
+        self.send_with_sink(request, Some(sink), head).await
+    }
+
+    async fn send_with_sink(
+        &self,
+        request: &ServiceRequest,
+        sink: Option<tokio::sync::mpsc::Sender<Bytes>>,
+        mut head: Option<tokio::sync::oneshot::Sender<ServiceResponseHead>>,
+    ) -> Result<ServiceResponse, ServiceError> {
         let progress = Progress::new();
         tokio::select! {
-            result = self.exchange(request, &progress) => result,
+            result = self.exchange(request, &progress, sink, &mut head) => result,
             () = progress.stalled(STALL_TIMEOUT) => Err(ServiceError::Stalled),
         }
     }
@@ -421,6 +466,8 @@ impl ServiceClient {
         &self,
         request: &ServiceRequest,
         progress: &Progress,
+        sink: Option<tokio::sync::mpsc::Sender<Bytes>>,
+        head: &mut Option<tokio::sync::oneshot::Sender<ServiceResponseHead>>,
     ) -> Result<ServiceResponse, ServiceError> {
         let prepared = Prepared::new(request);
         let host = self.host(&request.url);
@@ -441,23 +488,30 @@ impl ServiceClient {
                 }
             };
             drop(slot);
-            return super::h3::send(&client, &prepared, progress).await;
+            return super::h3::send_with_sink(&client, &prepared, progress, sink.as_ref(), head)
+                .await;
         }
         if http1 {
-            return self.http1(&host, &prepared, None, progress).await;
+            return self
+                .http1(&host, &prepared, None, progress, sink.as_ref(), head)
+                .await;
         }
         let mut slot = host.h2.lock().await;
         if let Some(connection) = slot.as_ref().filter(|connection| connection.is_live()) {
             let connection = connection.clone();
             drop(slot);
-            return connection.send(&prepared, progress).await;
+            return connection
+                .send_with_sink(&prepared, progress, sink.as_ref(), head)
+                .await;
         }
         let (stream, h2) = self.dialer.connect(&request.url).await?;
         if h2 {
             let connection = H2Connection::handshake(stream, self.dialer.keep_alive).await?;
             *slot = Some(connection.clone());
             drop(slot);
-            return connection.send(&prepared, progress).await;
+            return connection
+                .send_with_sink(&prepared, progress, sink.as_ref(), head)
+                .await;
         }
         drop(slot);
         // A host that answers over HTTP/1.1 moves to more connections.
@@ -465,7 +519,15 @@ impl ServiceClient {
             .lock()
             .unwrap()
             .insert(request.url.authority.clone());
-        self.http1(&host, &prepared, Some(stream), progress).await
+        self.http1(
+            &host,
+            &prepared,
+            Some(stream),
+            progress,
+            sink.as_ref(),
+            head,
+        )
+        .await
     }
 
     async fn http1(
@@ -474,6 +536,8 @@ impl ServiceClient {
         prepared: &Prepared<'_>,
         fresh: Option<BoxedTransportStream>,
         progress: &Progress,
+        sink: Option<&tokio::sync::mpsc::Sender<Bytes>>,
+        head: &mut Option<tokio::sync::oneshot::Sender<ServiceResponseHead>>,
     ) -> Result<ServiceResponse, ServiceError> {
         let _slot = Arc::clone(&host.h1_slots)
             .acquire_owned()
@@ -489,7 +553,7 @@ impl ServiceClient {
                 }
             },
         };
-        let (response, reusable) = send_http1(stream, prepared, progress).await?;
+        let (response, reusable) = send_http1(stream, prepared, progress, sink, head).await?;
         if let Some(stream) = reusable {
             host.idle.lock().unwrap().push(IdleConnection {
                 stream,
@@ -572,6 +636,8 @@ async fn send_http1(
     mut stream: ProgressStream,
     prepared: &Prepared<'_>,
     progress: &Progress,
+    sink: Option<&tokio::sync::mpsc::Sender<Bytes>>,
+    head: &mut Option<tokio::sync::oneshot::Sender<ServiceResponseHead>>,
 ) -> Result<(ServiceResponse, Option<ProgressStream>), ServiceError> {
     stream.progress = Some(progress.clone());
     let request = prepared.request;
@@ -584,7 +650,7 @@ async fn send_http1(
     } else {
         H1BodyFraming::ContentLength(body.len() as u64)
     };
-    let mut head = serialize_request_with_framing(
+    let mut request_head = serialize_request_with_framing(
         method,
         &request.url.target,
         &request.url.authority,
@@ -592,11 +658,11 @@ async fn send_http1(
         framing,
     );
     if prepared.gzip {
-        head.truncate(head.len() - 2);
-        head.extend_from_slice(b"Accept-Encoding: gzip\r\n\r\n");
+        request_head.truncate(request_head.len() - 2);
+        request_head.extend_from_slice(b"Accept-Encoding: gzip\r\n\r\n");
     }
     let network = |error: io::Error| ServiceError::Network(error.to_string());
-    stream.write_all(&head).await.map_err(network)?;
+    stream.write_all(&request_head).await.map_err(network)?;
     for chunk in body.chunks(PROGRESS_CHUNK) {
         stream.write_all(chunk).await.map_err(network)?;
     }
@@ -615,15 +681,50 @@ async fn send_http1(
     let location = response
         .location()
         .map(|value| String::from_utf8_lossy(value).into_owned());
+    let date = response
+        .date()
+        .map(|value| String::from_utf8_lossy(value).into_owned());
+    let content_range = response
+        .content_range()
+        .map(|value| String::from_utf8_lossy(value).into_owned());
+    let content_length = response
+        .content_length_header()
+        .and_then(|value| std::str::from_utf8(value).ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
     let gzip = prepared.gzip
         && response
             .content_encoding()
             .is_some_and(|encoding| encoding.eq_ignore_ascii_case(b"gzip"));
     let limit = request.max_body.saturating_add(1);
-    let raw = read_body(tokio::io::BufReader::new(&mut response), gzip, limit).await?;
+    let media = request.url.target.contains("alt=media");
+    let streaming = sink.is_some() && matches!(status, 200 | 206);
+    if streaming {
+        if let Some(tx) = Option::take(head) {
+            let _ = tx.send(ServiceResponseHead {
+                status,
+                retry_after: retry_after.clone(),
+                location: location.clone(),
+                date: date.clone(),
+                content_range: content_range.clone(),
+                content_length,
+            });
+        }
+    }
+    let (raw, truncated) = if let Some(sink) = sink.filter(|_| streaming) {
+        let truncated =
+            read_body_stream(tokio::io::BufReader::new(&mut response), gzip, limit, sink).await;
+        (Vec::new(), truncated)
+    } else if media {
+        read_body_partial(tokio::io::BufReader::new(&mut response), gzip, limit).await
+    } else {
+        (
+            read_body(tokio::io::BufReader::new(&mut response), gzip, limit).await?,
+            false,
+        )
+    };
     // A body read only up to the limit leaves the connection unusable, as
     // Go does not reuse one whose body was closed before its end.
-    let reusable = response.is_complete();
+    let reusable = response.is_complete() && sink.is_none();
     let stream = if reusable {
         match response.into_reusable() {
             Ok((stream, leftover)) if leftover.is_empty() => Some(stream),
@@ -641,7 +742,11 @@ async fn send_http1(
             status,
             retry_after,
             location,
+            date,
             body: Bytes::from(raw),
+            content_range,
+            content_length,
+            truncated,
         },
         stream,
     ))
@@ -680,6 +785,99 @@ pub(crate) async fn read_body<R: AsyncBufRead + Unpin>(
             .map_err(failed)?;
     }
     Ok(taken)
+}
+
+/// Reads a media body while retaining bytes received before a network error,
+/// so the caller can resume with a Range request. Works for H1, H2 and H3
+/// chunk streams; with gzip it keeps decoded bytes already produced.
+pub(crate) async fn read_body_partial<R: AsyncBufRead + Unpin>(
+    mut body: R,
+    gzip: bool,
+    limit: usize,
+) -> (Vec<u8>, bool) {
+    let mut taken = Vec::new();
+    if gzip {
+        if matches!(body.fill_buf().await, Ok([])) {
+            return (taken, false);
+        }
+        let mut decoder = GzipDecoder::new(body);
+        decoder.multiple_members(true);
+        let error = decoder
+            .take(limit as u64)
+            .read_to_end(&mut taken)
+            .await
+            .err();
+        return (taken, error.is_some());
+    }
+    while taken.len() < limit {
+        match body.fill_buf().await {
+            Ok([]) => return (taken, false),
+            Ok(chunk) => {
+                let take = chunk.len().min(limit - taken.len());
+                taken.extend_from_slice(&chunk[..take]);
+                body.consume(take);
+            }
+            Err(_) => return (taken, true),
+        }
+    }
+    (taken, false)
+}
+
+/// Forwards a body's decoded bytes to `sink` as they arrive; true when a
+/// transport error interrupted it (the bytes already sent stay delivered).
+pub(crate) async fn read_body_stream<R: AsyncBufRead + Unpin>(
+    mut body: R,
+    gzip: bool,
+    limit: usize,
+    sink: &tokio::sync::mpsc::Sender<Bytes>,
+) -> bool {
+    if gzip {
+        let mut decoder = GzipDecoder::new(body);
+        decoder.multiple_members(true);
+        let mut buf = vec![0u8; 32 << 10];
+        let mut sent = 0usize;
+        loop {
+            match decoder.read(&mut buf).await {
+                Ok(0) => return false,
+                Ok(n) => {
+                    let take = n.min(limit.saturating_sub(sent));
+                    if take > 0
+                        && sink
+                            .send(Bytes::copy_from_slice(&buf[..take]))
+                            .await
+                            .is_err()
+                    {
+                        return false;
+                    }
+                    sent += take;
+                    if sent >= limit {
+                        return false;
+                    }
+                }
+                Err(_) => return true,
+            }
+        }
+    }
+    let mut sent = 0usize;
+    while sent < limit {
+        match body.fill_buf().await {
+            Ok([]) => return false,
+            Ok(chunk) => {
+                let take = chunk.len().min(limit - sent);
+                if sink
+                    .send(Bytes::copy_from_slice(&chunk[..take]))
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+                body.consume(take);
+                sent += take;
+            }
+            Err(_) => return true,
+        }
+    }
+    false
 }
 
 /// A body that arrives in chunks, HTTP/2's DATA frames or HTTP/3's, read
@@ -1050,5 +1248,21 @@ mod tests {
         // The new network's connection is kept as the old one was.
         send().await;
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn partial_body_preserves_bytes_before_stream_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let step = Arc::new(AtomicUsize::new(0));
+        let body = ChunkedBody::new(move |_cx: &mut std::task::Context<'_>| {
+            match step.fetch_add(1, Ordering::SeqCst) {
+                0 => std::task::Poll::Ready(Some(Ok(Bytes::from_static(b"01234567")))),
+                1 => std::task::Poll::Ready(Some(Err(std::io::Error::other("reset")))),
+                _ => std::task::Poll::Pending,
+            }
+        });
+        let (partial, truncated) = read_body_partial(body, false, 1024).await;
+        assert_eq!(partial, b"01234567");
+        assert!(truncated);
     }
 }

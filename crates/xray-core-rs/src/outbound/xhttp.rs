@@ -70,6 +70,7 @@ impl XhttpDownloadOutbound {
 pub(super) fn build_xhttp_download(
     stream: &StreamSettings,
     unencrypted_payload: bool,
+    network_changes: Option<&crate::NetworkChanges>,
 ) -> Result<Option<XhttpDownloadOutbound>, CoreError> {
     let StreamTransport::Xhttp(up) = &stream.transport else {
         return Ok(None);
@@ -151,7 +152,12 @@ pub(super) fn build_xhttp_download(
     Ok(Some(XhttpDownloadOutbound {
         server: Target::new(addr, download.port, RoutingNetwork::Tcp),
         connector: carrier::build_connector(&download.stream.security, &download.address),
-        transport: build_xhttp_transport(settings, &download.stream, &download.address)?,
+        transport: build_xhttp_transport(
+            settings,
+            &download.stream,
+            &download.address,
+            network_changes,
+        )?,
         happy_eyeballs: happy_eyeballs_config(&download.stream),
         socket_options: if penetrate {
             DownloadSocketOptions::Upload
@@ -178,6 +184,7 @@ pub(super) fn build_xhttp_transport(
     settings: &XhttpSettings,
     stream: &xray_config::StreamSettings,
     destination: &TargetAddr,
+    network_changes: Option<&crate::NetworkChanges>,
 ) -> Result<XhttpTransport, CoreError> {
     let security = &stream.security;
     let quic_params = stream.quic_params.as_ref();
@@ -231,6 +238,18 @@ pub(super) fn build_xhttp_transport(
         ));
     }
     h3_quic.udp_xicmp = stream.udp_xicmp.as_ref().map(super::carrier::xicmp_config);
+    if stream.udp_turn.is_some() && http_version != XhttpHttpVersion::Http3 {
+        return Err(invalid_xhttp_configuration(
+            "a turn UDP mask requires XHTTP H3",
+        ));
+    }
+    h3_quic.udp_turn = stream.udp_turn.as_ref().map(|turn| {
+        super::carrier::turn_config_with_options(
+            turn,
+            super::socket_options::compile(stream),
+            network_changes,
+        )
+    });
     if stream.udp_salamander.is_some() && http_version != XhttpHttpVersion::Http3 {
         return Err(invalid_xhttp_configuration(
             "a Salamander UDP mask requires XHTTP H3",
@@ -325,6 +344,7 @@ pub(super) fn xhttp_config(
     // headers, while the latter caps listener request heads. The H1/H2 client
     // engines retain their independent defensive 10 MiB response-head cap.
     XhttpConfig::normalize(XhttpConfigInput {
+        h2_params: settings.h2_params.clone(),
         h2_stream_receive_window: settings.h2_stream_receive_window,
         mode: if is_reality
             && settings.download.is_some()

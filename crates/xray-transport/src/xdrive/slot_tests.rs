@@ -391,12 +391,26 @@ async fn restart_after_wal_write_before_ack_delivers_once_for_v07_and_v08() {
         );
         assert_eq!(got.len(), expected.len(), "wide={wide}: loss or duplicate");
         assert_eq!(got, expected, "wide={wide}: data differs");
+        let expected_chunks: usize = parts
+            .iter()
+            .map(|part| {
+                let first = (4 << 10).min(part.len());
+                1 + (part.len() - first).div_ceil(32 << 10)
+            })
+            .sum();
         assert_eq!(
-            delivered_chunks,
-            parts.len(),
+            delivered_chunks, expected_chunks,
             "wide={wide}: duplicate delivery"
         );
         assert_eq!(read_credit.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(
+            dyn_store
+                .read_slot_description(&ring.up.watermark, true)
+                .await
+                .unwrap(),
+            r#"{"m":0,"s":3,"r":0}"#,
+            "wide={wide}: ACK watermark"
+        );
         cancel.cancel();
     }
 }

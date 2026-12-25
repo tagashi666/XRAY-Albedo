@@ -472,3 +472,508 @@ async fn http3_stops_a_long_gzip_body_at_the_limit_and_stops_the_stream() {
         .unwrap();
     assert_eq!(next.body, "ok");
 }
+
+/// Real H2 DATA interruption: 4 bytes arrive, the stream resets, and the
+/// caller resumes with `Range: bytes=4-` on the same connection.
+#[tokio::test]
+async fn http2_media_partial_stream_resumes_with_range_after_reset() {
+    let (client_io, server_io) = tokio::io::duplex(1 << 20);
+    let server = tokio::spawn(async move {
+        let mut connection = h2::server::handshake(server_io).await.unwrap();
+        let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+        assert!(request.headers().get("range").is_none());
+        let (range_tx, range_rx) = tokio::sync::oneshot::channel();
+        let driver = tokio::spawn(async move {
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            let range = request
+                .headers()
+                .get("range")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let response = http::Response::builder()
+                .status(206)
+                .header("content-length", "12")
+                .body(())
+                .unwrap();
+            let mut send = respond.send_response(response, false).unwrap();
+            send.send_data(Bytes::from_static(b"456789abcdef"), true)
+                .unwrap();
+            let _ = range_tx.send(range);
+            let _keep = send;
+            while let Some(Ok(_)) = connection.accept().await {}
+        });
+        let response = http::Response::builder()
+            .status(200)
+            .header("content-length", "16")
+            .body(())
+            .unwrap();
+        let mut send = respond.send_response(response, false).unwrap();
+        send.reserve_capacity(4);
+        let _ = std::future::poll_fn(|cx| send.poll_capacity(cx)).await;
+        send.send_data(Bytes::from_static(b"0123"), false).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        send.send_reset(h2::Reason::INTERNAL_ERROR);
+        let _ = tokio::time::timeout(Duration::from_secs(5), range_rx)
+            .await
+            .expect("second request")
+            .unwrap();
+        driver.abort();
+        "done"
+    });
+    let connection = H2Connection::handshake(Box::new(client_io), None)
+        .await
+        .unwrap();
+    let mut first = request("https://storage.test/slot?alt=media");
+    first.max_body = 1024;
+    let answer = tokio::time::timeout(
+        Duration::from_secs(5),
+        connection.send(&Prepared::new(&first), &Progress::new()),
+    )
+    .await
+    .expect("first answer")
+    .unwrap();
+    assert_eq!(answer.status, 200);
+    assert_eq!(answer.body, "0123");
+    assert!(answer.truncated, "reset must be reported as truncation");
+    let mut second = request("https://storage.test/slot?alt=media");
+    second.max_body = 1024;
+    second
+        .headers
+        .push(("Range".to_owned(), "bytes=4-".to_owned()));
+    let answer = tokio::time::timeout(
+        Duration::from_secs(5),
+        connection.send(&Prepared::new(&second), &Progress::new()),
+    )
+    .await
+    .expect("second answer")
+    .unwrap();
+    assert_eq!(answer.status, 206);
+    assert!(!answer.truncated);
+    assert_eq!(answer.body, "456789abcdef");
+    assert_eq!(
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(b"0123"),
+            String::from_utf8_lossy(&answer.body)
+        ),
+        "0123456789abcdef"
+    );
+    let done = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server finished")
+        .unwrap();
+    assert_eq!(done, "done");
+}
+
+/// Real H3 media interruption: the QUIC connection closes after 4 bytes;
+/// the client reconnects and fetches the remainder with `Range: bytes=4-`.
+#[tokio::test]
+async fn http3_media_partial_stream_resumes_with_range_after_connection_close() {
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use sha2::{Digest, Sha256};
+    let certified = rcgen::generate_simple_self_signed(vec!["storage.test".to_owned()]).unwrap();
+    let der = certified.cert.der().clone();
+    let pin: [u8; 32] = Sha256::digest(&der).into();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        certified.signing_key.serialize_der(),
+    ));
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![der], key)
+        .unwrap();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    let endpoint = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(Arc::new(crypto)),
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+    )
+    .unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut seen_range = None;
+        for index in 0..2 {
+            let connection = endpoint.accept().await.unwrap().await.unwrap();
+            let closer = connection.clone();
+            let mut h3 = h3::server::builder()
+                .build::<_, Bytes>(h3_quinn::Connection::new(connection))
+                .await
+                .unwrap();
+            let resolver = h3.accept().await.unwrap().unwrap();
+            let (request, mut stream) = resolver.resolve_request().await.unwrap();
+            if index == 0 {
+                assert!(request.headers().get("range").is_none());
+                let response = http::Response::builder()
+                    .status(200)
+                    .header("content-length", "16")
+                    .body(())
+                    .unwrap();
+                stream.send_response(response).await.unwrap();
+                stream.send_data(Bytes::from_static(b"0123")).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                closer.close(0u32.into(), b"interrupted");
+            } else {
+                seen_range = request
+                    .headers()
+                    .get("range")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                let response = http::Response::builder()
+                    .status(206)
+                    .header("content-length", "12")
+                    .body(())
+                    .unwrap();
+                stream.send_response(response).await.unwrap();
+                stream
+                    .send_data(Bytes::from_static(b"456789abcdef"))
+                    .await
+                    .unwrap();
+                let _ = stream.finish().await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        }
+        seen_range
+    });
+    let dialer = ServiceDialer {
+        dialer: TransportDialer::system().unwrap(),
+        resolver: Arc::new(crate::SystemDnsResolver),
+        tls: TlsClientConfig {
+            server_name: "storage.test".to_owned(),
+            allow_insecure: false,
+            pinned_peer_cert_sha256: vec![pin],
+            verify_peer_cert_by_name: Vec::new(),
+            alpn: vec!["h3".to_owned()],
+            fingerprint: None,
+        },
+        fronting: None,
+        keep_alive: None,
+        h3: Some(crate::stream::H3QuicConfig::default()),
+    };
+    let client = ServiceClient::new(
+        Arc::new(dialer),
+        Arc::new(Mutex::new(Default::default())),
+        1,
+    );
+    let mut first = request(&format!("https://{addr}/slot?alt=media"));
+    first.max_body = 1024;
+    let answer = tokio::time::timeout(Duration::from_secs(10), client.send(&first))
+        .await
+        .expect("first answer")
+        .unwrap();
+    assert_eq!(answer.status, 200);
+    assert_eq!(answer.body, "0123");
+    assert!(
+        answer.truncated,
+        "connection close must be reported as truncation"
+    );
+    let mut second = request(&format!("https://{addr}/slot?alt=media"));
+    second.max_body = 1024;
+    second
+        .headers
+        .push(("Range".to_owned(), "bytes=4-".to_owned()));
+    let answer = tokio::time::timeout(Duration::from_secs(10), client.send(&second))
+        .await
+        .expect("second answer")
+        .unwrap();
+    assert_eq!(answer.status, 206);
+    assert!(!answer.truncated);
+    assert_eq!(answer.body, "456789abcdef");
+    assert_eq!(
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(b"0123"),
+            String::from_utf8_lossy(&answer.body)
+        ),
+        "0123456789abcdef"
+    );
+    let range = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server finished")
+        .unwrap();
+    assert_eq!(range.as_deref(), Some("bytes=4-"));
+}
+
+/// A Drive storage over a local HTTPS server with the given certificate pin.
+fn drive_over(
+    addr: SocketAddr,
+    pin: Option<[u8; 32]>,
+    h3: Option<crate::stream::H3QuicConfig>,
+) -> super::drive::DriveStorage {
+    use super::drive::{DriveShared, DriveStorage, DriveUrls};
+    use super::http_storage::HttpShared;
+    use crate::stream::XhttpXmuxPolicy;
+
+    let tls = TlsClientConfig {
+        server_name: "storage.test".to_owned(),
+        allow_insecure: false,
+        pinned_peer_cert_sha256: pin.into_iter().collect(),
+        verify_peer_cert_by_name: Vec::new(),
+        alpn: if h3.is_some() {
+            vec!["h3".to_owned()]
+        } else {
+            Vec::new()
+        },
+        fingerprint: None,
+    };
+    let dialer = ServiceDialer {
+        dialer: TransportDialer::system().unwrap(),
+        resolver: Arc::new(crate::SystemDnsResolver),
+        tls,
+        fronting: None,
+        keep_alive: None,
+        h3,
+    };
+    let http = Arc::new(HttpShared::new(dialer, XhttpXmuxPolicy::default(), 4));
+    let secrets = ["id", "secret", "refresh"].map(|s| zeroize::Zeroizing::new(s.to_owned()));
+    let mut shared = DriveShared::new("folder-id", &secrets, http).unwrap();
+    let base = format!("https://{addr}");
+    shared.urls = DriveUrls {
+        token: format!("{base}/token"),
+        files: format!("{base}/drive/v3/files"),
+        upload: format!("{base}/upload/drive/v3/files?uploadType=multipart&fields=id,name"),
+    };
+    shared.backoff = Duration::from_millis(2);
+    shared.cooldown = Duration::from_millis(50);
+    let shared = Arc::new(shared);
+    let session = shared.http.session();
+    DriveStorage::new(shared, session)
+}
+
+/// `read_slot_body_lane` itself follows an H2 stream reset with `Range`
+/// on the same connection, with no manual second request.
+#[tokio::test]
+async fn http2_read_slot_body_lane_resumes_after_reset_automatically() {
+    use super::slots::SlotProtocolStore;
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use sha2::{Digest, Sha256};
+
+    let certified = rcgen::generate_simple_self_signed(vec!["storage.test".to_owned()]).unwrap();
+    let der = certified.cert.der().clone();
+    let pin: [u8; 32] = Sha256::digest(&der).into();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        certified.signing_key.serialize_der(),
+    ));
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![der], key)
+        .unwrap();
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ranges = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let seen = Arc::clone(&ranges);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let Ok(socket) = acceptor.accept(socket).await else {
+                    return;
+                };
+                let Ok(mut connection) = h2::server::handshake(socket).await else {
+                    return;
+                };
+                while let Some(Ok((request, mut respond))) = connection.accept().await {
+                    let path = request.uri().path().to_owned();
+                    let range = request
+                        .headers()
+                        .get("range")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    if path == "/token" {
+                        let answer = br#"{"access_token":"tok","expires_in":3600}"#;
+                        let response = http::Response::builder()
+                            .status(200)
+                            .header("content-length", answer.len())
+                            .body(())
+                            .unwrap();
+                        if let Ok(mut send) = respond.send_response(response, false) {
+                            let _ = send.send_data(Bytes::from_static(answer), true);
+                        }
+                        continue;
+                    }
+                    seen.lock().unwrap().push(range.clone());
+                    if range.is_none() {
+                        let response = http::Response::builder()
+                            .status(200)
+                            .header("content-length", "16")
+                            .body(())
+                            .unwrap();
+                        let Ok(mut send) = respond.send_response(response, false) else {
+                            continue;
+                        };
+                        if send.send_data(Bytes::from_static(b"0123"), false).is_ok() {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(40),
+                                connection.accept(),
+                            )
+                            .await;
+                            send.send_reset(h2::Reason::INTERNAL_ERROR);
+                        }
+                    } else {
+                        let rest = b"456789abcdef";
+                        let response = http::Response::builder()
+                            .status(206)
+                            .header("content-length", rest.len())
+                            .body(())
+                            .unwrap();
+                        if let Ok(mut send) = respond.send_response(response, false) {
+                            let _ = send.send_data(Bytes::from_static(rest), true);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let storage = drive_over(addr, Some(pin), None);
+    let body = tokio::time::timeout(
+        Duration::from_secs(10),
+        storage.read_slot_body_lane("slot", true),
+    )
+    .await
+    .expect("the automatic resume answers")
+    .unwrap();
+    assert_eq!(body.as_ref(), b"0123456789abcdef");
+    let ranges = ranges.lock().unwrap().clone();
+    assert_eq!(ranges.len(), 2, "one GET and one resumed GET: {ranges:?}");
+    assert!(ranges[0].is_none());
+    assert_eq!(ranges[1].as_deref(), Some("bytes=4-"));
+    server.abort();
+}
+
+/// `read_slot_body_lane` itself reconnects after an H3 QUIC close and asks
+/// for the remainder with `Range`, with no manual second request.
+#[tokio::test]
+async fn http3_read_slot_body_lane_resumes_after_connection_close_automatically() {
+    use super::slots::SlotProtocolStore;
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use sha2::{Digest, Sha256};
+
+    let certified = rcgen::generate_simple_self_signed(vec!["storage.test".to_owned()]).unwrap();
+    let der = certified.cert.der().clone();
+    let pin: [u8; 32] = Sha256::digest(&der).into();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        certified.signing_key.serialize_der(),
+    ));
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![der], key)
+        .unwrap();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    let endpoint = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(Arc::new(crypto)),
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+    )
+    .unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    let ranges = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let seen = Arc::clone(&ranges);
+    let server = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let Ok(connection) = incoming.await else {
+                continue;
+            };
+            let closer = connection.clone();
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let Ok(mut h3) = h3::server::builder()
+                    .build::<_, Bytes>(h3_quinn::Connection::new(connection))
+                    .await
+                else {
+                    return;
+                };
+                loop {
+                    let Ok(Some(resolver)) = h3.accept().await else {
+                        break;
+                    };
+                    let Ok((request, mut stream)) = resolver.resolve_request().await else {
+                        break;
+                    };
+                    let path = request.uri().path().to_owned();
+                    let range = request
+                        .headers()
+                        .get("range")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    if path == "/token" {
+                        let answer = br#"{"access_token":"tok","expires_in":3600}"#;
+                        let response = http::Response::builder()
+                            .status(200)
+                            .header("content-length", answer.len())
+                            .body(())
+                            .unwrap();
+                        if stream.send_response(response).await.is_err() {
+                            break;
+                        }
+                        if stream.send_data(Bytes::from_static(answer)).await.is_err() {
+                            break;
+                        }
+                        let _ = stream.finish().await;
+                        continue;
+                    }
+                    seen.lock().unwrap().push(range.clone());
+                    if range.is_none() {
+                        let response = http::Response::builder()
+                            .status(200)
+                            .header("content-length", "16")
+                            .body(())
+                            .unwrap();
+                        if stream.send_response(response).await.is_err() {
+                            break;
+                        }
+                        if stream.send_data(Bytes::from_static(b"0123")).await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        closer.close(0u32.into(), b"interrupted");
+                        break;
+                    } else {
+                        let rest = b"456789abcdef";
+                        let response = http::Response::builder()
+                            .status(206)
+                            .header("content-length", rest.len())
+                            .body(())
+                            .unwrap();
+                        if stream.send_response(response).await.is_err() {
+                            break;
+                        }
+                        let _ = stream.send_data(Bytes::from_static(rest)).await;
+                        let _ = stream.finish().await;
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                }
+            });
+        }
+    });
+    let storage = drive_over(
+        addr,
+        Some(pin),
+        Some(crate::stream::H3QuicConfig::default()),
+    );
+    let body = tokio::time::timeout(
+        Duration::from_secs(10),
+        storage.read_slot_body_lane("slot", true),
+    )
+    .await
+    .expect("the automatic H3 resume answers")
+    .unwrap();
+    assert_eq!(body.as_ref(), b"0123456789abcdef");
+    let ranges = ranges.lock().unwrap().clone();
+    assert_eq!(ranges.len(), 2, "one GET and one resumed GET: {ranges:?}");
+    assert!(ranges[0].is_none());
+    assert_eq!(ranges[1].as_deref(), Some("bytes=4-"));
+    server.abort();
+}

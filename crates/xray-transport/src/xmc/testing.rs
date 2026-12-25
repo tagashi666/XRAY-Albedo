@@ -39,6 +39,12 @@ pub(crate) struct Server {
     pub(crate) profiles: Vec<XmcProfile>,
     /// A profile it confirms instead of the client's.
     pub(crate) confirm: Option<XmcProfile>,
+    /// Sends a login custom query before Login Finished.
+    pub(crate) send_query: bool,
+    /// Sends a login cookie request before Login Finished.
+    pub(crate) send_cookie: bool,
+    /// Sends Set Compression before Login Finished.
+    pub(crate) send_compression: bool,
 }
 
 impl Server {
@@ -48,6 +54,9 @@ impl Server {
             key_password: password.to_owned(),
             profiles,
             confirm: None,
+            send_query: false,
+            send_cookie: false,
+            send_compression: false,
         }
     }
 
@@ -135,6 +144,32 @@ impl Server {
             )
             .await;
         };
+        if self.send_query {
+            let mut query = Vec::new();
+            varint(&mut query, 42);
+            conn.write_packet(0x04, &query).await?;
+            let (id, answer) = conn.read_packet().await?;
+            let mut fields = Fields(&answer);
+            if id != 0x02 || fields.varint()? != 42 || fields.boolean()? {
+                return Err(invalid("bad custom query answer"));
+            }
+        }
+        if self.send_cookie {
+            let mut request = Vec::new();
+            string(&mut request, "cookie:key");
+            conn.write_packet(0x05, &request).await?;
+            let (id, answer) = conn.read_packet().await?;
+            let mut fields = Fields(&answer);
+            if id != 0x04 || fields.string()? != b"cookie:key" || fields.boolean()? {
+                return Err(invalid("bad cookie response"));
+            }
+        }
+        if self.send_compression {
+            let mut threshold = Vec::new();
+            varint(&mut threshold, 256);
+            conn.write_packet(0x03, &threshold).await?;
+            conn.set_compression(true);
+        }
         let confirmed = self.confirm.as_ref().unwrap_or(found);
         let mut success = confirmed.uuid.to_vec();
         string(&mut success, &confirmed.username);
@@ -143,16 +178,18 @@ impl Server {
         string(&mut success, &confirmed.textures_value);
         success.push(1);
         string(&mut success, &confirmed.textures_signature);
+        if seen.version >= 776 {
+            success.extend_from_slice(&[0x55; 16]);
+        }
         conn.write_packet(0x02, &success).await?;
 
-        // `readPacketWithLength`: Login Acknowledged, empty.
-        let (length, header) = conn.read_varint().await?;
-        let mut body = vec![0u8; length as usize];
-        conn.read_exact(&mut body).await?;
-        if body != [0x03] {
+        // Login Acknowledged, empty: the plain frame length is 2 whether or
+        // not Set Compression wraps it.
+        let (ack_id, ack_data) = conn.read_packet().await?;
+        if ack_id != 0x03 || !ack_data.is_empty() {
             return Err(invalid("bad login acknowledged packet"));
         }
-        padding::run(conn, &padding::schedule(), false, header + body.len()).await?;
+        padding::run(conn, &padding::schedule(), false, 2, "xmc:pad", 0x01).await?;
         Ok(seen)
     }
 }

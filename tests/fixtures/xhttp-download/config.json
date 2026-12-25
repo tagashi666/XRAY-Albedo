@@ -951,9 +951,14 @@
           }
         }
       },
-      "rustAccept": false,
+      "rustAccept": true,
       "goAccept": true,
-      "errorSuffix": "downloadSettings.unrecognized"
+      "download": {
+        "address": "127.0.0.1",
+        "port": 8443,
+        "path": "/down",
+        "host": "download.test"
+      }
     },
     {
       "name": "public-plaintext",

@@ -233,6 +233,118 @@ fn udp_header_custom_reaches_xhttp_h3_and_not_xhttp_h2() {
 }
 
 #[test]
+fn turn_reaches_udp_carriers_and_direct_masks() {
+    let turn = json!({"type":"turn","settings":{"servers":[
+        {"server":"turn:turn.example.com:3478?transport=udp","username":"u","password":"p"}],
+        "timeout":1500,"lifetime":120,"idle":30,"noChannelBind":true}});
+    let expected = xray_transport::turn::TurnConfig {
+        servers: vec![xray_transport::turn::TurnServer {
+            server: "turn.example.com:3478".into(),
+            username: "u".into(),
+            password: zeroize::Zeroizing::new("p".into()),
+        }],
+        timeout_ms: 1500,
+        lifetime_secs: 120,
+        idle_secs: 30,
+        no_channel_bind: true,
+        socket_options: None,
+        network_changes: None,
+    };
+    let server = TargetAddr::Domain("server.example".into());
+    let kcp = vless(json!({"network":"kcp","finalmask":{"udp":[turn.clone()]}}));
+    let transport = build_connector(&kcp.stream.security, &server);
+    let TransportLayer::Kcp(layer) =
+        build_transport_layer(&kcp.stream, &server, 443, &transport, VLESS_PATHS).unwrap()
+    else {
+        panic!("not mKCP")
+    };
+    assert_eq!(layer.turn.as_deref(), Some(&expected));
+
+    let h3 = vless(json!({"network":"xhttp","security":"tls",
+        "tlsSettings":{"serverName":"server.example","alpn":["h3"]},
+        "finalmask":{"udp":[turn.clone()],"quicParams":{"disableChromeParrot":true}}}));
+    let transport = build_connector(&h3.stream.security, &server);
+    let TransportLayer::Xhttp(xhttp) =
+        build_transport_layer(&h3.stream, &server, 443, &transport, VLESS_PATHS).unwrap()
+    else {
+        panic!("not xhttp")
+    };
+    assert_eq!(xhttp.h3_quic_config().udp_turn.as_deref(), Some(&expected));
+
+    let freedom = xray_config::parse_xray_json_legacy(
+        &json!({"outbounds":[{"protocol":"freedom",
+            "streamSettings":{"finalmask":{"udp":[turn.clone()]}}}]})
+        .to_string(),
+    )
+    .unwrap()
+    .config;
+    let masks = direct_udp_masks(&freedom.outbounds[0].stream)
+        .unwrap()
+        .unwrap();
+    assert_eq!(masks.turn.as_deref(), Some(&expected));
+
+    let mut h2 = h3.clone();
+    let StreamSecurity::Tls(tls) = &mut h2.stream.security else {
+        panic!("not tls")
+    };
+    tls.alpn = vec!["h2".into()];
+    assert!(build_transport_layer(&h2.stream, &server, 443, &transport, VLESS_PATHS).is_err());
+
+    // The same TurnConfig reaches carriers through the NetworkChanges-aware
+    // builders used by OutboundFactory.
+    let changes = crate::NetworkChanges::default();
+    let kcp_transport = build_connector(&kcp.stream.security, &server);
+    let TransportLayer::Kcp(layer) = build_transport_layer_with_network_changes(
+        &kcp.stream,
+        &server,
+        443,
+        &kcp_transport,
+        VLESS_PATHS,
+        Some(&changes),
+    )
+    .unwrap() else {
+        panic!("not mKCP")
+    };
+    assert_eq!(
+        layer
+            .turn
+            .as_ref()
+            .and_then(|turn| turn.network_changes.as_ref()),
+        Some(&changes)
+    );
+    let h3_transport = build_connector(&h3.stream.security, &server);
+    let TransportLayer::Xhttp(xhttp) = build_transport_layer_with_network_changes(
+        &h3.stream,
+        &server,
+        443,
+        &h3_transport,
+        VLESS_PATHS,
+        Some(&changes),
+    )
+    .unwrap() else {
+        panic!("not xhttp")
+    };
+    assert_eq!(
+        xhttp
+            .h3_quic_config()
+            .udp_turn
+            .as_ref()
+            .and_then(|turn| turn.network_changes.as_ref()),
+        Some(&changes)
+    );
+    let masks = direct_udp_masks_with_network_changes(&freedom.outbounds[0].stream, Some(&changes))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        masks
+            .turn
+            .as_ref()
+            .and_then(|turn| turn.network_changes.as_ref()),
+        Some(&changes)
+    );
+}
+
+#[test]
 fn the_core_takes_udp_sudoku_on_every_udp_carrier() {
     let sudoku = json!({"type":"sudoku","settings":{"password":"synthetic-sudoku"}});
     let core = |outbound: Value| {

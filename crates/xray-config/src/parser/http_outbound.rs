@@ -91,7 +91,6 @@ impl Parser<'_> {
             self.error(user_path, "HTTP outbound user must be an object");
             return None;
         }
-        self.reject_unknown_fields(user, &user_path, &surface::HTTP_OUTBOUND_USER);
         if user.get("user").is_none() {
             self.error(
                 user_path,

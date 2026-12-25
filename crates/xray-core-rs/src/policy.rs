@@ -578,6 +578,7 @@ mod tests {
                     udp_xdns: None,
                     udp_realm: None,
                     udp_xicmp: None,
+                    udp_turn: None,
                     udp_salamander: None,
                     raw_http_header: None,
                     udp_sudoku: None,

@@ -23,6 +23,7 @@ mod stream;
 mod sudoku;
 mod tproxy;
 mod trojan;
+mod turn;
 mod vless;
 mod vmess;
 mod wireguard;
@@ -459,12 +460,11 @@ fn parse_xray_json_with_loader_and_options(
 ) -> Result<ParsedConfig, ConfigParseError> {
     // Xray-core strips comments from every local configuration before
     // decoding it (`infra/conf/serial/loader.go`, `DecodeJSONConfig`).
-    let value =
-        serde_json::from_str::<Value>(&crate::json_comments::strip(raw)).map_err(|err| {
-            ConfigParseError {
-                diagnostics: vec![Diagnostic::error("$", err.to_string())],
-            }
-        })?;
+    let value = crate::json_raw::parse_json(&crate::json_comments::strip(raw)).map_err(|err| {
+        ConfigParseError {
+            diagnostics: vec![Diagnostic::error("$", err.to_string())],
+        }
+    })?;
 
     let mut parser = Parser {
         root: &value,
@@ -2443,6 +2443,12 @@ impl Parser<'_> {
         base_path: &str,
         allowed: &surface::ObjectFields,
     ) {
+        // Both modes follow Go's encoding/json: unknown object keys are
+        // ignored. Removed legacy forms, wrong types and missing required
+        // fields are checked explicitly by their parsers.
+        let _ = (value, base_path, allowed);
+        return;
+        #[allow(unreachable_code)]
         let Some(object) = value.as_object() else {
             return;
         };

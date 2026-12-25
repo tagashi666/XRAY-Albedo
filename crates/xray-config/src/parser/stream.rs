@@ -88,6 +88,7 @@ impl Parser<'_> {
         let udp_xdns = self.parse_udp_xdns(stream, index);
         let udp_realm = self.parse_udp_realm(stream, index);
         let udp_xicmp = self.parse_udp_xicmp(stream, index);
+        let udp_turn = self.parse_udp_turn(stream, index);
         let socket_options = self.parse_socket_options(stream, index);
         if let Some(stream) = stream {
             self.validate_stream_settings_compatibility(stream, index);
@@ -188,6 +189,35 @@ impl Parser<'_> {
                     &path,
                     "a sudoku UDP mask cannot run under xdns on freedom or WireGuard: its datagrams exceed the 4096 bytes an xdns packet takes",
                 );
+            }
+        }
+        if udp_turn.is_some() {
+            let has = |kind: &str| {
+                stream
+                    .and_then(|s| s.pointer("/finalmask/udp"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|masks| {
+                        masks.iter().any(|mask| {
+                            mask.get("type")
+                                .and_then(Value::as_str)
+                                .is_some_and(|t| crate::go_lowercase(t) == kind)
+                        })
+                    })
+            };
+            let path = format!("$.outbounds[{index}].streamSettings.finalmask.udp");
+            if !udp_carrier {
+                self.error(
+                    &path,
+                    "a turn UDP mask requires mKCP, Hysteria, XHTTP with exact h3 ALPN, MASQUE, XDRIVE over HTTP/3, freedom or WireGuard",
+                );
+            }
+            for other in ["udphop", "xdns", "realm", "xicmp"] {
+                if has(other) {
+                    self.error(
+                        &path,
+                        format!("a turn UDP mask cannot be combined with {other}"),
+                    );
+                }
             }
         }
         if udp_realm.is_some() {
@@ -389,6 +419,7 @@ impl Parser<'_> {
             udp_xdns,
             udp_realm,
             udp_xicmp,
+            udp_turn,
             udp_noise,
             udp_salamander,
             socket_options,

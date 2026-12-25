@@ -5,6 +5,10 @@ use thiserror::Error;
 const HEADER_LEN: usize = 5;
 const USER_ID_LEN: usize = 16;
 const MAX_CONTENT_LEN: usize = u16::MAX as usize;
+/// Xray-core's `buf.Size` and `XtlsPadding` overhead (21 bytes).
+const XRAY_BUFFER_SIZE: usize = 8192;
+const XRAY_PADDING_OVERHEAD: usize = 21;
+const MAX_BUFFER_CONTENT: usize = XRAY_BUFFER_SIZE - XRAY_PADDING_OVERHEAD;
 pub const DEFAULT_VISION_SEED: [u32; 4] = [900, 500, 900, 256];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,18 +127,20 @@ impl VisionPadding {
         long_padding: bool,
         deterministic_extra_padding: u16,
     ) -> usize {
+        let max_padding = MAX_BUFFER_CONTENT.saturating_sub(content_len);
         if deterministic_extra_padding != 0 {
-            return deterministic_extra_padding as usize;
+            return (deterministic_extra_padding as usize).min(max_padding);
         }
 
-        if long_padding && content_len < self.seed[0] as usize {
+        let padding_len = if long_padding && content_len < self.seed[0] as usize {
             let padding_len = (self.seed[2] as usize)
                 .saturating_sub(content_len)
                 .saturating_add(random_padding_len(self.seed[1]));
             padding_len.min(MAX_CONTENT_LEN)
         } else {
             random_padding_len(self.seed[3]).min(MAX_CONTENT_LEN)
-        }
+        };
+        padding_len.min(max_padding)
     }
 }
 

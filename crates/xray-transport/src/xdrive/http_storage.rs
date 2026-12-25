@@ -8,10 +8,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bytes::Bytes;
 use tokio::time::Instant;
 
 use super::client::{
     Http1Hosts, ServiceClient, ServiceDialer, ServiceError, ServiceRequest, ServiceResponse,
+    ServiceResponseHead,
 };
 use super::redirect::{follow, Followed};
 use super::xmux::{SessionLease, XmuxConn, XmuxManager};
@@ -56,6 +58,49 @@ impl PoolConn {
         self.inflight.fetch_add(1, Ordering::AcqRel);
         let _inflight = Inflight(self);
         self.client.send(request).await
+    }
+
+    async fn send_stream(
+        &self,
+        request: &ServiceRequest,
+        sink: tokio::sync::mpsc::Sender<Bytes>,
+    ) -> Result<ServiceResponse, ServiceError> {
+        struct Inflight<'a>(&'a PoolConn);
+        impl Drop for Inflight<'_> {
+            fn drop(&mut self) {
+                let conn = self.0;
+                if conn.inflight.fetch_sub(1, Ordering::AcqRel) == 1
+                    && conn.closing.load(Ordering::Acquire)
+                {
+                    conn.client.close();
+                }
+            }
+        }
+        self.inflight.fetch_add(1, Ordering::AcqRel);
+        let _inflight = Inflight(self);
+        self.client.send_stream(request, sink).await
+    }
+
+    async fn send_stream_with_head(
+        &self,
+        request: &ServiceRequest,
+        sink: tokio::sync::mpsc::Sender<Bytes>,
+        head: Option<tokio::sync::oneshot::Sender<ServiceResponseHead>>,
+    ) -> Result<ServiceResponse, ServiceError> {
+        struct Inflight<'a>(&'a PoolConn);
+        impl Drop for Inflight<'_> {
+            fn drop(&mut self) {
+                let conn = self.0;
+                if conn.inflight.fetch_sub(1, Ordering::AcqRel) == 1
+                    && conn.closing.load(Ordering::Acquire)
+                {
+                    conn.client.close();
+                }
+            }
+        }
+        self.inflight.fetch_add(1, Ordering::AcqRel);
+        let _inflight = Inflight(self);
+        self.client.send_stream_with_head(request, sink, head).await
     }
 }
 
@@ -143,6 +188,56 @@ impl SessionHttp {
     /// A request begun at `began` timed out; see [`SessionLease::stalled`].
     pub(crate) fn stalled(&self, began: Instant) {
         self.lease.stalled(began);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn send_stream(
+        &self,
+        request: &ServiceRequest,
+        sink: tokio::sync::mpsc::Sender<Bytes>,
+    ) -> Result<ServiceResponse, ServiceError> {
+        let Some(client) = self.lease.next() else {
+            return Err(ServiceError::Request("the session is closed".to_owned()));
+        };
+        let answer = client.conn.send_stream(request, sink).await;
+        if answer.is_ok() {
+            self.lease.served(&client);
+        }
+        answer
+    }
+
+    /// A media request whose body chunks arrive on `sink` as they are read.
+    #[allow(dead_code)]
+    pub(crate) async fn send_stream_following(
+        &self,
+        request: Followed,
+        sink: tokio::sync::mpsc::Sender<Bytes>,
+    ) -> Result<ServiceResponse, ServiceError> {
+        self.send_stream_following_with_head(request, sink, None)
+            .await
+    }
+
+    pub(crate) async fn send_stream_following_with_head(
+        &self,
+        request: Followed,
+        sink: tokio::sync::mpsc::Sender<Bytes>,
+        mut head: Option<tokio::sync::oneshot::Sender<ServiceResponseHead>>,
+    ) -> Result<ServiceResponse, ServiceError> {
+        follow(request, |hop| {
+            let sink = sink.clone();
+            let head = head.take();
+            async move {
+                let Some(client) = self.lease.next() else {
+                    return Err(ServiceError::Request("the session is closed".to_owned()));
+                };
+                let answer = client.conn.send_stream_with_head(&hop, sink, head).await;
+                if answer.is_ok() {
+                    self.lease.served(&client);
+                }
+                answer
+            }
+        })
+        .await
     }
 
     /// A request and the redirects its answers give, each hop over the

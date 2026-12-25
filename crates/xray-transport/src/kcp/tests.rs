@@ -18,6 +18,7 @@ fn config(masks: Vec<KcpMask>) -> KcpConfig {
         xdns: None,
         realm: None,
         xicmp: None,
+        turn: None,
     }
 }
 
@@ -461,6 +462,56 @@ async fn the_system_tells_the_source_address_without_sending() {
 
 /// A change of network reaches a connection that waits for a standalone
 /// reply, which holds its driver for as long as none comes.
+#[tokio::test]
+async fn turn_carries_masked_kcp_through_scripted_turn() {
+    let server =
+        crate::turn::test_server::FakeTurn::start(crate::turn::test_server::ServerAuth::Good).await;
+    let masks = vec![KcpMask::Original];
+    let (peer, _seen) = echo_peer(masks.clone()).await;
+    let mut settings = config(masks);
+    settings.turn = Some(server.config("user", "pass", 60, 10, false));
+    let mut stream = connect(&[peer], None, &settings, None, None)
+        .await
+        .expect("turn kcp connect");
+    stream.write_all(b"masked-via-turn").await.unwrap();
+    let mut echoed = vec![0u8; b"masked-via-turn".len()];
+    stream.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"masked-via-turn");
+}
+
+#[tokio::test]
+#[ignore = "requires XRAY_TURN_SERVER pointing at a Pion TURN server"]
+async fn turn_carries_masked_kcp_over_pion() {
+    let server = std::env::var("XRAY_TURN_SERVER").expect("XRAY_TURN_SERVER");
+    let user = std::env::var("XRAY_TURN_USER").unwrap_or_else(|_| "user".to_owned());
+    let pass = std::env::var("XRAY_TURN_PASS").unwrap_or_else(|_| "pass".to_owned());
+    let masks = vec![KcpMask::Original];
+    let (peer, seen) = echo_peer(masks.clone()).await;
+    let mut settings = config(masks);
+    settings.turn = Some(Arc::new(crate::turn::TurnConfig {
+        servers: vec![crate::turn::TurnServer {
+            server,
+            username: user,
+            password: zeroize::Zeroizing::new(pass),
+        }],
+        timeout_ms: 3000,
+        lifetime_secs: 60,
+        idle_secs: 1,
+        no_channel_bind: false,
+        socket_options: None,
+        network_changes: None,
+    }));
+    let mut stream = connect(&[peer], None, &settings, None, None)
+        .await
+        .expect("turn kcp connect");
+    stream.write_all(b"masked-via-turn").await.unwrap();
+    let mut echoed = vec![0u8; b"masked-via-turn".len()];
+    stream.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"masked-via-turn");
+    let raw = seen.lock().unwrap().raw.clone();
+    assert!(!raw.is_empty());
+}
+
 #[tokio::test]
 async fn a_network_change_fails_a_connection_waiting_for_a_standalone_reply() {
     use crate::header_custom::HeaderCustomUdpConfig;

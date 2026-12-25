@@ -429,7 +429,6 @@
       "objects": {
         "VLESS": "/outbounds/0/settings",
         "VLESS_SERVER": "/outbounds/0/settings/vnext/0",
-        "VLESS_USER": "/outbounds/0/settings/vnext/0/users/0",
         "STREAM": "/outbounds/0/streamSettings",
         "TLS": "/outbounds/0/streamSettings/tlsSettings",
         "RAW": "/outbounds/0/streamSettings/rawSettings",
@@ -1438,8 +1437,7 @@
     },
     {
       "name": "fake-ip-ipv6",
-      "accepted": false,
-      "errorPath": "$.dns.fakeIp.ipv6Pool",
+      "accepted": true,
       "base": "dns-policy",
       "set": {
         "/dns/fakeIp/ipv6Pool": "2001:db8::/64"
@@ -2756,8 +2754,7 @@
         }
       },
       "objects": {
-        "VMESS_SERVER": "/outbounds/0/settings/vnext/0",
-        "VMESS_USER": "/outbounds/0/settings/vnext/0/users/0"
+        "VMESS_SERVER": "/outbounds/0/settings/vnext/0"
       }
     },
     {
@@ -3019,8 +3016,7 @@
       },
       "objects": {
         "SOCKS_OUTBOUND": "/outbounds/0/settings",
-        "SOCKS_OUTBOUND_SERVER": "/outbounds/0/settings/servers/0",
-        "SOCKS_OUTBOUND_USER": "/outbounds/0/settings/servers/0/users/0"
+        "SOCKS_OUTBOUND_SERVER": "/outbounds/0/settings/servers/0"
       }
     },
     {
@@ -3266,8 +3262,7 @@
       },
       "objects": {
         "HTTP_OUTBOUND": "/outbounds/0/settings",
-        "HTTP_OUTBOUND_SERVER": "/outbounds/0/settings/servers/0",
-        "HTTP_OUTBOUND_USER": "/outbounds/0/settings/servers/0/users/0"
+        "HTTP_OUTBOUND_SERVER": "/outbounds/0/settings/servers/0"
       }
     },
     {
@@ -5253,12 +5248,11 @@
     },
     {
       "name": "header-custom-udp-delay",
-      "accepted": false,
+      "accepted": true,
       "base": "header-custom-udp",
       "set": {
         "/outbounds/0/streamSettings/finalmask/udp/0/settings/client/0/delay": 1
-      },
-      "errorPath": "$.outbounds[0].streamSettings.finalmask.udp[0].settings.client[0].delay"
+      }
     },
     {
       "name": "sudoku-tcp",
@@ -5390,12 +5384,11 @@
     },
     {
       "name": "sudoku-unknown-field",
-      "accepted": false,
+      "accepted": true,
       "base": "sudoku-tcp",
       "set": {
         "/outbounds/0/streamSettings/finalmask/tcp/0/settings/seed": 1
-      },
-      "errorPath": "$.outbounds[0].streamSettings.finalmask.tcp[0].settings.seed"
+      }
     },
     {
       "name": "xmc-tcp",
@@ -5541,12 +5534,11 @@
     },
     {
       "name": "xmc-unknown-field",
-      "accepted": false,
+      "accepted": true,
       "base": "xmc-tcp",
       "set": {
         "/outbounds/0/streamSettings/finalmask/tcp/0/settings/seed": 1
-      },
-      "errorPath": "$.outbounds[0].streamSettings.finalmask.tcp[0].settings.seed"
+      }
     },
     {
       "name": "xdns-udp-kcp",
@@ -5662,12 +5654,11 @@
     },
     {
       "name": "xdns-unknown-field",
-      "accepted": false,
+      "accepted": true,
       "base": "xdns-udp-kcp",
       "set": {
         "/outbounds/0/streamSettings/finalmask/udp/1/settings/seed": 1
-      },
-      "errorPath": "$.outbounds[0].streamSettings.finalmask.udp[1].settings.seed"
+      }
     },
     {
       "name": "realm-udp-kcp",
@@ -5801,12 +5792,11 @@
     },
     {
       "name": "realm-unknown-field",
-      "accepted": false,
+      "accepted": true,
       "base": "realm-udp-kcp",
       "set": {
         "/outbounds/0/streamSettings/finalmask/udp/1/settings/seed": 1
-      },
-      "errorPath": "$.outbounds[0].streamSettings.finalmask.udp[1].settings.seed"
+      }
     },
     {
       "name": "xicmp-udp-kcp",
@@ -5892,12 +5882,11 @@
     },
     {
       "name": "xicmp-unknown-field",
-      "accepted": false,
+      "accepted": true,
       "base": "xicmp-udp-kcp",
       "set": {
         "/outbounds/0/streamSettings/finalmask/udp/1/settings/seed": 1
-      },
-      "errorPath": "$.outbounds[0].streamSettings.finalmask.udp[1].settings.seed"
+      }
     },
     {
       "name": "xdrive",
@@ -6335,6 +6324,76 @@
           "domainStrategy": "AsIs",
           "rules": []
         }
+      }
+    },
+    {
+      "name": "turn-udp-kcp",
+      "accepted": true,
+      "config": {
+        "outbounds": [
+          {
+            "tag": "proxy",
+            "protocol": "vless",
+            "settings": {
+              "vnext": [
+                {
+                  "address": "server.example",
+                  "port": 443,
+                  "users": [
+                    {
+                      "id": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+                      "encryption": "none"
+                    }
+                  ]
+                }
+              ]
+            },
+            "streamSettings": {
+              "network": "kcp",
+              "finalmask": {
+                "udp": [
+                  {
+                    "type": "turn",
+                    "settings": {
+                      "servers": [
+                        {
+                          "server": "turn.example.com",
+                          "username": "user",
+                          "password": "pass"
+                        }
+                      ],
+                      "timeout": 1500,
+                      "lifetime": 120,
+                      "idle": 30,
+                      "noChannelBind": true
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "objects": {
+        "TURN_MASK": "/outbounds/0/streamSettings/finalmask/udp/0/settings",
+        "TURN_SERVER": "/outbounds/0/streamSettings/finalmask/udp/0/settings/servers/0"
+      }
+    },
+    {
+      "name": "turn-bad-server",
+      "accepted": false,
+      "base": "turn-udp-kcp",
+      "set": {
+        "/outbounds/0/streamSettings/finalmask/udp/0/settings/servers/0/server": "turns:turn.example.com"
+      },
+      "errorPath": "$.outbounds[0].streamSettings.finalmask.udp[0].settings.servers[0].server"
+    },
+    {
+      "name": "turn-unknown-field",
+      "accepted": true,
+      "base": "turn-udp-kcp",
+      "set": {
+        "/outbounds/0/streamSettings/finalmask/udp/0/settings/secret": 1
       }
     }
   ]

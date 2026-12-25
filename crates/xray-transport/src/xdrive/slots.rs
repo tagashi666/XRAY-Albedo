@@ -15,9 +15,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use bytes::Bytes;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio::time::Instant;
 
+use super::client::ServiceResponseHead;
 use super::gojson;
 use super::names::{downlink_prefix, uplink_prefix};
 use super::params::{Params, MAX_SEGMENT_BYTES};
@@ -42,6 +43,12 @@ const SLOT_MAX_UPLOAD_FRAME: usize =
 const SLOT_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const SLOT_ACK_RETRY: Duration = Duration::from_millis(30);
 const SLOT_READ_DELAY: Duration = Duration::from_millis(5);
+const SLOT_READ_AHEAD: i64 = 24;
+const SLOT_PREFETCH_INFLIGHT: usize = 8;
+const SLOT_VISIBILITY_ATTEMPTS: usize = 2;
+const SLOT_READ_CHUNK: usize = 32 << 10;
+const SLOT_FIRST_CHUNK: usize = 4 << 10;
+const SLOT_MEDIA_RETRY_BACKOFF: Duration = Duration::from_millis(200);
 
 /// The credit fields carried in a slot frame/watermark. This implementation
 /// advances the cumulative sequence and keeps the mask empty; the pinned
@@ -339,6 +346,7 @@ pub(crate) fn tagged_body(data: &[u8], seq: i64) -> Bytes {
     Bytes::from(out)
 }
 
+#[allow(dead_code)]
 fn decode_tagged_body(raw: &[u8], seq: i64, size: usize) -> Option<Bytes> {
     let mut out = Vec::with_capacity(size);
     let mut pos = 0;
@@ -381,6 +389,59 @@ pub(crate) trait SlotProtocolStore: Send + Sync + fmt::Debug {
     async fn read_slot_description(&self, id: &str, reserved: bool)
         -> Result<String, StorageError>;
     async fn read_slot_body(&self, id: &str) -> Result<Bytes, StorageError>;
+    /// Resume a stream body at `start` bytes, returning `(bytes, truncated)`.
+    /// Default stores ignore the offset for test doubles that hold whole bodies.
+    async fn read_slot_body_range_lane(
+        &self,
+        id: &str,
+        head: bool,
+        start: usize,
+        end: Option<usize>,
+    ) -> Result<(Bytes, bool), StorageError> {
+        let full = self.read_slot_body_lane(id, head).await?;
+        let from = start.min(full.len());
+        let to = end
+            .map(|end| end.saturating_add(1).min(full.len()))
+            .unwrap_or(full.len());
+        Ok((full.slice(from..to), false))
+    }
+
+    /// Reads a slot body on the head lane when `head` is true, otherwise on
+    /// the ordinary media lane used by read-ahead lookups.
+    async fn read_slot_body_lane(&self, id: &str, head: bool) -> Result<Bytes, StorageError> {
+        let _ = head;
+        self.read_slot_body(id).await
+    }
+
+    /// Streams one media response's raw body to `sink`. `byte_range` is the
+    /// inclusive wire range requested; the response head is reported before
+    /// any chunk; true when the transport interrupted the body.
+    async fn stream_slot_body_lane(
+        &self,
+        id: &str,
+        head: bool,
+        byte_range: Option<(usize, usize)>,
+        head_tx: tokio::sync::oneshot::Sender<ServiceResponseHead>,
+        sink: mpsc::Sender<Bytes>,
+    ) -> Result<bool, StorageError> {
+        let full = self.read_slot_body_lane(id, head).await?;
+        let (start, end) = match byte_range {
+            Some((start, end)) => (start.min(full.len()), end.saturating_add(1).min(full.len())),
+            None => (0, full.len()),
+        };
+        let slice = full.slice(start..end);
+        let status = if byte_range.is_some() { 206 } else { 200 };
+        let head = ServiceResponseHead {
+            status,
+            content_range: byte_range
+                .map(|(start, end)| format!("bytes {start}-{end}/{}", full.len())),
+            content_length: Some(slice.len() as u64),
+            ..ServiceResponseHead::default()
+        };
+        let _ = head_tx.send(head);
+        let _ = sink.send(slice).await;
+        Ok(false)
+    }
 }
 
 /// The older slot store interface retained for the existing Drive-storage
@@ -602,6 +663,7 @@ async fn wait_acked(inner: &SlotWriterInner, needed: i64) -> Result<(), StorageE
             Ok(seq) if seq >= needed => return Ok(()),
             Ok(_) => {}
             Err(StorageError::Auth(error)) => return Err(StorageError::Auth(error)),
+            Err(StorageError::Permanent(error)) => return Err(StorageError::Permanent(error)),
             Err(StorageError::Failed(_)) | Err(StorageError::NotFound) => {}
         }
         if started.elapsed() >= SLOT_STALL_TIMEOUT {
@@ -879,6 +941,595 @@ impl SlotReader {
     }
 }
 
+struct Prefetched {
+    frame: SlotFrame,
+}
+
+#[derive(Default)]
+struct PrefetchState {
+    ready: Mutex<std::collections::HashMap<i64, Prefetched>>,
+    inflight: Mutex<std::collections::HashSet<i64>>,
+    notify: Notify,
+}
+
+fn spawn_prefetch(
+    store: Arc<dyn SlotProtocolStore>,
+    table: SlotTable,
+    cancel: Cancel,
+    shared: Arc<SlotReaderShared>,
+    state: Arc<PrefetchState>,
+    head: watch::Receiver<i64>,
+    head_atomic: Arc<AtomicI64>,
+) {
+    let permits = Arc::new(Semaphore::new(SLOT_PREFETCH_INFLIGHT));
+    tokio::spawn(async move {
+        let mut head_rx = head;
+        loop {
+            if cancel.is_cancelled() || shared.error().is_some() {
+                return;
+            }
+            let current_head = *head_rx.borrow();
+            let wanted_through = current_head.saturating_add(SLOT_READ_AHEAD);
+            for seq in current_head..=wanted_through {
+                let id = table.slots[(seq as usize) % table.slots.len()].clone();
+                let already = {
+                    let mut inflight = state.inflight.lock().unwrap();
+                    let ready = state.ready.lock().unwrap();
+                    ready.contains_key(&seq) || !inflight.insert(seq)
+                };
+                if already {
+                    continue;
+                }
+                let store = Arc::clone(&store);
+                let cancel = cancel.clone();
+                let shared = Arc::clone(&shared);
+                let state = Arc::clone(&state);
+                let permits = Arc::clone(&permits);
+                let head_atomic = Arc::clone(&head_atomic);
+                tokio::spawn(async move {
+                    let _permit = match permits.acquire_owned().await {
+                        Ok(permit) => permit,
+                        Err(_) => return,
+                    };
+                    let result =
+                        prefetch_slot(store.as_ref(), &id, seq, &head_atomic, &cancel).await;
+                    state.inflight.lock().unwrap().remove(&seq);
+                    match result {
+                        Ok(Some(prefetched)) => {
+                            state.ready.lock().unwrap().insert(seq, prefetched);
+                            state.notify.notify_waiters();
+                        }
+                        Ok(None) => {}
+                        Err(error) => shared.fail(error),
+                    }
+                });
+            }
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                changed = head_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                _ = state.notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+    });
+}
+
+async fn prefetch_slot(
+    store: &dyn SlotProtocolStore,
+    id: &str,
+    seq: i64,
+    head_atomic: &AtomicI64,
+    cancel: &Cancel,
+) -> Result<Option<Prefetched>, String> {
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+    // Choose the lane after permits are acquired: a lookahead sequence can
+    // become the head while its worker waits behind the semaphore.
+    let is_head = seq == head_atomic.load(Ordering::Acquire);
+    let description = match store.read_slot_description(id, is_head).await {
+        Ok(description) => description,
+        Err(StorageError::Auth(error)) => return Err(error),
+        Err(_) if seq == head_atomic.load(Ordering::Acquire) => {
+            match store.read_slot_description(id, false).await {
+                Ok(description) => description,
+                Err(StorageError::Auth(error)) => return Err(error),
+                Err(_) => return Ok(None),
+            }
+        }
+        Err(_) => return Ok(None),
+    };
+    if description.is_empty() {
+        return Ok(None);
+    }
+    let Some(frame) = SlotFrame::decode(&description) else {
+        return Ok(None);
+    };
+    if frame.seq != seq {
+        return Ok(None);
+    }
+    Ok(Some(Prefetched { frame }))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StreamErrorKind {
+    #[default]
+    None,
+    NotFound,
+    Range,
+    StaleResponse,
+    LengthMismatch,
+    TagMismatch,
+    ExtraByte,
+    Incomplete,
+    Failed,
+}
+
+struct StreamAttempt {
+    error: Option<String>,
+    kind: StreamErrorKind,
+    had_headers: bool,
+    read_err: bool,
+    #[allow(dead_code)]
+    stale: bool,
+    aborted: bool,
+}
+
+impl StreamAttempt {
+    fn failed(kind: StreamErrorKind, error: impl Into<String>) -> Self {
+        Self {
+            error: Some(error.into()),
+            kind,
+            had_headers: false,
+            read_err: false,
+            stale: false,
+            aborted: false,
+        }
+    }
+}
+
+enum ParserError {
+    TagMismatch { older_first: bool },
+    ExtraByte,
+    Aborted,
+}
+
+struct StreamBodyParser {
+    seq: i64,
+    size: usize,
+    blocks: usize,
+    from: usize,
+    block: usize,
+    need_tag: bool,
+    at: usize,
+    pending: Vec<u8>,
+    completed: bool,
+    pos: usize,
+    aborted: bool,
+}
+
+impl StreamBodyParser {
+    fn new(seq: i64, size: usize, from: usize, pos: usize) -> Self {
+        let blocks = size.div_ceil(SLOT_TAG_BLOCK).max(1);
+        let block = from.min(blocks - 1);
+        Self {
+            seq,
+            size,
+            blocks,
+            from,
+            block,
+            need_tag: true,
+            at: block.saturating_mul(SLOT_TAG_BLOCK),
+            pending: Vec::new(),
+            completed: false,
+            pos,
+            aborted: false,
+        }
+    }
+
+    async fn feed(
+        &mut self,
+        bytes: &[u8],
+        sender: &mpsc::Sender<Bytes>,
+        cancel: &Cancel,
+    ) -> Result<(), ParserError> {
+        self.pending.extend_from_slice(bytes);
+        loop {
+            if self.completed {
+                if !self.pending.is_empty() {
+                    return Err(ParserError::ExtraByte);
+                }
+                return Ok(());
+            }
+            if self.need_tag {
+                if self.pending.len() < 8 {
+                    return Ok(());
+                }
+                let tag = u64::from_be_bytes(self.pending[..8].try_into().unwrap());
+                self.pending.drain(..8);
+                if tag != self.seq as u64 {
+                    return Err(ParserError::TagMismatch {
+                        older_first: self.block == self.from && tag < self.seq as u64,
+                    });
+                }
+                self.need_tag = false;
+            } else {
+                let block_end = ((self.block + 1) * SLOT_TAG_BLOCK).min(self.size);
+                let remaining = block_end.saturating_sub(self.at);
+                let chunk = if self.at == 0 {
+                    SLOT_FIRST_CHUNK
+                } else {
+                    SLOT_READ_CHUNK
+                };
+                let want = chunk.min(remaining);
+                if self.pending.len() < want {
+                    return Ok(());
+                }
+                let piece = Bytes::copy_from_slice(&self.pending[..want]);
+                self.pending.drain(..want);
+                if self.at == self.pos {
+                    tokio::select! {
+                        () = cancel.cancelled() => {
+                            self.aborted = true;
+                            return Err(ParserError::Aborted);
+                        }
+                        sent = sender.send(piece) => {
+                            if sent.is_err() {
+                                self.aborted = true;
+                                return Err(ParserError::Aborted);
+                            }
+                        }
+                    }
+                    self.pos += want;
+                }
+                self.at += want;
+                if self.at >= block_end {
+                    self.block += 1;
+                    if self.block >= self.blocks {
+                        self.completed = true;
+                    } else {
+                        self.need_tag = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_frame_attempt(
+    store: &dyn SlotProtocolStore,
+    id: &str,
+    seq: i64,
+    size: usize,
+    head_atomic: &AtomicI64,
+    cancel: &Cancel,
+    sender: &mpsc::Sender<Bytes>,
+    pos: &mut usize,
+) -> StreamAttempt {
+    let blocks = size.div_ceil(SLOT_TAG_BLOCK).max(1);
+    let wire = |index: usize| index * 8 + (index * SLOT_TAG_BLOCK).min(size);
+    let first = (*pos / SLOT_TAG_BLOCK).min(blocks - 1);
+    let wire_first = wire(first);
+    let wire_end = wire(blocks);
+    let expected_range = format!("bytes {wire_first}-{}/{wire_end}", wire_end - 1);
+    let byte_range = (first != 0).then_some((wire_first, wire_end - 1));
+    let reserved = seq == head_atomic.load(Ordering::Acquire);
+    let (head_tx, mut head_rx) = tokio::sync::oneshot::channel();
+    let (tx, mut rx) = mpsc::channel(8);
+    let store_fut = store.stream_slot_body_lane(id, reserved, byte_range, head_tx, tx);
+    tokio::pin!(store_fut);
+
+    let mut head: Option<ServiceResponseHead> = None;
+    let mut store_result: Option<Result<bool, StorageError>> = None;
+    let mut head_closed = false;
+    while head.is_none() && store_result.is_none() {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return StreamAttempt {
+                    error: None,
+                    kind: StreamErrorKind::None,
+                    had_headers: false,
+                    read_err: false,
+                    stale: false,
+                    aborted: true,
+                };
+            }
+            res = &mut store_fut, if store_result.is_none() => {
+                store_result = Some(res);
+                break;
+            }
+            h = &mut head_rx, if !head_closed => match h {
+                Ok(value) => head = Some(value),
+                Err(_) => head_closed = true,
+            },
+        }
+    }
+    if head.is_none() {
+        if let Ok(value) = head_rx.try_recv() {
+            head = Some(value);
+        }
+    }
+    let head = match head {
+        Some(head) => head,
+        None => {
+            return match store_result {
+                Some(Err(StorageError::NotFound)) => {
+                    StreamAttempt::failed(StreamErrorKind::NotFound, "object not found")
+                }
+                Some(Err(error)) => {
+                    StreamAttempt::failed(StreamErrorKind::Failed, error.to_string())
+                }
+                Some(Ok(_)) => StreamAttempt::failed(
+                    StreamErrorKind::Failed,
+                    "Drive media ended without a response head",
+                ),
+                None => StreamAttempt::failed(
+                    StreamErrorKind::Failed,
+                    "Drive media stream ended unexpectedly",
+                ),
+            };
+        }
+    };
+
+    let status = head.status;
+    if status != 200 && status != 206 {
+        let kind = match status {
+            404 => StreamErrorKind::NotFound,
+            416 => StreamErrorKind::Range,
+            _ => StreamErrorKind::Failed,
+        };
+        let message = if status == 404 {
+            "object not found".to_owned()
+        } else if status == 416 {
+            "Drive range not yet available".to_owned()
+        } else {
+            format!("Drive media answered HTTP {status}")
+        };
+        return StreamAttempt::failed(kind, message);
+    }
+
+    let from = if status == 200 {
+        0
+    } else {
+        if head.content_range.as_deref() != Some(expected_range.as_str()) {
+            return StreamAttempt {
+                error: Some(format!(
+                    "unexpected Drive media response: HTTP {status}, Content-Range {:?}",
+                    head.content_range
+                )),
+                kind: StreamErrorKind::StaleResponse,
+                had_headers: true,
+                read_err: false,
+                stale: true,
+                aborted: false,
+            };
+        }
+        first
+    };
+    let expected_len = wire_end - wire(from);
+    if let Some(length) = head.content_length {
+        if length != expected_len as u64 {
+            return StreamAttempt {
+                error: Some("unexpected Drive media length".to_owned()),
+                kind: StreamErrorKind::LengthMismatch,
+                had_headers: true,
+                read_err: false,
+                stale: true,
+                aborted: false,
+            };
+        }
+    }
+
+    let mut parser = StreamBodyParser::new(seq, size, from, *pos);
+    let mut parse_error: Option<ParserError> = None;
+    let mut store_error: Option<String> = None;
+    let mut truncated = false;
+    let mut rx_closed = false;
+    loop {
+        if parse_error.is_some() || store_error.is_some() {
+            break;
+        }
+        if let Some(result) = store_result.take() {
+            match result {
+                Ok(value) => truncated = value,
+                Err(error) => store_error = Some(error.to_string()),
+            }
+            while let Ok(bytes) = rx.try_recv() {
+                if let Err(error) = parser.feed(&bytes, sender, cancel).await {
+                    parse_error = Some(error);
+                    break;
+                }
+            }
+            break;
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                *pos = parser.pos;
+                return StreamAttempt {
+                    error: None,
+                    kind: StreamErrorKind::None,
+                    had_headers: true,
+                    read_err: false,
+                    stale: false,
+                    aborted: true,
+                };
+            }
+            res = &mut store_fut, if store_result.is_none() => {
+                store_result = Some(res);
+            }
+            chunk = rx.recv(), if !rx_closed => match chunk {
+                Some(bytes) => {
+                    if let Err(error) = parser.feed(&bytes, sender, cancel).await {
+                        parse_error = Some(error);
+                        break;
+                    }
+                }
+                None => rx_closed = true,
+            },
+        }
+    }
+    *pos = parser.pos;
+
+    if parser.aborted {
+        return StreamAttempt {
+            error: None,
+            kind: StreamErrorKind::None,
+            had_headers: true,
+            read_err: false,
+            stale: false,
+            aborted: true,
+        };
+    }
+    if let Some(error) = parse_error {
+        return match error {
+            ParserError::TagMismatch { older_first } => StreamAttempt {
+                error: Some(if older_first {
+                    format!("Drive slot {seq} did not become readable; stale media visibility")
+                } else {
+                    format!("Drive slot {seq} holds a stale media block")
+                }),
+                kind: if older_first {
+                    StreamErrorKind::StaleResponse
+                } else {
+                    StreamErrorKind::TagMismatch
+                },
+                had_headers: true,
+                read_err: false,
+                stale: older_first,
+                aborted: false,
+            },
+            ParserError::ExtraByte => StreamAttempt {
+                error: Some("Drive media did not end at the declared length".to_owned()),
+                kind: StreamErrorKind::ExtraByte,
+                had_headers: true,
+                read_err: false,
+                stale: false,
+                aborted: false,
+            },
+            ParserError::Aborted => StreamAttempt {
+                error: None,
+                kind: StreamErrorKind::None,
+                had_headers: true,
+                read_err: false,
+                stale: false,
+                aborted: true,
+            },
+        };
+    }
+    if let Some(error) = store_error {
+        return StreamAttempt {
+            error: Some(error),
+            kind: StreamErrorKind::Failed,
+            had_headers: true,
+            read_err: true,
+            stale: false,
+            aborted: false,
+        };
+    }
+    if truncated || !parser.completed {
+        return StreamAttempt {
+            error: Some(format!("Drive slot {seq} did not become readable")),
+            kind: StreamErrorKind::Incomplete,
+            had_headers: true,
+            read_err: true,
+            stale: false,
+            aborted: false,
+        };
+    }
+    StreamAttempt {
+        error: None,
+        kind: StreamErrorKind::None,
+        had_headers: true,
+        read_err: false,
+        stale: false,
+        aborted: false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_slot_body(
+    store: &dyn SlotProtocolStore,
+    id: &str,
+    seq: i64,
+    size: usize,
+    head_atomic: &AtomicI64,
+    _state: &PrefetchState,
+    cancel: &Cancel,
+    sender: &mpsc::Sender<Bytes>,
+) -> Result<(), String> {
+    const MAX_MEDIA_ATTEMPTS: usize = 8;
+    let mut pos = 0usize;
+    let mut visibility_reads = 0usize;
+    let mut previous_start: i64 = -1;
+    let mut attempt = 1usize;
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        if visibility_reads > 0 {
+            visibility_reads += 1;
+        }
+        let before = pos;
+        let outcome =
+            read_frame_attempt(store, id, seq, size, head_atomic, cancel, sender, &mut pos).await;
+        if outcome.aborted {
+            return Ok(());
+        }
+        if outcome.error.is_none() {
+            return Ok(());
+        }
+        if pos > before {
+            visibility_reads = 0;
+        }
+        let first_retry = attempt == 1
+            && (outcome.had_headers
+                || matches!(
+                    outcome.kind,
+                    StreamErrorKind::NotFound | StreamErrorKind::Range
+                ));
+        let progress_retry =
+            attempt < MAX_MEDIA_ATTEMPTS && outcome.read_err && pos as i64 > previous_start;
+        let mut visibility_retry = matches!(
+            outcome.kind,
+            StreamErrorKind::StaleResponse | StreamErrorKind::LengthMismatch
+        ) || (!outcome.had_headers
+            && outcome.kind == StreamErrorKind::Range);
+        if visibility_retry {
+            visibility_reads = visibility_reads.max(1);
+            visibility_retry = visibility_reads < SLOT_VISIBILITY_ATTEMPTS;
+        }
+        if !first_retry && !progress_retry && !visibility_retry {
+            return Err(outcome
+                .error
+                .unwrap_or_else(|| format!("Drive slot {seq} did not become readable")));
+        }
+        previous_start = before as i64;
+        attempt += 1;
+        tokio::time::sleep(SLOT_MEDIA_RETRY_BACKOFF).await;
+    }
+}
+
+#[cfg(test)]
+pub(super) async fn stream_slot_body_for_test(
+    store: &dyn SlotProtocolStore,
+    id: &str,
+    seq: i64,
+    size: usize,
+    head_atomic: &AtomicI64,
+    cancel: &Cancel,
+    sender: &mpsc::Sender<Bytes>,
+) -> Result<(), String> {
+    let state = PrefetchState::default();
+    stream_slot_body(store, id, seq, size, head_atomic, &state, cancel, sender).await
+}
+
 async fn slot_reader_run(
     store: Arc<dyn SlotProtocolStore>,
     table: SlotTable,
@@ -893,6 +1544,18 @@ async fn slot_reader_run(
         shared.fail("Drive slot ring has no slots".to_owned());
         return;
     }
+    let state = Arc::new(PrefetchState::default());
+    let (head_tx, head_rx) = watch::channel(0i64);
+    let head_atomic = Arc::new(AtomicI64::new(0));
+    spawn_prefetch(
+        Arc::clone(&store),
+        table.clone(),
+        cancel.clone(),
+        Arc::clone(&shared),
+        Arc::clone(&state),
+        head_rx,
+        Arc::clone(&head_atomic),
+    );
     let mut head: i64 = 0;
     let mut last_progress = Instant::now();
     let mut watermark_created = false;
@@ -900,40 +1563,27 @@ async fn slot_reader_run(
         if cancel.is_cancelled() {
             return;
         }
-        let idx = (head as usize) % table.slots.len();
-        let id = &table.slots[idx];
-        let description = match store.read_slot_description(id, true).await {
-            Ok(description) => description,
-            Err(StorageError::Auth(error)) => {
-                shared.fail(error);
+        let prefetched = loop {
+            if let Some(prefetched) = state.ready.lock().unwrap().remove(&head) {
+                break prefetched;
+            }
+            if cancel.is_cancelled() || shared.error().is_some() {
                 return;
             }
-            Err(_) => String::new(),
-        };
-        let frame = (!description.is_empty())
-            .then(|| SlotFrame::decode(&description))
-            .flatten();
-        let frame = match frame {
-            Some(frame) if frame.seq == head => frame,
-            Some(frame) if frame.seq < head => {
-                // A stale frame from the previous lap: the writer has not overwritten it yet.
-                wait_read_delay(&cancel, &shared, &params).await;
-                if last_progress.elapsed() >= SLOT_STALL_TIMEOUT {
-                    shared.fail(format!("Drive slot {} did not become readable", head));
-                    return;
-                }
-                continue;
+            if last_progress.elapsed() >= SLOT_STALL_TIMEOUT {
+                shared.fail(format!("Drive slot {} did not become readable", head));
+                return;
             }
-            Some(_) | None => {
-                wait_read_delay(&cancel, &shared, &params).await;
-                if last_progress.elapsed() >= SLOT_STALL_TIMEOUT {
-                    shared.fail(format!("Drive slot {} did not become readable", head));
-                    return;
-                }
-                continue;
+            let notified = state.notify.notified();
+            tokio::pin!(notified);
+            let delay = params.min_poll_interval.min(SLOT_READ_DELAY);
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(delay) => {}
             }
         };
-
+        let frame = prefetched.frame;
         let data = match frame.mode {
             SLOT_END => return,
             SLOT_ERR => {
@@ -942,30 +1592,25 @@ async fn slot_reader_run(
             }
             SLOT_INLINE => frame.data.clone(),
             SLOT_STREAM => {
+                let index = (head as usize) % table.slots.len();
+                let id = &table.slots[index];
                 let size = frame.size as usize;
-                let deadline = Instant::now() + SLOT_STALL_TIMEOUT;
-                loop {
-                    match store.read_slot_body(id).await {
-                        Ok(raw) => {
-                            if let Some(data) = decode_tagged_body(&raw, head, size) {
-                                break data;
-                            }
-                        }
-                        Err(StorageError::Auth(error)) => {
-                            shared.fail(error);
-                            return;
-                        }
-                        Err(_) => {}
-                    }
-                    if cancel.is_cancelled() {
-                        return;
-                    }
-                    if Instant::now() >= deadline {
-                        shared.fail(format!("Drive slot {head} did not become readable"));
-                        return;
-                    }
-                    tokio::time::sleep(SLOT_ACK_RETRY).await;
+                if let Err(message) = stream_slot_body(
+                    store.as_ref(),
+                    id,
+                    head,
+                    size,
+                    &head_atomic,
+                    &state,
+                    &cancel,
+                    &sender,
+                )
+                .await
+                {
+                    shared.fail(message);
+                    return;
                 }
+                Bytes::new()
             }
             _ => {
                 shared.fail(format!("Drive slot {head} holds an invalid frame"));
@@ -997,20 +1642,16 @@ async fn slot_reader_run(
         }
 
         last_progress = Instant::now();
-        tokio::select! {
-            () = cancel.cancelled() => return,
-            sent = sender.send(data) => if sent.is_err() { return; },
+        if frame.mode != SLOT_STREAM {
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                sent = sender.send(data) => if sent.is_err() { return; },
+            }
         }
         head += 1;
-    }
-}
-
-async fn wait_read_delay(cancel: &Cancel, shared: &SlotReaderShared, params: &Params) {
-    let delay = params.min_poll_interval.min(SLOT_READ_DELAY);
-    tokio::select! {
-        () = cancel.cancelled() => {}
-        () = shared.wake.notified() => {}
-        () = tokio::time::sleep(delay) => {}
+        head_atomic.store(head, Ordering::Release);
+        let _ = head_tx.send(head);
+        state.notify.notify_waiters();
     }
 }
 
@@ -1142,5 +1783,426 @@ pub(crate) mod memory {
         async fn read_slot_body(&self, id: &str) -> Result<Bytes, StorageError> {
             self.read_body(id).await
         }
+    }
+}
+
+#[cfg(test)]
+mod prefetch_lane_tests {
+    use super::*;
+
+    #[derive(Default, Debug)]
+    struct Recorder {
+        lanes: Mutex<Vec<bool>>,
+    }
+
+    #[async_trait]
+    impl SlotProtocolStore for Recorder {
+        async fn allocate_ids(&self, count: usize) -> Result<Vec<String>, StorageError> {
+            Ok((0..count).map(|i| format!("id{i}")).collect())
+        }
+        async fn write_slot_file(
+            &self,
+            _id: &str,
+            _create_name: Option<&str>,
+            _description: &str,
+            _body: Option<Bytes>,
+            _reserved: bool,
+        ) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn read_slot_description(
+            &self,
+            _id: &str,
+            _reserved: bool,
+        ) -> Result<String, StorageError> {
+            let frame = SlotFrame::new(0, SLOT_STREAM, &Bytes::new());
+            let mut frame = frame;
+            frame.size = 4;
+            Ok(frame.encode())
+        }
+        async fn read_slot_body(&self, id: &str) -> Result<Bytes, StorageError> {
+            self.read_slot_body_lane(id, true).await
+        }
+        async fn read_slot_body_lane(&self, _id: &str, head: bool) -> Result<Bytes, StorageError> {
+            self.lanes.lock().unwrap().push(head);
+            Ok(tagged_body(b"data", 0))
+        }
+    }
+
+    #[tokio::test]
+    async fn promoted_head_uses_head_lane_after_permit() {
+        let store = Recorder::default();
+        let state = PrefetchState::default();
+        let cancel = Cancel::default();
+        let head = AtomicI64::new(1);
+        let prefetched = prefetch_slot(&store, "slot", 0, &head, &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prefetched.frame.seq, 0);
+        let (tx, mut rx) = mpsc::channel(4);
+        stream_slot_body(&store, "slot", 0, 4, &head, &state, &cancel, &tx)
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            got.extend_from_slice(&chunk);
+        }
+        assert_eq!(got, b"data");
+        assert_eq!(*store.lanes.lock().unwrap(), vec![false]);
+        head.store(0, Ordering::Release);
+        stream_slot_body(&store, "slot", 0, 4, &head, &state, &cancel, &tx)
+            .await
+            .unwrap();
+        assert_eq!(*store.lanes.lock().unwrap(), vec![false, true]);
+    }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct BlockingStore {
+        blocked: Notify,
+        started_second: Notify,
+        first_len: usize,
+        second_len: usize,
+    }
+
+    #[async_trait]
+    impl SlotProtocolStore for BlockingStore {
+        async fn allocate_ids(&self, _count: usize) -> Result<Vec<String>, StorageError> {
+            Ok(Vec::new())
+        }
+        async fn write_slot_file(
+            &self,
+            _id: &str,
+            _create_name: Option<&str>,
+            _description: &str,
+            _body: Option<Bytes>,
+            _reserved: bool,
+        ) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn read_slot_description(
+            &self,
+            _id: &str,
+            _reserved: bool,
+        ) -> Result<String, StorageError> {
+            let mut frame = SlotFrame::new(0, SLOT_STREAM, &Bytes::new());
+            frame.size = (SLOT_TAG_BLOCK + 4) as u32;
+            Ok(frame.encode())
+        }
+        async fn read_slot_body(&self, id: &str) -> Result<Bytes, StorageError> {
+            self.read_slot_body_lane(id, true).await
+        }
+        async fn read_slot_body_lane(&self, _id: &str, _head: bool) -> Result<Bytes, StorageError> {
+            unreachable!("streaming uses range reads")
+        }
+        async fn stream_slot_body_lane(
+            &self,
+            _id: &str,
+            _head: bool,
+            byte_range: Option<(usize, usize)>,
+            head_tx: tokio::sync::oneshot::Sender<ServiceResponseHead>,
+            sink: mpsc::Sender<Bytes>,
+        ) -> Result<bool, StorageError> {
+            assert!(byte_range.is_none(), "the first media read is a whole GET");
+            let _ = head_tx.send(ServiceResponseHead {
+                status: 200,
+                content_length: Some(self.second_len as u64),
+                ..ServiceResponseHead::default()
+            });
+            let mut first = vec![0xAB; SLOT_TAG_BLOCK + 8];
+            first[..8].copy_from_slice(&0u64.to_be_bytes());
+            let split = 8 + (4 << 10);
+            let rest_of_first = first.split_off(split);
+            let _ = sink.send(Bytes::from(first)).await;
+            self.started_second.notify_one();
+            self.blocked.notified().await;
+            let mut second = vec![0xCD; 4];
+            second.splice(0..0, 0u64.to_be_bytes());
+            let mut tail = rest_of_first;
+            tail.extend_from_slice(&second);
+            let _ = sink.send(Bytes::from(tail)).await;
+            Ok(false)
+        }
+        async fn read_slot_body_range_lane(
+            &self,
+            _id: &str,
+            _head: bool,
+            start: usize,
+            end: Option<usize>,
+        ) -> Result<(Bytes, bool), StorageError> {
+            let first_wire = SLOT_TAG_BLOCK + 8;
+            if start < first_wire {
+                let to = end
+                    .map(|end| end + 1)
+                    .unwrap_or(self.first_len)
+                    .min(first_wire);
+                let mut out = vec![0xAB; to - start];
+                if start < 8 {
+                    let tag = 0u64.to_be_bytes();
+                    let n = (8 - start).min(out.len());
+                    out[..n].copy_from_slice(&tag[start..start + n]);
+                }
+                return Ok((Bytes::from(out), false));
+            }
+            self.started_second.notify_one();
+            self.blocked.notified().await;
+            let to = end
+                .map(|end| end + 1)
+                .unwrap_or(self.second_len)
+                .min(self.second_len);
+            let mut out = vec![0xCD; to - start];
+            let from = first_wire;
+            if start < from + 8 {
+                let tag = 0u64.to_be_bytes();
+                let s = start - from;
+                let n = (from + 8 - start).min(out.len());
+                out[..n].copy_from_slice(&tag[s..s + n]);
+            }
+            let _ = to;
+            Ok((Bytes::from(out), false))
+        }
+    }
+
+    #[tokio::test]
+    async fn first_chunk_reaches_consumer_before_second_block_is_available() {
+        let store = Arc::new(BlockingStore {
+            blocked: Notify::new(),
+            started_second: Notify::new(),
+            first_len: SLOT_TAG_BLOCK + 8,
+            second_len: SLOT_TAG_BLOCK + 20,
+        });
+        let state = Arc::new(PrefetchState::default());
+        let cancel = Cancel::default();
+        let head = Arc::new(AtomicI64::new(0));
+        let (tx, mut rx) = mpsc::channel(16);
+        let worker = {
+            let store = Arc::clone(&store);
+            let state = Arc::clone(&state);
+            let head = Arc::clone(&head);
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                stream_slot_body(
+                    store.as_ref(),
+                    "slot",
+                    0,
+                    SLOT_TAG_BLOCK + 4,
+                    &head,
+                    &state,
+                    &cancel,
+                    &tx,
+                )
+                .await
+            })
+        };
+        // The first 4 KiB is delivered while block 1's read is still blocked.
+        let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("first chunk timed out")
+            .expect("channel closed");
+        assert_eq!(first.len(), 4 << 10);
+        assert!(first.iter().all(|byte| *byte == 0xAB));
+        tokio::time::timeout(Duration::from_secs(1), store.started_second.notified())
+            .await
+            .expect("second block was not requested");
+        store.blocked.notify_one();
+        worker.await.unwrap().unwrap();
+        let mut rest = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            rest.extend_from_slice(&chunk);
+        }
+        assert_eq!(rest.len(), SLOT_TAG_BLOCK + 4 - (4 << 10));
+        assert!(rest[..SLOT_TAG_BLOCK - (4 << 10)]
+            .iter()
+            .all(|byte| *byte == 0xAB));
+        assert_eq!(&rest[SLOT_TAG_BLOCK - (4 << 10)..], &[0xCD; 4]);
+    }
+
+    #[derive(Debug)]
+    struct ScriptedResumeStore {
+        size: usize,
+        calls: Mutex<Vec<Option<(usize, usize)>>>,
+    }
+
+    #[async_trait]
+    impl SlotProtocolStore for ScriptedResumeStore {
+        async fn allocate_ids(&self, _count: usize) -> Result<Vec<String>, StorageError> {
+            Ok(Vec::new())
+        }
+        async fn write_slot_file(
+            &self,
+            _id: &str,
+            _create_name: Option<&str>,
+            _description: &str,
+            _body: Option<Bytes>,
+            _reserved: bool,
+        ) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn read_slot_description(
+            &self,
+            _id: &str,
+            _reserved: bool,
+        ) -> Result<String, StorageError> {
+            Ok(String::new())
+        }
+        async fn read_slot_body(&self, _id: &str) -> Result<Bytes, StorageError> {
+            unreachable!()
+        }
+        async fn stream_slot_body_lane(
+            &self,
+            _id: &str,
+            _head: bool,
+            byte_range: Option<(usize, usize)>,
+            head_tx: tokio::sync::oneshot::Sender<ServiceResponseHead>,
+            sink: mpsc::Sender<Bytes>,
+        ) -> Result<bool, StorageError> {
+            let blocks = self.size.div_ceil(SLOT_TAG_BLOCK);
+            let wire = |index: usize| index * 8 + (index * SLOT_TAG_BLOCK).min(self.size);
+            let attempt = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(byte_range);
+                calls.len()
+            };
+            if attempt == 1 {
+                assert!(byte_range.is_none());
+                let _ = head_tx.send(ServiceResponseHead {
+                    status: 200,
+                    content_length: Some(wire(blocks) as u64),
+                    ..ServiceResponseHead::default()
+                });
+                let mut block0 = vec![0x11; SLOT_TAG_BLOCK + 8];
+                block0[..8].fill(0);
+                let _ = sink.send(Bytes::from(block0)).await;
+                let mut partial = vec![0u8; 8 + 4];
+                partial[8..].fill(0x22);
+                let _ = sink.send(Bytes::from(partial)).await;
+                Ok(true)
+            } else {
+                let start = wire(1);
+                let end = wire(blocks) - 1;
+                assert_eq!(byte_range, Some((start, end)));
+                let _ = head_tx.send(ServiceResponseHead {
+                    status: 206,
+                    content_range: Some(format!("bytes {start}-{end}/{}", wire(blocks))),
+                    content_length: Some((end - start + 1) as u64),
+                    ..ServiceResponseHead::default()
+                });
+                let mut block1 = vec![0x22; self.size - SLOT_TAG_BLOCK + 8];
+                block1[..8].fill(0);
+                let _ = sink.send(Bytes::from(block1)).await;
+                Ok(false)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_requests_only_the_tagged_block_after_interruption() {
+        let size = SLOT_TAG_BLOCK + 12;
+        let store = Arc::new(ScriptedResumeStore {
+            size,
+            calls: Mutex::new(Vec::new()),
+        });
+        let (tx, mut rx) = mpsc::channel(16);
+        let cancel = Cancel::default();
+        let head = Arc::new(AtomicI64::new(0));
+        let worker = {
+            let store = Arc::clone(&store);
+            let cancel = cancel.clone();
+            let head = Arc::clone(&head);
+            tokio::spawn(async move {
+                stream_slot_body_for_test(store.as_ref(), "slot", 0, size, &head, &cancel, &tx)
+                    .await
+            })
+        };
+        let mut body = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            body.extend_from_slice(&chunk);
+        }
+        worker.await.unwrap().unwrap();
+        assert_eq!(body.len(), size);
+        assert!(body[..SLOT_TAG_BLOCK].iter().all(|byte| *byte == 0x11));
+        assert!(body[SLOT_TAG_BLOCK..].iter().all(|byte| *byte == 0x22));
+        let calls = store.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls.len(),
+            2,
+            "one whole GET then one resumed GET: {calls:?}"
+        );
+        assert!(calls[0].is_none());
+        let end = 2 * 8 + size - 1;
+        assert_eq!(calls[1], Some((SLOT_TAG_BLOCK + 8, end)));
+    }
+
+    #[derive(Debug, Default)]
+    struct StaleVisibilityStore {
+        calls: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl SlotProtocolStore for StaleVisibilityStore {
+        async fn allocate_ids(&self, _count: usize) -> Result<Vec<String>, StorageError> {
+            Ok(Vec::new())
+        }
+        async fn write_slot_file(
+            &self,
+            _id: &str,
+            _create_name: Option<&str>,
+            _description: &str,
+            _body: Option<Bytes>,
+            _reserved: bool,
+        ) -> Result<(), StorageError> {
+            Ok(())
+        }
+        async fn read_slot_description(
+            &self,
+            _id: &str,
+            _reserved: bool,
+        ) -> Result<String, StorageError> {
+            Ok(String::new())
+        }
+        async fn read_slot_body(&self, _id: &str) -> Result<Bytes, StorageError> {
+            unreachable!()
+        }
+        async fn stream_slot_body_lane(
+            &self,
+            _id: &str,
+            _head: bool,
+            _byte_range: Option<(usize, usize)>,
+            head_tx: tokio::sync::oneshot::Sender<ServiceResponseHead>,
+            sink: mpsc::Sender<Bytes>,
+        ) -> Result<bool, StorageError> {
+            *self.calls.lock().unwrap() += 1;
+            let _ = head_tx.send(ServiceResponseHead {
+                status: 200,
+                content_length: Some(12),
+                ..ServiceResponseHead::default()
+            });
+            // An older generation tagged block 0 while the frame wants 1.
+            let mut wire = vec![0u8; 12];
+            wire[..8].copy_from_slice(&0u64.to_be_bytes());
+            let _ = sink.send(Bytes::from(wire)).await;
+            Ok(false)
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_visibility_retries_once_and_does_not_loop_forever() {
+        let store = StaleVisibilityStore::default();
+        let (tx, _rx) = mpsc::channel(4);
+        let cancel = Cancel::default();
+        let head = AtomicI64::new(0);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            stream_slot_body_for_test(&store, "slot", 1, 4, &head, &cancel, &tx),
+        )
+        .await
+        .expect("stale visibility retries must stop");
+        assert!(result.is_err());
+        assert_eq!(*store.calls.lock().unwrap(), 2);
     }
 }

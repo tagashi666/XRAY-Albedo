@@ -16,7 +16,14 @@ struct Payload {
 }
 
 impl TrojanOutbound {
+    #[allow(dead_code)]
     pub(super) fn new(config: &OutboundConfig) -> Result<Self, CoreError> {
+        Self::new_with_network_changes(config, None)
+    }
+    pub(super) fn new_with_network_changes(
+        config: &OutboundConfig,
+        network_changes: Option<&crate::NetworkChanges>,
+    ) -> Result<Self, CoreError> {
         let OutboundSettings::Trojan(settings) = &config.settings else {
             return Err(CoreError::NoSupportedOutbound);
         };
@@ -36,12 +43,13 @@ impl TrojanOutbound {
         }
         let auth = TrojanAuth::new(&settings.password)?;
         Ok(Self(Arc::new(Payload {
-            carrier: StreamCarrier::new(
+            carrier: StreamCarrier::new_with_network_changes(
                 &config.stream,
                 &settings.server,
                 settings.port,
                 true,
                 carrier::TROJAN_PATHS,
+                network_changes,
             )?,
             auth,
             level: settings.level,

@@ -131,10 +131,6 @@ fn malformed_requests_and_responses_fail() {
             format!("{base}.request"),
         ),
         (
-            json!({"type": "http", "request": {"uri": "/"}}),
-            format!("{base}.request.uri"),
-        ),
-        (
             json!({"type": "http", "request": {"method": 1}}),
             format!("{base}.request.method"),
         ),

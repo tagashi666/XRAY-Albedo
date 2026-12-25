@@ -43,6 +43,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/http2"
+	xhttp2 "github.com/xtls/xray-core/common/http2"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 )
@@ -822,11 +824,12 @@ func xrayRustCertificate(t *testing.T) tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
-// xrayRustH2 sends each case through net/http as Xray-core's service client
-// does, DialTLSContext over a pipe and ForceAttemptHTTP2 with
-// SendPingTimeout, and reads what reaches the server: the client's SETTINGS
-// and connection WINDOW_UPDATE, the request's header block and DATA frames.
-// Go writes regular headers in its map's random order, so they come sorted.
+// xrayRustH2 sends each case through pinned Xray-core's Chromium HTTP/2
+// client as its XDRIVE service client does (common/http2, Browser Chromium,
+// SendPingTimeout), over a pipe, and reads what reaches the server: the
+// client's SETTINGS and connection WINDOW_UPDATE, the request's header block
+// and DATA frames. Go writes regular headers in its map's random order, so
+// they come sorted.
 func xrayRustH2(t *testing.T) []xrayRustH2Case {
 	certificate := xrayRustCertificate(t)
 	ua := [2]string{"User-Agent", "xray-rust-oracle/1"}
@@ -844,14 +847,15 @@ func xrayRustH2(t *testing.T) []xrayRustH2Case {
 	for i := range cases {
 		c := &cases[i]
 		clientConn, serverConn := net.Pipe()
-		transport := &http.Transport{
-			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		transport := &xhttp2.Transport{
+			HTTP2:                      &http.HTTP2Config{SendPingTimeout: 45 * time.Second},
+			Browser:                    xhttp2.Chromium,
+			StrictMaxConcurrentStreams: true,
+			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
 				conn := tls.Client(clientConn, &tls.Config{ServerName: "storage.example", InsecureSkipVerify: true,
 					NextProtos: []string{"h2", "http/1.1"}})
 				return conn, conn.HandshakeContext(ctx)
 			},
-			ForceAttemptHTTP2: true,
-			HTTP2:             &http.HTTP2Config{SendPingTimeout: 45 * time.Second},
 		}
 		go func() {
 			var body io.Reader

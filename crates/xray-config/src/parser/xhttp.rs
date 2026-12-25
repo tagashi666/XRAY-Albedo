@@ -368,8 +368,14 @@ impl Parser<'_> {
             );
         }
 
+        let h2_params = settings
+            .get("h2Params")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+
         Some(XhttpSettings {
             download,
+            h2_params,
             h2_stream_receive_window: self
                 .xhttp_h2_stream_receive_window(settings, &settings_path)?,
             host: (!host.is_empty()).then_some(host),

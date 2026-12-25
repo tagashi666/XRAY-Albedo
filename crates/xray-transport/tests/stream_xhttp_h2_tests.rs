@@ -347,13 +347,10 @@ async fn drain_request(mut body: RecvStream) -> Vec<u8> {
     output
 }
 
-/// The first client frames are what x/net/http2's `Transport.newClientConn`
-/// writes for Xray's XHTTP `http2.Transport` (checked against v0.61.0, the
-/// version Xray-core v26.10.31 pins): SETTINGS with ENABLE_PUSH=0,
-/// INITIAL_WINDOW_SIZE=4 MiB, MAX_FRAME_SIZE=1 MiB and
-/// MAX_HEADER_LIST_SIZE=10 MiB in that order, then the connection
-/// WINDOW_UPDATE. That increment is the one deliberate difference: Go opens
-/// 1 GiB of connection credit, we keep the 16 MiB bound.
+/// The direct H2 engine's opening SETTINGS use Chromium's header table and
+/// header-list limits, while preserving xray-rust's direct-engine 4 MiB
+/// stream / 16 MiB connection extension defaults. XHTTP passes its effective
+/// Chromium 6 MiB / 15 MiB defaults through the h2Params-aware dial.
 #[tokio::test]
 async fn client_opening_settings_match_go_x_net_transport() {
     timeout(DEADLINE, async {
@@ -376,7 +373,7 @@ async fn client_opening_settings_match_go_x_net_transport() {
             .collect();
         assert_eq!(
             settings,
-            [(0x2, 0), (0x4, 4 << 20), (0x5, 1 << 20), (0x6, 10 << 20)]
+            [(0x1, 64 << 10), (0x2, 0), (0x4, 4 << 20), (0x6, 256 << 10)]
         );
 
         // h2 flushes the connection WINDOW_UPDATE once the read side goes

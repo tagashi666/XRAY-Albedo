@@ -2067,6 +2067,9 @@ pub struct StreamSettings {
     /// The `xicmp` UDP mask, the outermost of mKCP's or a QUIC carrier's
     /// masks: it carries the datagrams in ICMP echo messages.
     pub udp_xicmp: Option<XicmpMask>,
+    /// The `turn` UDP mask, the outermost of every UDP carrier's masks: the
+    /// datagrams ride a TURN allocation to the server.
+    pub udp_turn: Option<TurnMask>,
     pub udp_noise: Option<UdpNoiseSettings>,
     /// The `salamander` UDP mask of mKCP, XHTTP over HTTP/3 or MASQUE over
     /// HTTP/3, at its place among the other masks; Hysteria keeps its own in
@@ -2256,6 +2259,52 @@ pub struct XdnsResolver {
 pub enum XdnsProtocol {
     Udp,
     Tcp,
+}
+
+/// The `turn` mask, as Xray-core v26.12.22's `Turn.Build` reads it: every
+/// datagram goes through a TURN allocation on one of the configured servers.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TurnMask {
+    pub servers: Vec<TurnServer>,
+    /// Request timeout in milliseconds; zero or negative means 5000 ms.
+    pub timeout_ms: i64,
+    /// Requested allocation lifetime in seconds; zero or negative means 600 s.
+    pub lifetime_secs: i64,
+    /// Idle time before a shared allocation is released, in seconds.
+    pub idle_secs: i64,
+    /// Never bind channel numbers; send everything in Send Indications.
+    pub no_channel_bind: bool,
+}
+
+/// One TURN server and its long-term credentials.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TurnServer {
+    /// Normalized by `ParseServer`: `host:3478` by default.
+    pub server: String,
+    pub username: String,
+    pub password: zeroize::Zeroizing<String>,
+}
+
+impl fmt::Debug for TurnServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TurnServer")
+            .field("server", &self.server)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+impl fmt::Debug for TurnMask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TurnMask")
+            .field("servers", &self.servers)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("lifetime_secs", &self.lifetime_secs)
+            .field("idle_secs", &self.idle_secs)
+            .field("no_channel_bind", &self.no_channel_bind)
+            .finish()
+    }
 }
 
 /// The `xicmp` mask, as Xray-core v26.10.31's `Xicmp.Build` reads it: the
@@ -2700,6 +2749,10 @@ impl Default for XhttpXmuxSettings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XhttpSettings {
     pub download: Option<Box<XhttpDownloadSettings>>,
+    /// Raw `h2Params` JSON value, preserved until the H2 dial so config
+    /// checking accepts what Go's `json.RawMessage` accepts. `None` means the
+    /// key was absent; `Some("null")` is a present JSON null.
+    pub h2_params: Option<String>,
     /// Rust-specific fixed H2 stream window in bytes. With `None`, constrained
     /// hosts adapt up to 4 MiB and standard hosts use a fixed 4 MiB.
     /// Does not change H1/H3 or the 16 MiB H2 connection window.
@@ -2742,6 +2795,7 @@ impl Default for XhttpSettings {
     fn default() -> Self {
         Self {
             download: None,
+            h2_params: None,
             h2_stream_receive_window: None,
             host: None,
             path: String::new(),

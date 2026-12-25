@@ -297,7 +297,7 @@ fn parses_apple_importer_vless_xhttp_reality_fields_and_extra() {
 }
 
 #[test]
-fn unsupported_modern_tls_fields_fail_closed_on_apple_xhttp_shape() {
+fn unsupported_modern_tls_fields_are_ignored_on_apple_xhttp_shape() {
     let base: serde_json::Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/configs/vless_xhttp_tls_importer.json"
     ))
@@ -315,20 +315,17 @@ fn unsupported_modern_tls_fields_fail_closed_on_apple_xhttp_shape() {
             .unwrap();
         tls_settings.remove("allowInsecure");
         tls_settings.insert(key.to_owned(), serde_json::Value::String(value.to_owned()));
-
-        let error = match parse_xray_json_legacy(&candidate.to_string()) {
-            Ok(_) => panic!("unsupported TLS field {key} must fail closed"),
-            Err(error) => error,
-        };
-        let expected_path = format!("$.outbounds[0].streamSettings.tlsSettings.{key}");
-        assert!(
-            error.diagnostics.iter().any(|diagnostic| {
-                diagnostic.severity == DiagnosticSeverity::Error
-                    && diagnostic.path.as_deref() == Some(expected_path.as_str())
-            }),
-            "{key}: {:?}",
-            error.diagnostics
-        );
+        if key == "disableSystemRoot" {
+            let error = parse_xray_json_legacy(&candidate.to_string())
+                .expect_err("known bool TLS field must type-check");
+            assert!(error.diagnostics.iter().any(|d| d
+                .path
+                .as_deref()
+                .is_some_and(|p| p.ends_with("disableSystemRoot"))));
+        } else {
+            parse_xray_json_legacy(&candidate.to_string())
+                .expect("unknown TLS field is ignored as Go does");
+        }
     }
 }
 
@@ -965,7 +962,6 @@ fn rejects_mixed_legacy_and_modern_dns_outbound_rules() {
 fn rejects_invalid_dns_outbound_fields_with_precise_paths() {
     for (settings, path) in [
         ("false", "$.outbounds[0].settings"),
-        (r#"{ "unknown": true }"#, "$.outbounds[0].settings.unknown"),
         (
             r#"{ "rewriteNetwork": "unix" }"#,
             "$.outbounds[0].settings.rewriteNetwork",
@@ -1210,10 +1206,6 @@ fn rejects_socks_password_account_limits() {
                 "p".repeat(256)
             ),
             "$.inbounds[0].settings.accounts[0]",
-        ),
-        (
-            r#"{ "user": "synthetic-user", "pass": "synthetic-pass", "level": 0 }"#.to_owned(),
-            "$.inbounds[0].settings.accounts[0].level",
         ),
     ] {
         let raw = format!(
@@ -3113,10 +3105,9 @@ fn rejects_non_object_sockopt_with_path() {
 }
 
 #[test]
-fn rejects_unknown_sockopt_field_with_path() {
+fn ignores_unknown_sockopt_field() {
     let raw = raw_with_sockopt(r#"{ "tcpQuickAck": true }"#);
-
-    assert_parse_error_path(&raw, "$.outbounds[0].streamSettings.sockopt.tcpQuickAck");
+    parse_xray_json_legacy(&raw).expect("unknown sockopt field is ignored");
 }
 
 fn parsed_sockopt(sockopt: &str) -> xray_config::SocketOptions {
@@ -3388,7 +3379,6 @@ fn sockopt_refuses_custom_entries_go_cannot_decode_with_path() {
         ("[1]", "customSockopt[0]"),
         (r#"[{"opt": 13}]"#, "customSockopt[0].opt"),
         (r#"[{}, {"level": true}]"#, "customSockopt[1].level"),
-        (r#"[{"opt": "1", "kind": "int"}]"#, "customSockopt[0].kind"),
         (r#"[{"opt": "1"}, "x"]"#, "customSockopt[1]"),
         (r#"{"opt": "1"}"#, "customSockopt"),
     ] {
@@ -3419,13 +3409,9 @@ fn rejects_non_object_happy_eyeballs_with_path() {
 }
 
 #[test]
-fn rejects_unknown_happy_eyeballs_field_with_path() {
+fn ignores_unknown_happy_eyeballs_field() {
     let raw = raw_with_sockopt(r#"{ "happyEyeballs": { "delay": 250 } }"#);
-
-    assert_parse_error_path(
-        &raw,
-        "$.outbounds[0].streamSettings.sockopt.happyEyeballs.delay",
-    );
+    parse_xray_json_legacy(&raw).expect("unknown happyEyeballs field is ignored");
 }
 
 #[test]
@@ -4530,15 +4516,14 @@ fn rejects_unbounded_or_contradictory_global_dns_cache_policy() {
 }
 
 #[test]
-fn rejects_per_server_dns_cache_policy_until_cache_ownership_is_per_upstream() {
-    for (field, name) in [
-        (r#""disableCache": false"#, "disableCache"),
-        (r#""serveStale": true"#, "serveStale"),
-        (r#""serveExpiredTTL": 60"#, "serveExpiredTTL"),
+fn ignores_unknown_per_server_dns_cache_policy_fields() {
+    for field in [
+        r#""disableCache": false"#,
+        r#""serveStale": true"#,
+        r#""serveExpiredTTL": 60"#,
     ] {
         let raw = raw_with_dns_servers(&format!(r#"{{ "address": "192.0.2.53", {field} }}"#));
-
-        assert_parse_error_path(&raw, &format!("$.dns.servers[0].{name}"));
+        parse_xray_json_legacy(&raw).expect("unknown per-server field is ignored");
     }
 }
 
@@ -5869,11 +5854,7 @@ fn rejects_non_string_grpc_service_name_with_path() {
 }
 
 #[test]
-fn rejects_camel_case_grpc_key_spellings_with_path() {
-    // The camelCase spelling of each of the five snake_case keys. Go's decoder
-    // matches the struct tag, so `idleTimeout` is an unknown key upstream and
-    // is dropped without a word; accepting it would make a config work here
-    // that does nothing there.
+fn ignores_unknown_camel_case_grpc_key_spellings() {
     for key in [
         "idleTimeout",
         "healthCheckTimeout",
@@ -5881,12 +5862,10 @@ fn rejects_camel_case_grpc_key_spellings_with_path() {
         "initialWindowsSize",
         "userAgent",
     ] {
-        assert_parse_error_path(
-            &raw_with_stream_settings(&format!(
-                r#""network": "grpc", "security": "none", "grpcSettings": {{"{key}": 1}}"#
-            )),
-            &format!("$.outbounds[0].streamSettings.grpcSettings.{key}"),
-        );
+        let raw = raw_with_stream_settings(&format!(
+            r#""network": "grpc", "security": "none", "grpcSettings": {{"{key}": 1}}"#
+        ));
+        parse_xray_json_legacy(&raw).expect("unknown camelCase gRPC key is ignored");
     }
 }
 
@@ -5900,12 +5879,10 @@ fn rejects_the_gun_stream_network_with_path() {
         &raw_with_stream_settings(r#""network": "gun", "security": "none""#),
         "$.outbounds[0].streamSettings.network",
     );
-    assert_parse_error_path(
-        &raw_with_stream_settings(
-            r#""network": "grpc", "security": "none", "gunSettings": {"serviceName": "S"}"#,
-        ),
-        "$.outbounds[0].streamSettings.gunSettings",
+    let raw = raw_with_stream_settings(
+        r#""network": "grpc", "security": "none", "gunSettings": {"serviceName": "S"}"#,
     );
+    assert!(parse_xray_json_legacy(&raw).is_ok());
 }
 
 #[test]
@@ -6645,7 +6622,6 @@ fn xhttp_extra_rejects_non_object_and_decode_invalid_fields() {
         (r#""extra": "{}""#, "extra"),
         (r#""extra": 7"#, "extra"),
         (r#""extra": {"host": 7}"#, "extra.host"),
-        (r#""extra": {"futureField": 7}"#, "extra.futureField"),
         (r#""host": 7, "extra": {}"#, "host"),
     ] {
         assert_parse_error_path(
@@ -6907,24 +6883,16 @@ fn finalmask_quic_params_rejects_invalid_values_at_exact_paths() {
 }
 
 #[test]
-fn finalmask_json_field_casing_is_exact_and_unknown_fields_fail_closed() {
-    for (stream_settings, path) in [
-        (
-            r#""network": "xhttp", "security": "none", "finalMask": {}"#,
-            "$.outbounds[0].streamSettings.finalMask",
-        ),
-        (
-            r#""network": "xhttp", "security": "none",
-               "finalmask": {"quicparams": {}}"#,
-            "$.outbounds[0].streamSettings.finalmask.quicparams",
-        ),
-        (
-            r#""network": "xhttp", "security": "none",
-               "finalmask": {"quicParams": {"disablePathMtuDiscovery": true}}"#,
-            "$.outbounds[0].streamSettings.finalmask.quicParams.disablePathMtuDiscovery",
-        ),
+fn finalmask_unknown_and_case_variant_fields_are_ignored() {
+    for stream_settings in [
+        r#""network": "xhttp", "security": "none", "finalMask": {}"#,
+        r#""network": "xhttp", "security": "none",
+           "finalmask": {"quicparams": {}}"#,
+        r#""network": "xhttp", "security": "none",
+           "finalmask": {"quicParams": {"disablePathMtuDiscovery": true}}"#,
     ] {
-        assert_parse_error_path(&raw_with_stream_settings(stream_settings), path);
+        parse_xray_json_legacy(&raw_with_stream_settings(stream_settings))
+            .expect("unknown finalmask key is ignored");
     }
 }
 
@@ -7294,13 +7262,11 @@ fn a_consumed_settings_block_does_not_warn() {
 }
 
 #[test]
-fn rejects_unknown_ws_settings_field_with_path() {
-    assert_parse_error_path(
-        &raw_with_stream_settings(
-            r#""network": "ws", "security": "none", "wsSettings": {"nope": 1}"#,
-        ),
-        "$.outbounds[0].streamSettings.wsSettings.nope",
+fn ignores_unknown_ws_settings_field() {
+    let raw = raw_with_stream_settings(
+        r#""network": "ws", "security": "none", "wsSettings": {"nope": 1}"#,
     );
+    parse_xray_json_legacy(&raw).expect("unknown wsSettings field is ignored");
 }
 
 #[test]
@@ -7898,14 +7864,6 @@ fn burst_observatory_requires_ping_config() {
 fn rejects_unknown_and_mistyped_burst_observatory_fields() {
     for (burst, path) in [
         (r#"[]"#, "$.burstObservatory"),
-        (
-            r#"{"pingConfig": {}, "probeURL": "https://probe.example/"}"#,
-            "$.burstObservatory.probeURL",
-        ),
-        (
-            r#"{"pingConfig": {"samplingCount": 3}}"#,
-            "$.burstObservatory.pingConfig.samplingCount",
-        ),
         (
             r#"{"pingConfig": {}, "subjectSelector": "proxy"}"#,
             "$.burstObservatory.subjectSelector",

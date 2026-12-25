@@ -33,9 +33,30 @@ oracle and CI pins now name the new tag and commit.
 - **XMC additions** (`infra/conf/transport_finalmask.go`): `paddings`,
   `noPadding`, `dataChannel`, `paddingChannel`, `protocolVersion` (0 or
   767..=777) and `yggdrasil` (`api`, `username`/`password`, `player`, `allow`
-  UUIDs) are parsed and validated. The runtime mask still runs the legacy
-  password login; custom padding/channels, protocol selection, Yggdrasil and
-  the new padding preset are not executed yet.
+  UUIDs) are parsed and validated. The client runtime now covers protocol rows
+  767..=777 with a cached status probe and fallback, the login loop
+  (compression, custom query, cookie request and disconnect), the 26.2+
+  session id and profile properties, configured and built-in padding as
+  custom payload frames on the padding channel, configured channels, and
+  Yggdrasil authenticate/refresh/join/texture-signature verification. Live
+  checks cover custom channels, configured/default padding, status probing and
+  every TCP carrier against pinned v26.12.22. Client write-side 50 ms tick
+  batching remains a wire-timing follow-up.
+- **TURN finalmask** (`infra/conf/transport_finalmask.go`,
+  `transport/internet/finalmask/turn`): `servers` (`server` normalized by
+  `ParseServer`, `username`, `password`), `timeout` (ms), `lifetime` (s),
+  `idle` (s) and `noChannelBind` are parsed and validated. The client runtime
+  now executes the TURN mask on every UDP carrier: shared allocations per
+  config with refcount and idle deallocation, server failover, long-term
+  credential auth with stale-nonce retry, permissions, channel binds after
+  four sends, Send/Data Indications and ChannelData, refresh/failure stop and
+  configured timeout/lifetime/idle clamps. Xray-core v26.12.22 has no TURN
+  server mask; wire behavior is verified against an independent Pion TURN
+  server (`tools/turn-server`), the normalized exchange of pinned Xray-core's
+  own TURN client is compared event-by-event with xray-rust's client through
+  `tools/turn-trace` (`tests/fixtures/turn/wire-trace.jsonl`), and config
+  verdicts against pinned Xray. mKCP over TURN is covered by both a
+  non-ignored scripted-server test and the Pion live test.
 - **XDNS `alphabet`**: a custom 32-character lower-case base32 alphabet is
   validated, stored from config into transport, and used by the runtime
   encoder/decoder for query names.
@@ -81,17 +102,39 @@ oracle and CI pins now name the new tag and commit.
   CLI `--legacy-config`); Shadowsocks `settings.servers` remains rejected even
   then. `tests/fixtures/strict-contract/config-verdicts.json` and
   `scripts/check-strict-config-parity.sh` are the Stage 0 differential gate.
-  Top-level `mux` matches v26.12.22 (warning and ignore). Runtime fields such
-  as `h2Params` are still accepted without full wire behavior; see the
-  [parity matrix](parity-matrix.md).
-- Vision record boundaries, Chromium TLS/QUIC impersonation defaults, uTLS
-  profile updates and XHTTP `h2Params` runtime handling are not fully
-  synchronized. The v26.12.22 decimal bandwidth units, `scMaxEachPostBytes`
-  range checks, TUN `guid` validation, top-level `mux` ignoring, MASQUE AnyIP
-  address defaults, browser masquerade header defaults and TCP
-  `proxy-protocol` / XDNS `alphabet` runtime support are synchronized.
-- XDRIVE now implements `XDRVSL07/08` frames, lazy `generateIds` rings,
-  tagged media streams, Google Drive HTTP/2 and HTTP/3 slots, child-first S3
-  session deletion and template `nextPagePath` pagination/response limits.
-  New TURN finalmask and XMC Yggdrasil/padding wire execution are not
-  implemented; unsupported combinations remain fail-closed where enforced.
+  Top-level `mux` matches v26.12.22 (warning and ignore). XHTTP `h2Params`
+  is preserved at config check and applied at H2/auto dial with Go
+  `HTTP2Config`/Chromium v26.12.22 rules; see the [parity matrix](parity-matrix.md).
+- Vision record boundaries and XHTTP `h2Params` runtime handling are now
+  synchronized: the Vision writer tracks partial inner TLS records across
+  writes, switches padding at the last complete application-data record
+  boundary, chunks to 8 KiB with the pinned padding clamp, and forwards
+  trailing bytes unpadded/direct, matching pinned `tlsRecordEnd`,
+  `ReshapeMultiBuffer` and `VisionWriter` behavior (ports of all pinned
+  record-end and back-to-back-record cases). Chromium TLS/QUIC/uTLS defaults
+  are verified against pinned v26.12.22: every plain-TLS ClientHello in the
+  fingerprint table is compared with the pinned uTLS oracle (random aliases
+  against the modern pool; 360 profiles remain the documented refusal), and
+  ChromeParrot first flight/QUIC defaults pass the regenerated pinned oracle
+  and live interop. The v26.12.22 decimal bandwidth
+  units, `scMaxEachPostBytes` range checks, TUN `guid` validation, top-level
+  `mux` ignoring, MASQUE AnyIP address defaults, browser masquerade header
+  defaults and TCP `proxy-protocol` / XDNS `alphabet` runtime support are
+  synchronized.
+- XMC v26.12.22 padding/channel/protocol/Yggdrasil runtime behavior is
+  implemented; client 50 ms tick batching is a remaining wire-timing
+  follow-up. TURN finalmask parsing and the client UDP runtime are
+  implemented and checked against pinned config verdicts, an independent
+  Pion TURN server and a normalized wire-trace comparison with pinned
+  Xray-core's own TURN client; pinned Xray-core has no TURN server mask for
+  live comparison. Vision record boundaries are synchronized with pinned
+  v26.12.22: partial inner TLS records span writes and padding switches at
+  the last complete application-data record boundary, forwarding trailing
+  bytes unpadded/direct; all pinned record-end and back-to-back-record cases
+  are covered. XHTTP `h2Params` runtime is implemented with Chromium
+  HTTP/2 defaults, Go JSON dial-time decoding, SETTINGS/window/timeout/strict
+  concurrency and independent download settings; Chromium's arrival-time
+  connection-credit hold/refund remains a documented flow-control nuance.
+  XDNS `alphabet`, proxy-protocol TCP headers, decimal bandwidth
+  units, TUN `guid` validation and `scMaxEachPostBytes` range checks are
+  applied.

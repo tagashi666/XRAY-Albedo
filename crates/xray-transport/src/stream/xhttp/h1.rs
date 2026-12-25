@@ -560,6 +560,9 @@ struct ParsedResponseHead {
 struct ServiceHeaders {
     retry_after: Option<Vec<u8>>,
     location: Option<Vec<u8>>,
+    date: Option<Vec<u8>>,
+    content_range: Option<Vec<u8>>,
+    content_length: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -640,6 +643,18 @@ impl<R> H1ResponseBody<R> {
     /// XDRIVE's S3 client honours as Go's `Header.Get` reads it.
     pub(crate) fn retry_after(&self) -> Option<&[u8]> {
         self.service.as_ref()?.retry_after.as_deref()
+    }
+
+    pub(crate) fn date(&self) -> Option<&[u8]> {
+        self.service.as_ref()?.date.as_deref()
+    }
+
+    pub(crate) fn content_range(&self) -> Option<&[u8]> {
+        self.service.as_ref()?.content_range.as_deref()
+    }
+
+    pub(crate) fn content_length_header(&self) -> Option<&[u8]> {
+        self.service.as_ref()?.content_length.as_deref()
     }
 
     /// The final response's first `Location` value, if present, which
@@ -1143,8 +1158,18 @@ fn collect_framing_header(
     if name.eq_ignore_ascii_case(b"Location") && service.location.is_none() {
         service.location = Some(trim_ascii_whitespace(value).to_vec());
     }
+    if name.eq_ignore_ascii_case(b"Date") && service.date.is_none() {
+        service.date = Some(trim_ascii_whitespace(value).to_vec());
+    }
+    if name.eq_ignore_ascii_case(b"Content-Range") && service.content_range.is_none() {
+        service.content_range = Some(trim_ascii_whitespace(value).to_vec());
+    }
     if name.eq_ignore_ascii_case(b"Content-Length") {
-        content_lengths.push(trim_ascii_whitespace(value).to_vec());
+        let value = trim_ascii_whitespace(value).to_vec();
+        if service.content_length.is_none() {
+            service.content_length = Some(value.clone());
+        }
+        content_lengths.push(value);
     } else if name.eq_ignore_ascii_case(b"Transfer-Encoding") {
         transfer_encodings.push(trim_ascii_whitespace(value).to_vec());
     } else if name.eq_ignore_ascii_case(b"Connection") {

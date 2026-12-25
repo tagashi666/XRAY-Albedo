@@ -1,5 +1,4 @@
 use super::*;
-use crate::xmc::cfb8::Cfb8;
 use std::{
     pin::Pin,
     task::{Context, Poll},
@@ -248,99 +247,148 @@ impl AsyncWrite for Recorder {
     }
 }
 
+use crate::xmc::proto::{decode_body, decode_varint, Fields};
+
+fn decode_padding_frames(writes: &[Vec<u8>], channel: &str, packet_id: i32) -> Vec<Vec<u8>> {
+    let mut payloads = Vec::new();
+    for write in writes {
+        let (body_len, used) = decode_varint(write).unwrap().unwrap();
+        assert_eq!(used + body_len as usize, write.len());
+        let (id, data) = decode_body(&write[used..]).unwrap();
+        assert_eq!(id, packet_id);
+        let mut fields = Fields(data);
+        assert_eq!(fields.string().unwrap(), channel.as_bytes());
+        let payload = fields.rest().to_vec();
+        assert!(payload.iter().all(|byte| *byte == 0));
+        payloads.push(payload);
+    }
+    payloads
+}
+
 #[tokio::test(start_paused = true)]
-async fn writes_keep_the_captured_boundaries() {
+async fn writes_valid_custom_payload_frames_with_the_captured_sizes() {
     let mut conn = Conn::new(Recorder::default());
     variants(true, vec![chunks(&[2, 26, 16])], None)
-        .write(&mut conn, 2)
+        .write(&mut conn, 2, "xmc:pad", 0x02)
         .await
         .unwrap();
     let turn = Turn {
         length: Some(2000..=2000),
         ..client_play(1, 1)
     };
-    turn.write(&mut conn, 0).await.unwrap();
+    turn.write(&mut conn, 0, "xmc:pad", 0x02).await.unwrap();
     let (recorder, ..) = conn.into_parts();
     let sizes: Vec<usize> = recorder.writes.iter().map(Vec::len).collect();
     assert_eq!(sizes, [26, 16, 1024, 976]);
-    // The record's length leads its first chunk; the rest is zeros.
-    assert_eq!(recorder.writes[0][0], 42);
-    assert_eq!(&recorder.writes[2][..2], [0xd0, 0x0f]);
-    let zeros = recorder.writes.iter().enumerate().flat_map(|(i, write)| {
-        let skip = [1, 0, 2, 0][i];
-        write[skip..].iter().copied()
-    });
-    assert!(zeros.into_iter().all(|byte| byte == 0));
+    let payloads = decode_padding_frames(&recorder.writes, "xmc:pad", 0x02);
+    let framing = Framing::new("xmc:pad");
+    for (size, payload) in sizes.iter().zip(&payloads) {
+        assert_eq!(framing.frame_data_length(*size), Some(payload.len()));
+        assert_eq!(framing.frame_length(payload.len()), *size);
+    }
+    // The 2-byte login-ack prefix took the first variant chunks.
+    assert_eq!(payloads[0].len(), 16);
+    assert_eq!(payloads[1].len(), 6);
 }
 
-async fn read_turn(turn: &Turn, wire: &[u8]) -> io::Result<()> {
-    let (mut ours, mut theirs) = tokio::io::duplex(1 << 16);
-    tokio::io::AsyncWriteExt::write_all(&mut theirs, wire)
+#[test]
+fn framing_plans_reachable_wire_sizes_and_rounds_short_chunks_up() {
+    let framing = Framing::new("xmc:pad");
+    assert_eq!(framing.plan(0).unwrap(), Vec::<usize>::new());
+    assert_eq!(framing.plan(2).unwrap(), vec![10]);
+    for length in [10, 26, 42, 2000, 32767, 65536] {
+        let frames = framing.plan(length).unwrap();
+        if length >= framing.overhead() {
+            assert_eq!(frames.iter().sum::<usize>(), length, "{length}");
+        }
+        for frame in frames {
+            let data = framing.frame_data_length(frame).unwrap();
+            assert_eq!(framing.frame_length(data), frame);
+            assert!(data <= MAX_PADDING_FRAME_DATA);
+        }
+    }
+    // A custom channel changes the frame overhead.
+    let custom = Framing::new("custom:pad");
+    let frames = custom.plan(24).unwrap();
+    assert_eq!(frames, vec![24]);
+    assert_eq!(custom.frame_data_length(24).unwrap(), 11);
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_writes_only_this_sides_turns() {
+    let custom = |client_sends: bool, length: usize| Turn {
+        client_sends,
+        length: Some(length..=length),
+        variants: Vec::new(),
+        start_delay: None,
+        chunk_delay: None,
+        write_chunk: None,
+        send: None,
+        delay: None,
+    };
+    let schedule = vec![custom(true, 100), custom(false, 200)];
+    let mut client = Conn::new(Recorder::default());
+    run(&mut client, &schedule, true, 0, "custom:pad", 0x02)
         .await
         .unwrap();
-    drop(theirs);
-    turn.read(&mut Conn::new(&mut ours), 0).await
+    let (recorder, ..) = client.into_parts();
+    let sizes: Vec<usize> = recorder.writes.iter().map(Vec::len).collect();
+    assert_eq!(sizes.iter().sum::<usize>(), 100);
+    decode_padding_frames(&recorder.writes, "custom:pad", 0x02);
+
+    let mut server = Conn::new(Recorder::default());
+    run(&mut server, &schedule, false, 2, "custom:pad", 0x01)
+        .await
+        .unwrap();
+    let (recorder, ..) = server.into_parts();
+    let sizes: Vec<usize> = recorder.writes.iter().map(Vec::len).collect();
+    assert_eq!(sizes.iter().sum::<usize>(), 200);
+    decode_padding_frames(&recorder.writes, "custom:pad", 0x01);
+}
+
+#[test]
+fn configured_padding_schedule_is_bounded() {
+    let padding = |length_min, length_max, client_sends, delay_ms| XmcPadding {
+        length_min,
+        length_max,
+        client_sends,
+        delay_min: Duration::from_millis(delay_ms),
+        delay_max: Duration::from_millis(delay_ms),
+    };
+    assert!(configured_schedule(&[]).unwrap().is_empty());
+    let schedule =
+        configured_schedule(&[padding(1, 8, true, 5), padding(1, 8, false, 20)]).unwrap();
+    assert_eq!(schedule.len(), 2);
+    assert_eq!(schedule[0].length, Some(1..=8));
+    assert_eq!(schedule[1].delay, Some(ms(20, 20)));
+
+    assert!(configured_schedule(&[padding(1, 8, false, 0)]).is_err());
+    assert!(configured_schedule(&[padding(0, 8, true, 0)]).is_err());
+    assert!(configured_schedule(&[padding(8, 1, true, 0)]).is_err());
+    assert!(configured_schedule(&[padding(1, MAX_TURN + 1, true, 0)]).is_err());
+    assert!(configured_schedule(&[padding(1, 8, true, 111_000)]).is_err());
+    assert!(configured_schedule(&vec![padding(1, 8, true, 0); MAX_PADDING_TURNS + 1]).is_err());
+    let mut turns = Vec::new();
+    for i in 0..9 {
+        turns.push(padding(1, MAX_TURN, i % 2 == 0, 0));
+    }
+    assert!(configured_schedule(&turns).is_err(), "more than 64 MiB");
 }
 
 #[tokio::test]
-async fn reads_check_the_record() {
-    let turn = client_play(3, 300);
-    let record = |length: usize| {
-        let mut wire = Vec::new();
-        varint(&mut wire, length as i32);
-        wire.resize(length, 0);
-        wire
-    };
-    read_turn(&turn, &record(3)).await.unwrap();
-    read_turn(&turn, &record(300)).await.unwrap();
-    assert!(read_turn(&turn, &record(2)).await.is_err(), "too short");
-    assert!(read_turn(&turn, &record(301)).await.is_err(), "too long");
-    assert!(
-        read_turn(&turn, &[0]).await.is_err(),
-        "shorter than its header"
-    );
-    let mut non_canonical = vec![0x83, 0x00];
-    non_canonical.resize(3, 0);
-    assert!(read_turn(&turn, &non_canonical).await.is_err());
-    let error = read_turn(&turn, &record(300)[..299]).await.unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-    let mut huge = Vec::new();
-    varint(&mut huge, MAX_TURN as i32 + 1);
-    let mut unbounded = client_play(1, 1);
-    unbounded.length = Some(1..=usize::MAX);
-    assert!(read_turn(&unbounded, &huge).await.is_err());
-
-    let variant = variants(false, vec![chunks(&[26, 21, 25])], None);
-    read_turn(&variant, &record(72)).await.unwrap();
-    assert!(read_turn(&variant, &record(71)).await.is_err());
-}
-
-/// Both ends of the schedule over a CFB8 carrier, as after the login.
-#[tokio::test(start_paused = true)]
-async fn both_sides_run_the_schedule() {
-    let secret = [9u8; 16];
-    let (client, server) = tokio::io::duplex(1 << 20);
-    let mut client = Conn::new(client);
-    client.read_cipher = Some(Cfb8::new(&secret, true));
-    client.write_cipher = Some(Cfb8::new(&secret, false));
-    let mut server = Conn::new(server);
-    server.read_cipher = Some(Cfb8::new(&secret, true));
-    server.write_cipher = Some(Cfb8::new(&secret, false));
-    let server = tokio::spawn(async move {
-        run(&mut server, &schedule(), false, 2).await.unwrap();
-        server
-    });
-    // On a paused clock a stalled schedule reaches the deadline at once.
-    let schedule = client_schedule();
-    tokio::time::timeout(
-        Duration::from_secs(600),
-        run(&mut client, &schedule, true, 2),
-    )
-    .await
-    .expect("the schedule finishes")
-    .unwrap();
-    let server = server.await.unwrap();
-    // Neither side reads past the last turn.
-    let (_, rest, ..) = server.into_parts();
-    assert!(rest.is_empty());
+async fn run_rejects_a_prefixed_schedule_that_starts_with_the_peer() {
+    let schedule = vec![Turn {
+        client_sends: false,
+        length: Some(100..=100),
+        variants: Vec::new(),
+        start_delay: None,
+        chunk_delay: None,
+        write_chunk: None,
+        send: None,
+        delay: None,
+    }];
+    let mut conn = Conn::new(Recorder::default());
+    assert!(run(&mut conn, &schedule, true, 2, "xmc:pad", 0x02)
+        .await
+        .is_err());
 }

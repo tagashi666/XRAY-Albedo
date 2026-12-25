@@ -85,6 +85,14 @@ impl HysteriaOutbound {
         config: &OutboundConfig,
         limits: crate::HysteriaStreamLimits,
     ) -> Result<Self, CoreError> {
+        Self::with_stream_limits_and_network_changes(config, limits, None)
+    }
+
+    pub(crate) fn with_stream_limits_and_network_changes(
+        config: &OutboundConfig,
+        limits: crate::HysteriaStreamLimits,
+        network_changes: Option<&crate::NetworkChanges>,
+    ) -> Result<Self, CoreError> {
         let (
             OutboundSettings::Hysteria(server),
             StreamTransport::Hysteria(auth),
@@ -155,6 +163,13 @@ impl HysteriaOutbound {
                 .udp_xicmp
                 .as_ref()
                 .map(super::carrier::xicmp_config),
+            turn: config.stream.udp_turn.as_ref().map(|turn| {
+                super::carrier::turn_config_with_options(
+                    turn,
+                    super::socket_options::compile(&config.stream),
+                    network_changes,
+                )
+            }),
             ..Default::default()
         };
         let (quic, receive_bytes_per_second) =

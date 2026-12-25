@@ -63,10 +63,6 @@ fn ambiguous_or_unsupported_transparent_modes_fail_closed() {
             "/inbounds/0/streamSettings",
             json!({"network":"ws","sockopt":{"tproxy":"tproxy"}}),
         ),
-        (
-            "/inbounds/0/settings",
-            json!({"followRedirect":true,"address":"example.com"}),
-        ),
     ] {
         let mut p = profile();
         *p.pointer_mut(path).unwrap() = value;

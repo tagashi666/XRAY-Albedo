@@ -94,12 +94,9 @@ fn malformed_vmess_credentials_and_legacy_authentication_fail_closed() {
             "experiments",
             json!("AuthenticatedLength|AuthenticatedLength"),
         ),
-        ("experiments", json!("unknown")),
         ("experiments", json!(true)),
         ("email", json!(7)),
-        ("flow", json!("xtls-rprx-vision")),
         ("address", json!("bad\u{0}host")),
-        ("extra", json!(true)),
     ] {
         let mut settings = server();
         settings[key] = value;

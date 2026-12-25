@@ -129,14 +129,6 @@ fn invalid_shapes_and_credentials_are_rejected_at_their_paths_without_secrets() 
             server_with_users(json!([{"level":1}])),
             user_path.to_owned(),
         ),
-        (
-            server_with_users(json!([{"user":USER,"pass":PASS,"extra":true}])),
-            format!("{user_path}.extra"),
-        ),
-        (
-            json!({"servers":[{"address":"socks.example","port":1080,"user":USER,"pass":PASS}]}),
-            format!("{server_path}.user"),
-        ),
     ];
     // Without one half, the missing half is reported.
     for (key, path) in [("pass", "pass"), ("user", "user")] {
@@ -180,7 +172,6 @@ fn invalid_shapes_and_credentials_are_rejected_at_their_paths_without_secrets() 
         ("address", json!("bad\u{0}host")),
         ("address", json!("a".repeat(256))),
         ("address", json!(1)),
-        ("extra", json!(true)),
     ] {
         let mut raw = flat();
         raw[key] = value.clone();
@@ -354,4 +345,13 @@ fn root_mux_is_ignored_and_chaining_is_accepted() {
             .map(|p| p.tag.as_str()),
         Some("exit")
     );
+}
+
+#[test]
+fn unknown_user_fields_match_go_json_decoding() {
+    let mut raw = legacy();
+    raw["servers"][0]["users"][0]["futureField"] = json!({"anything": [1, 2]});
+    let settings = settings(&profile(raw));
+    assert_eq!(settings.server, TargetAddr::Domain("socks.example".into()));
+    assert!(settings.account.is_some());
 }

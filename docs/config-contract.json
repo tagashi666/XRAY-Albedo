@@ -671,7 +671,7 @@
         "quicParams"
       ],
       "id": "FINALMASK",
-      "notes": "TCP supports one fragment mask, one header-custom mask and one sudoku or xmc mask. Hysteria, mKCP, XHTTP H3, MASQUE over HTTP/3, XDRIVE over HTTP/3, freedom and WireGuard support one UDP noise, header-custom, Salamander and sudoku mask; mKCP also any number of mkcp-legacy masks, preserving array order. Any number of filter masks, in either list of any outbound, are validated and ignored, as Xray-core's client ignores them: their settings take blockedSourceIPs and allowedSourceIPs, IP rules as geodata.ParseIPRules reads them, whose geoip:, ext: and ext-ip: files and codes must exist, geoip:private included; field names match case-insensitively and unknown fields are ignored, as Go's JSON decoding does, so no grammar node fails closed there. After udphop or xicmp a filter is refused like any other mask: Xray-core accepts it there and fails every dial. On freedom every UDP flow's socket goes through the masks, which send only to the flow's destination and take replies only from it; on WireGuard the one socket to the one peer does, as Xray-core's FinalMask.DialUDP wraps both."
+      "notes": "TCP supports one fragment mask, one header-custom mask and one sudoku or xmc mask. Hysteria, mKCP, XHTTP H3, MASQUE over HTTP/3, XDRIVE over HTTP/3, freedom and WireGuard support one UDP noise, header-custom, Salamander, sudoku and turn mask; mKCP also any number of mkcp-legacy masks, preserving array order. Any number of filter masks, in either list of any outbound, are validated and ignored, as Xray-core's client ignores them: their settings take blockedSourceIPs and allowedSourceIPs, IP rules as geodata.ParseIPRules reads them, whose geoip:, ext: and ext-ip: files and codes must exist, geoip:private included; field names match case-insensitively and unknown fields are ignored, as Go's JSON decoding does, so no grammar node fails closed there. After udphop, xicmp or turn a filter is refused like any other mask: Xray-core accepts it there and fails every dial. On freedom every UDP flow's socket goes through the masks, which send only to the flow's destination and take replies only from it; on WireGuard the one socket to the one peer does, as Xray-core's FinalMask.DialUDP wraps both."
     },
     {
       "context": "streamSettings.finalmask.udp[]",
@@ -680,7 +680,7 @@
         "settings"
       ],
       "id": "FINALMASK_ENTRY",
-      "notes": "One noise, header-custom, salamander and sudoku mask on every UDP carrier, plus mkcp-legacy masks on mKCP and filter masks anywhere; type is case-insensitive."
+      "notes": "One noise, header-custom, salamander, sudoku, xdns, realm, xicmp, turn or udphop mask on every UDP carrier, plus mkcp-legacy masks on mKCP and filter masks anywhere; type is case-insensitive."
     },
     {
       "context": "streamSettings.finalmask.udp[].settings (mkcp-legacy)",
@@ -892,6 +892,28 @@
       "notes": "mKCP, Hysteria, XHTTP with exact h3 ALPN, MASQUE over HTTP/3, freedom and WireGuard; the last UDP mask, never with udphop, xdns, realm or header-custom, nor with sudoku on QUIC, freedom or WireGuard. Every datagram rides in an ICMP echo request to the server, after an 8-byte client id, and comes back in its echo reply. dgram opens unprivileged datagram ICMP sockets; without it they are raw sockets, which need root or CAP_NET_RAW. ips are the server addresses, one drawn per packet; empty sends to the outbound's address, which must then be an IP address, else the core refuses to start: on freedom to each flow's destination, on WireGuard to its peer's endpoint. A zoned IPv6 address is refused, where Xray-core drops the zone and reaches nothing."
     },
     {
+      "context": "streamSettings.finalmask.udp[].settings (turn)",
+      "fields": [
+        "servers",
+        "timeout",
+        "lifetime",
+        "idle",
+        "noChannelBind"
+      ],
+      "id": "TURN_MASK",
+      "notes": "Hysteria, mKCP, XHTTP with exact h3 ALPN, MASQUE over HTTP/3, XDRIVE over HTTP/3, freedom and WireGuard; the last UDP mask, never with udphop, xdns, realm or xicmp. Every datagram goes through a TURN allocation to the server. servers is a nonempty array of turn server entries; timeout is milliseconds (default 5000, clamped 500..30000), lifetime and idle are seconds (defaults 600 and 300, clamped 60..3600 and 1..3600). noChannelBind keeps every send in a Send Indication."
+    },
+    {
+      "context": "streamSettings.finalmask.udp[].settings.servers[] (turn)",
+      "fields": [
+        "server",
+        "username",
+        "password"
+      ],
+      "id": "TURN_SERVER",
+      "notes": "server is normalized by ParseServer: a turn: or turn:// prefix and ?transport=udp query are accepted, a missing port is 3478, and turns:, stun:, other schemes, paths, userinfo and bad ports fail. username and password are required."
+    },
+    {
       "context": "streamSettings.finalmask.tcp[].settings (xmc)",
       "fields": [
         "hostname",
@@ -1071,17 +1093,6 @@
       ],
       "id": "HTTP_OUTBOUND_SERVER",
       "notes": "Nonempty address and nonzero port. users is absent, empty or exactly one entry."
-    },
-    {
-      "context": "$.outbounds[].settings.servers[0].users[0] (http)",
-      "fields": [
-        "user",
-        "pass",
-        "level",
-        "email"
-      ],
-      "id": "HTTP_OUTBOUND_USER",
-      "notes": "user is required (1..1024 bytes, no `:`); pass is optional (at most 1024 bytes); neither may contain control characters; level 0..255. Email is type-checked and ignored. Credentials are redacted."
     },
     {
       "context": "$.inbounds[] (dokodemo-door)",
@@ -1503,17 +1514,6 @@
       "notes": "Nonempty address and nonzero port. users is absent, empty or exactly one entry."
     },
     {
-      "context": "$.outbounds[].settings.servers[0].users[0] (socks)",
-      "fields": [
-        "user",
-        "pass",
-        "level",
-        "email"
-      ],
-      "id": "SOCKS_OUTBOUND_USER",
-      "notes": "user and pass are required strings of 1..255 UTF-8 bytes; level 0..255. Email is type-checked and ignored. Credentials are redacted."
-    },
-    {
       "context": "$.outbounds[].streamSettings; XHTTP downloadSettings after removing address/port",
       "fields": [
         "address",
@@ -1724,19 +1724,6 @@
       "notes": "Nonempty address, nonzero port and exactly one user."
     },
     {
-      "context": "$.outbounds[].settings.vnext[0].users[0] (vmess)",
-      "fields": [
-        "id",
-        "security",
-        "experiments",
-        "alterId",
-        "level",
-        "email"
-      ],
-      "id": "VMESS_USER",
-      "notes": "UUID; security and alterId as in the simplified form; experiments accepts AuthenticatedLength and NoTerminationSignal, separated by |. Credentials are redacted."
-    },
-    {
       "context": "$.outbounds[].settings (trojan)",
       "fields": [
         "address",
@@ -1803,22 +1790,6 @@
       "notes": "Nonempty address, port 1..65535 and at least one UUID user. Unencrypted public-address destinations are rejected."
     },
     {
-      "context": "$.outbounds[].settings.vnext[0].users[]",
-      "fields": [
-        "id",
-        "encryption",
-        "flow",
-        "level",
-        "email",
-        "security",
-        "testpre",
-        "testseed",
-        "reverse"
-      ],
-      "id": "VLESS_USER",
-      "notes": "Runtime selects the first user, where Xray-core wants exactly one. id is a UUID, or 1 to 30 bytes of text that name one as Xray-core's uuid.ParseString does. encryption defaults to none, where Xray-core requires it; non-none uses the bounded VLESS encryption parser. flow supports empty, xtls-rprx-vision and xtls-rprx-vision-udp443. testseed sets the Vision padding parameters, and testpre the connections opened ahead, up to 64. reverse is refused here, as Xray-core refuses it outside the simplified form. email is ignored; security is type-checked but ignored."
-    },
-    {
       "context": "streamSettings.wsSettings",
       "fields": [
         "path",
@@ -1868,7 +1839,7 @@
         "h2StreamReceiveWindow"
       ],
       "id": "XHTTP",
-      "notes": "extra replaces rather than merges outer values except host/path/mode. Nested extra is inert. downloadSettings supports an independent XHTTP stack for packet-up/stream-up only; no recursive download. scMaxConcurrentPosts is ignored with a warning; h2Params (any JSON, Xray inbound only) is ignored. Rust-only h2StreamReceiveWindow: optional integer 65535..16777216 bytes, absent/null defaults to 4194304; H2 only, connection credit unchanged."
+      "notes": "extra replaces rather than merges outer values except host/path/mode. Nested extra is inert. downloadSettings supports an independent XHTTP stack for packet-up/stream-up only; no recursive download. scMaxConcurrentPosts is ignored with a warning; h2Params (any JSON) is preserved for the HTTP/2 client dial, where Xray parses it as http.HTTP2Config and applies it to H2/auto only (H1/H3 ignore it). Rust-only h2StreamReceiveWindow: optional integer 65535..16777216 bytes, absent/null defaults to the H2 window; explicit overrides take precedence."
     },
     {
       "context": "xhttpSettings.xmux; splithttpSettings.xmux; effective extra.xmux; masqueSettings.xmux; xdriveSettings.xmux",

@@ -203,10 +203,6 @@ fn names_ranges_and_bytes_are_checked() {
             "invalid packet or type",
         ),
         (json!({"packet": [256]}), "invalid packet or type"),
-        (
-            json!({"packet": "x", "extra": 1}),
-            "unsupported field `extra`",
-        ),
     ] {
         let errors = item(bad.clone()).expect_err(&bad.to_string());
         assert!(
@@ -260,10 +256,6 @@ fn transforms_need_an_op_and_args_each_with_one_value() {
         (
             json!({"op": "be16", "args": [{"transform": {"op": "x"}}]}),
             "transform args are required",
-        ),
-        (
-            json!({"op": "be16", "args": [{"u64": 1, "x": 1}]}),
-            "unsupported field `x`",
         ),
     ] {
         refused(transform(bad), expected);
@@ -329,7 +321,6 @@ fn settings_must_be_objects_of_arrays() {
         json!({"clients": [[5]]}),
         "a header-custom item must be an object",
     );
-    refused(json!({"other": []}), "unsupported field `other`");
 }
 
 fn udp_config(settings: Value) -> Value {
@@ -389,8 +380,6 @@ fn udp_rejects_invalid_settings_tcp_fields_and_other_carriers() {
         (json!({"mode":"PREFIX"}), "unknown udp mode"),
         (json!({"mode":1}), "must be a string"),
         (json!({"client":{}}), "array or null"),
-        (json!({"client":[{"delay":1}]}), "unsupported field `delay`"),
-        (json!({"clients":[]}), "unsupported field `clients`"),
         (
             json!({"server":[{"rand":2,"packet":[1]}]}),
             "exactly one item kind",

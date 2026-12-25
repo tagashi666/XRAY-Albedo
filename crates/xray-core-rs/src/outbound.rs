@@ -41,7 +41,7 @@ pub(crate) mod socket_options;
 pub(crate) mod xdrive;
 mod xhttp;
 mod xudp;
-pub(crate) use carrier::direct_udp_masks;
+pub(crate) use carrier::direct_udp_masks_with_network_changes;
 use carrier::{ResolvedDownload, StreamCarrier};
 mod freedom_udp;
 pub(crate) use freedom_udp::FreedomUdpSocket;
@@ -1086,7 +1086,16 @@ fn noise_applies(family: xray_config::FreedomNoiseFamily, target: IpAddr) -> boo
 }
 
 impl FreedomOutbound {
+    #[allow(dead_code)]
     fn new(settings: &FreedomOutboundSettings, stream: &StreamSettings) -> Result<Self, CoreError> {
+        Self::new_with_network_changes(settings, stream, None)
+    }
+
+    fn new_with_network_changes(
+        settings: &FreedomOutboundSettings,
+        stream: &StreamSettings,
+        network_changes: Option<&crate::NetworkChanges>,
+    ) -> Result<Self, CoreError> {
         let proxy_protocol_mask = stream.tcp_proxy_protocol.map(|version| match version {
             ProxyProtocolVersion::V1 => 1,
             ProxyProtocolVersion::V2 => 2,
@@ -1095,7 +1104,7 @@ impl FreedomOutbound {
             fragment: carrier::fragment_config(stream)?,
             happy_eyeballs: happy_eyeballs_config(stream),
             proxy_protocol_mask,
-            ..Self::for_udp(settings, stream)?
+            ..Self::for_udp_with_network_changes(settings, stream, network_changes)?
         })
     }
 
@@ -1118,9 +1127,18 @@ impl FreedomOutbound {
     }
 
     /// UDP reads neither the fragment mask nor Happy Eyeballs.
+    #[allow(dead_code)]
     fn for_udp(
         settings: &FreedomOutboundSettings,
         stream: &StreamSettings,
+    ) -> Result<Self, CoreError> {
+        Self::for_udp_with_network_changes(settings, stream, None)
+    }
+
+    fn for_udp_with_network_changes(
+        settings: &FreedomOutboundSettings,
+        stream: &StreamSettings,
+        network_changes: Option<&crate::NetworkChanges>,
     ) -> Result<Self, CoreError> {
         Ok(Self {
             fragment: None,
@@ -1134,7 +1152,7 @@ impl FreedomOutbound {
             final_rules: (!settings.final_rules.is_empty())
                 .then(|| settings.final_rules.as_slice().into()),
             noises: (!settings.noises.is_empty()).then(|| settings.noises.as_slice().into()),
-            udp_masks: carrier::direct_udp_masks(stream)?,
+            udp_masks: carrier::direct_udp_masks_with_network_changes(stream, network_changes)?,
         })
     }
 
@@ -1395,6 +1413,18 @@ fn tcp_proxy_header(
 }
 
 impl TcpOutbound {
+    #[cfg(test)]
+    pub(crate) fn freedom_turn_network_changes(&self) -> Option<&crate::NetworkChanges> {
+        match self.primary() {
+            Self::Freedom(freedom) => freedom
+                .udp_masks
+                .as_ref()
+                .and_then(|masks| masks.turn.as_ref())
+                .and_then(|turn| turn.network_changes.as_ref()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn freedom_dialer<'a>(
         &self,
         dialer: &'a TransportDialer,
@@ -3453,6 +3483,7 @@ impl OutboundSelectionOverlay {
 #[derive(Debug)]
 pub struct OutboundFactory {
     hysteria_stream_limits: crate::HysteriaStreamLimits,
+    network_changes: Option<crate::NetworkChanges>,
     /// The flow limits of each WireGuard device and MASQUE tunnel.
     tunnel_flow_limits: xray_wireguard::FlowLimits,
     graph: Arc<OutboundGraph>,
@@ -3465,6 +3496,11 @@ pub struct OutboundFactory {
 const PARALLEL_VMESS_CONNECTIONS: usize = 2;
 
 impl OutboundFactory {
+    #[cfg(test)]
+    pub(crate) fn network_changes(&self) -> Option<&crate::NetworkChanges> {
+        self.network_changes.as_ref()
+    }
+
     pub fn new(graph: Arc<OutboundGraph>) -> Self {
         Self::with_hysteria_stream_limits(graph, crate::HysteriaStreamLimits::default())
     }
@@ -3480,6 +3516,7 @@ impl OutboundFactory {
         let selection = Arc::new(OutboundSelectionOverlay::new(Arc::clone(&graph)));
         Self {
             hysteria_stream_limits,
+            network_changes: None,
             tunnel_flow_limits: xray_wireguard::FlowLimits::default(),
             graph,
             entries,
@@ -3495,6 +3532,11 @@ impl OutboundFactory {
     /// factory builds.
     pub(crate) fn with_tunnel_flow_limits(mut self, limits: xray_wireguard::FlowLimits) -> Self {
         self.tunnel_flow_limits = limits;
+        self
+    }
+
+    pub(crate) fn with_network_changes(mut self, changes: crate::NetworkChanges) -> Self {
+        self.network_changes = Some(changes);
         self
     }
 
@@ -4601,7 +4643,8 @@ impl OutboundFactory {
             .configured_outbound(node)
             .ok_or(CachedOutboundError::NoSupportedOutbound)?;
         let cached = self.entry(node)?.vless.get_or_init(|| {
-            build_vless_tcp_outbound(configured).map_err(CachedOutboundError::from_core_error)
+            build_vless_tcp_outbound_with_network_changes(configured, self.network_changes.as_ref())
+                .map_err(CachedOutboundError::from_core_error)
         });
         // Only a Mux pool owns sessions; other VLESS opens keep their
         // existing behaviour after shutdown begins.
@@ -4632,7 +4675,8 @@ impl OutboundFactory {
             .entry(node)?
             .trojan
             .get_or_init(|| {
-                TrojanOutbound::new(configured).map_err(CachedOutboundError::from_core_error)
+                TrojanOutbound::new_with_network_changes(configured, self.network_changes.as_ref())
+                    .map_err(CachedOutboundError::from_core_error)
             })
             .clone();
         if self.sessions_closed.load(Ordering::Acquire) {
@@ -4659,7 +4703,8 @@ impl OutboundFactory {
             .entry(node)?
             .vmess
             .get_or_init(|| {
-                VmessOutbound::new(configured).map_err(CachedOutboundError::from_core_error)
+                VmessOutbound::new_with_network_changes(configured, self.network_changes.as_ref())
+                    .map_err(CachedOutboundError::from_core_error)
             })
             .clone();
         if self.sessions_closed.load(Ordering::Acquire) {
@@ -4686,8 +4731,11 @@ impl OutboundFactory {
             .entry(node)?
             .shadowsocks
             .get_or_init(|| {
-                Shadowsocks2022Outbound::new(configured)
-                    .map_err(CachedOutboundError::from_core_error)
+                Shadowsocks2022Outbound::new_with_network_changes(
+                    configured,
+                    self.network_changes.as_ref(),
+                )
+                .map_err(CachedOutboundError::from_core_error)
             })
             .clone();
         if self.sessions_closed.load(Ordering::Acquire) {
@@ -4714,8 +4762,12 @@ impl OutboundFactory {
             .entry(node)?
             .hysteria
             .get_or_init(|| {
-                HysteriaOutbound::with_stream_limits(configured, self.hysteria_stream_limits)
-                    .map_err(CachedOutboundError::from_core_error)
+                HysteriaOutbound::with_stream_limits_and_network_changes(
+                    configured,
+                    self.hysteria_stream_limits,
+                    self.network_changes.as_ref(),
+                )
+                .map_err(CachedOutboundError::from_core_error)
             })
             .clone();
         if self.sessions_closed.load(Ordering::Acquire) {
@@ -4742,8 +4794,12 @@ impl OutboundFactory {
             .entry(node)?
             .wireguard
             .get_or_init(|| {
-                WireguardOutbound::with_flow_limits(configured, self.tunnel_flow_limits)
-                    .map_err(CachedOutboundError::from_core_error)
+                WireguardOutbound::with_flow_limits_and_network_changes(
+                    configured,
+                    self.tunnel_flow_limits,
+                    self.network_changes.as_ref(),
+                )
+                .map_err(CachedOutboundError::from_core_error)
             })
             .clone();
         if self.sessions_closed.load(Ordering::Acquire) {
@@ -4770,8 +4826,12 @@ impl OutboundFactory {
             .entry(node)?
             .masque
             .get_or_init(|| {
-                MasqueOutbound::with_flow_limits(configured, self.tunnel_flow_limits)
-                    .map_err(CachedOutboundError::from_core_error)
+                MasqueOutbound::with_flow_limits_and_network_changes(
+                    configured,
+                    self.tunnel_flow_limits,
+                    self.network_changes.as_ref(),
+                )
+                .map_err(CachedOutboundError::from_core_error)
             })
             .clone();
         if self.sessions_closed.load(Ordering::Acquire) {
@@ -4937,12 +4997,16 @@ impl OutboundFactory {
                 .cached_shadowsocks_outbound(node)
                 .map(TcpOutbound::Shadowsocks2022),
             OutboundSettings::Dns(_) => Err(CachedOutboundError::NoSupportedOutbound),
-            OutboundSettings::Socks(_) => SocksOutbound::new(outbound)
-                .map(TcpOutbound::Socks)
-                .map_err(CachedOutboundError::from_core_error),
-            OutboundSettings::Http(_) => HttpOutbound::new(outbound)
-                .map(TcpOutbound::Http)
-                .map_err(CachedOutboundError::from_core_error),
+            OutboundSettings::Socks(_) => {
+                SocksOutbound::new_with_network_changes(outbound, self.network_changes.as_ref())
+                    .map(TcpOutbound::Socks)
+                    .map_err(CachedOutboundError::from_core_error)
+            }
+            OutboundSettings::Http(_) => {
+                HttpOutbound::new_with_network_changes(outbound, self.network_changes.as_ref())
+                    .map(TcpOutbound::Http)
+                    .map_err(CachedOutboundError::from_core_error)
+            }
             OutboundSettings::Blackhole(_) => Err(CachedOutboundError::BlackholeOutbound),
             OutboundSettings::Loopback(_) => Err(CachedOutboundError::LoopbackOutbound),
             OutboundSettings::Freedom(settings) => {
@@ -4952,8 +5016,12 @@ impl OutboundFactory {
                 if outbound.stream.security != StreamSecurity::None {
                     return Err(CachedOutboundError::UnsupportedOutboundSecurity);
                 }
-                build_freedom_tcp_outbound(settings, &outbound.stream)
-                    .map_err(CachedOutboundError::from_core_error)
+                build_freedom_tcp_outbound_with_network_changes(
+                    settings,
+                    &outbound.stream,
+                    self.network_changes.as_ref(),
+                )
+                .map_err(CachedOutboundError::from_core_error)
             }
             OutboundSettings::Vless(_) => self
                 .cached_vless_outbound(node)
@@ -5042,9 +5110,11 @@ impl OutboundFactory {
                 .cached_shadowsocks_outbound(node)
                 .map(UdpOutbound::Shadowsocks2022),
             OutboundSettings::Dns(_) => Err(CachedOutboundError::NoSupportedOutbound),
-            OutboundSettings::Socks(_) => SocksOutbound::new(outbound)
-                .map(UdpOutbound::Socks)
-                .map_err(CachedOutboundError::from_core_error),
+            OutboundSettings::Socks(_) => {
+                SocksOutbound::new_with_network_changes(outbound, self.network_changes.as_ref())
+                    .map(UdpOutbound::Socks)
+                    .map_err(CachedOutboundError::from_core_error)
+            }
             OutboundSettings::Http(_) => Err(CachedOutboundError::UnsupportedOutboundNetwork),
             OutboundSettings::Blackhole(_) => Err(CachedOutboundError::BlackholeOutbound),
             OutboundSettings::Loopback(_) => Err(CachedOutboundError::LoopbackOutbound),
@@ -5055,9 +5125,13 @@ impl OutboundFactory {
                 if outbound.stream.security != StreamSecurity::None {
                     return Err(CachedOutboundError::UnsupportedOutboundSecurity);
                 }
-                FreedomOutbound::for_udp(settings, &outbound.stream)
-                    .map(UdpOutbound::Freedom)
-                    .map_err(|_| CachedOutboundError::UnsupportedOutboundNetwork)
+                FreedomOutbound::for_udp_with_network_changes(
+                    settings,
+                    &outbound.stream,
+                    self.network_changes.as_ref(),
+                )
+                .map(UdpOutbound::Freedom)
+                .map_err(|_| CachedOutboundError::UnsupportedOutboundNetwork)
             }
             OutboundSettings::Vless(_) => {
                 if outbound.stream.network != Network::Tcp {
@@ -5282,7 +5356,15 @@ fn target_network(target: &Target) -> Network {
     }
 }
 
+#[allow(dead_code)]
 fn build_vless_tcp_outbound(outbound: &OutboundConfig) -> Result<VlessTcpOutbound, CoreError> {
+    build_vless_tcp_outbound_with_network_changes(outbound, None)
+}
+
+fn build_vless_tcp_outbound_with_network_changes(
+    outbound: &OutboundConfig,
+    network_changes: Option<&crate::NetworkChanges>,
+) -> Result<VlessTcpOutbound, CoreError> {
     if outbound.stream.network != Network::Tcp {
         return Err(CoreError::UnsupportedOutboundNetwork);
     }
@@ -5306,12 +5388,13 @@ fn build_vless_tcp_outbound(outbound: &OutboundConfig) -> Result<VlessTcpOutboun
         validate_stream_flow(user.flow.as_deref(), &outbound.stream.security)?;
     }
 
-    let carrier = StreamCarrier::new(
+    let carrier = StreamCarrier::new_with_network_changes(
         &outbound.stream,
         &settings.server,
         settings.port,
         user.encryption.is_none(),
         carrier::VLESS_PATHS,
+        network_changes,
     )?;
     // Xray's VLESS inbound restricts a Vision account's Mux.Cool connection to
     // UDP children and breaks the whole connection on a TCP child, so a
@@ -5333,11 +5416,21 @@ fn build_vless_tcp_outbound(outbound: &OutboundConfig) -> Result<VlessTcpOutboun
     })
 }
 
+#[allow(dead_code)]
 fn build_freedom_tcp_outbound(
     settings: &FreedomOutboundSettings,
     stream: &StreamSettings,
 ) -> Result<TcpOutbound, CoreError> {
-    FreedomOutbound::new(settings, stream).map(TcpOutbound::Freedom)
+    build_freedom_tcp_outbound_with_network_changes(settings, stream, None)
+}
+
+fn build_freedom_tcp_outbound_with_network_changes(
+    settings: &FreedomOutboundSettings,
+    stream: &StreamSettings,
+    network_changes: Option<&crate::NetworkChanges>,
+) -> Result<TcpOutbound, CoreError> {
+    FreedomOutbound::new_with_network_changes(settings, stream, network_changes)
+        .map(TcpOutbound::Freedom)
 }
 
 fn dns_tcp_connector(stream: &StreamSettings) -> Result<DnsTcpConnector, CoreError> {
@@ -6292,6 +6385,7 @@ pub(crate) fn validate_udp_noise(stream: &StreamSettings) -> Result<(), CoreErro
         || stream.udp_xdns.is_some()
         || stream.udp_realm.is_some()
         || stream.udp_xicmp.is_some()
+        || stream.udp_turn.is_some()
         || stream.udp_salamander.is_some())
         && !udp_carrier
     {
@@ -6399,6 +6493,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_turn: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -6428,6 +6523,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_turn: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -6470,6 +6566,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_turn: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -6802,6 +6899,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_turn: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -6855,6 +6953,7 @@ mod tests {
                     udp_xdns: None,
                     udp_realm: None,
                     udp_xicmp: None,
+                    udp_turn: None,
                     udp_salamander: None,
                     udp_sudoku: None,
                     udp_noise: None,
@@ -6903,6 +7002,7 @@ mod tests {
             udp_xdns: None,
             udp_realm: None,
             udp_xicmp: None,
+            udp_turn: None,
             udp_salamander: None,
             udp_sudoku: None,
             udp_noise: None,
@@ -6948,6 +7048,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_turn: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -7034,6 +7135,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_turn: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -7083,6 +7185,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_turn: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -7138,6 +7241,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_turn: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -7168,6 +7272,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_turn: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -7204,6 +7309,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_turn: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -7237,6 +7343,7 @@ mod tests {
                 udp_xdns: None,
                 udp_realm: None,
                 udp_xicmp: None,
+                udp_turn: None,
                 udp_salamander: None,
                 udp_sudoku: None,
                 udp_noise: None,
@@ -10343,6 +10450,7 @@ mod tests {
     #[test]
     fn every_xhttp_client_setting_reaches_the_dial_ready_policy() {
         let settings = XhttpSettings {
+            h2_params: Some(r#"{"MaxReadFrameSize":32768}"#.to_owned()),
             h2_stream_receive_window: Some(1024 * 1024),
             download: None,
             host: Some("cdn.example".to_owned()),
@@ -10389,6 +10497,10 @@ mod tests {
         };
 
         let config = xhttp_config(&settings, false).unwrap();
+        assert_eq!(
+            config.h2_params.as_deref(),
+            Some(r#"{"MaxReadFrameSize":32768}"#)
+        );
         assert_eq!(config.h2_stream_receive_window, 1024 * 1024);
         assert_eq!(config.mode, xray_transport::stream::XhttpMode::StreamUp);
         assert_eq!(config.path, "/wire");
@@ -15150,5 +15262,43 @@ mod chain_udp_tests {
             "outbound chaining does not support UDP of a reverse session through a hop"
         );
         assert!(platform.dials.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn factory_threads_network_changes_into_turn_carriers_and_direct_masks() {
+        let turn = json!({"type":"turn","settings":{"servers":[
+            {"server":"turn.example.com:3478","username":"u","password":"p"}]}});
+        let parsed = xray_config::parse_xray_json_legacy(
+            &json!({"outbounds":[
+                {"tag":"stream","protocol":"vless","settings":{
+                    "address":"127.0.0.1","port":443,
+                    "id":"00010203-0405-0607-0809-0a0b0c0d0e0f","encryption":"none"},
+                 "streamSettings":{"network":"kcp","security":"none",
+                    "finalmask":{"udp":[turn.clone()]}}},
+                {"tag":"direct","protocol":"freedom","settings":{},
+                 "streamSettings":{"finalmask":{"udp":[turn]}}}
+            ]})
+            .to_string(),
+        )
+        .expect("turn outbounds parse");
+        let changes = crate::NetworkChanges::default();
+        let graph = Arc::new(OutboundGraph::new(Arc::new(parsed.config)));
+        let factory =
+            OutboundFactory::new(Arc::clone(&graph)).with_network_changes(changes.clone());
+        assert_eq!(factory.network_changes(), Some(&changes));
+
+        let stream_node = graph.node_for_tag("stream").unwrap();
+        let TcpOutbound::Vless(stream) = factory.cached_tcp_outbound(stream_node).unwrap() else {
+            panic!("expected VLESS")
+        };
+        let turn = stream.carrier().turn_config().expect("kcp turn");
+        assert_eq!(turn.network_changes, Some(changes.clone()));
+
+        let direct_node = graph.node_for_tag("direct").unwrap();
+        let TcpOutbound::Freedom(direct) = factory.cached_tcp_outbound(direct_node).unwrap() else {
+            panic!("expected freedom")
+        };
+        let turn = direct.udp_masks.as_ref().unwrap().turn.as_ref().unwrap();
+        assert_eq!(turn.network_changes, Some(changes));
     }
 }

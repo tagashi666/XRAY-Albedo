@@ -209,8 +209,6 @@ fn unsupported_masks_and_unbounded_values_fail_closed() {
         ("lengths", json!(vec![1; 17])),
         ("delay", json!(1001)),
         ("maxSplit", json!(4097)),
-        ("interval", json!(0)),
-        ("unknown", json!(true)),
     ] {
         let mut value_settings = settings();
         value_settings[key] = value;

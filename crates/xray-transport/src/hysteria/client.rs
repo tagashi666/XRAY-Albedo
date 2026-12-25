@@ -289,6 +289,15 @@ impl Shared {
         if self.carrier.realm.is_some() {
             return Err(HysteriaError::Connect);
         }
+        // A TURN allocation follows the same network-change signal and
+        // rebinds its own protected UDP socket, so the carrier socket can
+        // stay in place. Without that signal, fail closed as before.
+        if let Some(turn) = &self.carrier.turn {
+            if turn.network_changes.is_some() {
+                return Ok(());
+            }
+            return Err(HysteriaError::Connect);
+        }
         let socket = UdpSocket::bind(self.bind_addr).map_err(|_| HysteriaError::Connect)?;
         configure_quic_datagram_socket(&socket);
         crate::protect_std_udp_socket(&socket, self.protector.as_deref())
@@ -420,6 +429,14 @@ impl HysteriaClient {
             .open_xicmp(
                 &config.carrier,
                 crate::canonicalize_socket_addr(config.remote_addr).ip(),
+                tls.socket_protector_arc(),
+            )
+            .await
+            .map_err(|_| HysteriaError::Connect)?;
+        session
+            .open_turn(
+                &config.carrier,
+                crate::canonicalize_socket_addr(config.remote_addr),
                 tls.socket_protector_arc(),
             )
             .await

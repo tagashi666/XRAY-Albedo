@@ -147,11 +147,6 @@ fn refusals_carry_xrays_messages_at_their_paths() {
             "$.outbounds[0].settings.reverse.sniffing.destOverride[0]",
             "unknown sniffing destOverride `bogus`",
         ),
-        (
-            json!({"reverse": {"tag": "r-in", "domain": "reverse.example"}}),
-            "$.outbounds[0].settings.reverse.domain",
-            "unsupported field `domain`",
-        ),
     ] {
         let config = bridge(settings);
         let found = errors(&config);

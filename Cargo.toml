@@ -43,6 +43,7 @@ bytes = "1"
 chacha20 = { version = "0.10.2", default-features = false, features = ["xchacha"] }
 chacha20poly1305 = "0.11.0"
 crc32fast = "1.5"
+flate2 = "1"
 md-5 = { version = "0.11", features = ["zeroize"] }
 num-bigint = { version = "0.4", default-features = false, features = ["std"] }
 sha3 = { version = "0.11", features = ["zeroize"] }
@@ -79,7 +80,7 @@ quinn-proto = { package = "xray-quinn-proto", path = "vendor/quinn-proto", versi
 # shaping API. See docs/shaped-rustls.md.
 rustls = { package = "shaped-rustls", version = "0.23.4600", default-features = false, features = ["aws_lc_rs", "brotli", "logging", "ring", "std", "tls12", "zlib"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 sha1 = "0.11"
 sha2 = "0.11"
 smoltcp = { package = "xray-smoltcp", path = "vendor/smoltcp", version = "0.14.3", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }

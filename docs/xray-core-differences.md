@@ -655,12 +655,22 @@ alone and with noise on either side.
 
 ## xmc
 
-The `xmc` TCP mask logs in as Xray-core v26.10.31's client does: its
-handshake and Login Start, the RSA key `DeriveRSAKey` derives from the
-password (primes from a SHA-256 stream, reimplemented here), PKCS #1 v1.5,
-AES-128-CFB8, the Minecraft 26.1.2 padding schedule with its burst choices
-and timing bands, then custom payload packets of at most 24 KiB with the
-server's keep-alives answered. Deliberate differences:
+The `xmc` TCP mask logs in as Xray-core v26.12.22's client does: its
+protocol table covers rows 767..=777, with a cached status probe when
+`protocolVersion` is unset and fallback to the newest row. The login follows
+the encryption request, optional Set Compression framing, login custom query
+and cookie request answers, disconnect diagnostics, the 26.2+ session id and
+profile properties; the password mode checks the RSA key `DeriveRSAKey`
+derives from the password (primes from a SHA-256 stream, reimplemented here),
+PKCS #1 v1.5, and AES-128-CFB8. Startup padding runs the built-in Minecraft
+26.1.2 schedule or the configured `paddings` as valid configuration-state
+custom payload frames on `paddingChannel`; the proxied bytes travel in
+configuration-state custom payload frames on `dataChannel` (24 KiB maximum),
+with keep-alives, pings, cookie requests and disconnects handled. Yggdrasil
+mode authenticates and refreshes, joins the session server and verifies the
+signed textures property against the API metadata key.
+
+Deliberate differences and remaining follow-ups:
 
 - It must be the last mask in `finalmask.tcp`; Xray-core also accepts it
   before other TCP masks.
@@ -673,13 +683,72 @@ server's keep-alives answered. Deliberate differences:
   Xray-core accepts the configuration and fails every login.
 - The login runs as the carrier connects. Xray-core's runs on the first read
   or write, which every client protocol makes at once.
+- The client writes proxied bytes immediately instead of coalescing them into
+  upstream's 50 ms tick batches with an idle padding frame. The frame format
+  and channels are compatible with the upstream server, and all live checks
+  pass; tick-shape timing is a remaining follow-up.
 
 Evidence: `tools/xmc-oracle` records the key Xray-core derives from four
 passwords, which `scripts/check-xmc-interop.sh` compares on every run. Live
 against Xray-core's server, raw (plain and TLS), WebSocket, HTTPUpgrade,
 gRPC and XHTTP each carry a TCP echo and UDP, as does a `header-custom`
-handshake inside xmc; a client with another password, or with a profile the
-server does not hold, never gets through.
+handshake inside xmc; custom channels, configured padding, the default
+padding preset and status protocol probing are live-checked on raw carriers;
+a client with another password, or with a profile the server does not hold,
+never gets through. Unit tests cover the protocol table, probe cache/fallback,
+login query/cookie/compression/disconnect, compression framing, custom
+channels, padding frame boundaries and bounds, Yggdrasil HTTP auth/refresh/
+join/metadata verification and a full Yggdrasil login handshake.
+
+## turn
+
+`turn` carries every UDP datagram through a TURN allocation on a configured
+server, matching Xray-core v26.12.22's client-only `turn` finalmask:
+`servers` (each `server` normalized by `ParseServer`, `username` and
+`password`), `timeout` milliseconds (default 5000, clamped 500..30000),
+`lifetime` seconds (default 600, clamped 60..3600), `idle` seconds (default
+300, clamped 1..3600) and `noChannelBind`. The mask must be the last entry
+of `finalmask.udp`; it is accepted on Hysteria, mKCP, XHTTP H3, MASQUE H3,
+XDRIVE H3, freedom and WireGuard. Allocations are shared by connections made
+from one compiled config, released after their configured idle time, retried
+across configured servers, authenticated with long-term credentials
+(including stale-nonce retry), and use Send Indications until channel binding
+after four sends; incoming Data Indications and ChannelData are demultiplexed
+by peer and connection. Deliberate differences:
+
+- `xray-rust` is a client-only core; it implements the `turn` client the way
+  Xray-core v26.12.22 does and does not provide a TURN server mask (Xray-core
+  itself has no server side for `turn` either).
+- A TURN socket on a QUIC carrier is treated like a realm or xicmp socket on
+  a network change: it fails closed and the connection is recreated, rather
+  than rebinding an allocation that is bound to the old network path.
+- The TURN server name resolves through the host resolver; `sockopt` socket
+  options other than the socket protector are not forwarded to the TURN
+  allocation socket, as the mask opens its own UDP socket.
+
+Evidence: `tools/turn-oracle` records pinned `ParseServer` and `Turn.Build`
+normalizations/verdicts in `tests/fixtures/turn/vectors.json`;
+`tests/fixtures/turn/config-verdicts.json` holds pinned `xray run -test`
+verdicts; `scripts/check-turn-interop.sh` runs parser/core/transport tests,
+an independent Pion TURN server (`tools/turn-server`) for allocation,
+authentication, permissions, channel binding, indications, channel data,
+bad-password refusal, masked freedom-style UDP and masked mKCP through TURN.
+It also runs pinned Xray-core v26.12.22's own `finalmask/turn` client and
+xray-rust's client through a recording proxy (`tools/turn-trace`) against
+Pion for the same three-datagram exchange and compares the normalized
+STUN/ChannelData request/response sequence against
+`tests/fixtures/turn/wire-trace.jsonl` (transaction ids, nonces, addresses,
+ports and MAC values are normalized). mKCP over TURN is additionally covered
+by a non-ignored test over the scripted TURN server, while the Pion live
+mKCP test runs in the interop script.
+It also runs pinned Xray-core v26.12.22's own `finalmask/turn` client and
+xray-rust's client through a recording proxy (`tools/turn-trace`) against
+Pion for the same three-datagram exchange and compares the normalized
+STUN/ChannelData request/response sequence against
+`tests/fixtures/turn/wire-trace.jsonl` (transaction ids, nonces, addresses,
+ports and MAC values are normalized). mKCP over TURN is additionally covered
+by a non-ignored test over the scripted TURN server, while the Pion live
+mKCP test runs in the interop script.
 
 ## xdns
 
@@ -854,8 +923,9 @@ pseudo-header order and HPACK choices, its HTTP/1.1 framing, Chrome's
 `fetch` headers, gzip, stalls, XMUX, fronting through
 `streamSettings.address` and `port`, SigV4, S3 listings, template
 operations, Drive's files, tokens and queries, sessions in rings of slots,
-HTTP/3 storages, auth, retries and redirects. The server address is never
-looked up, as in Xray-core. Deliberate differences:
+single-GET slot body streaming with Go `readFrameStream`'s tagged-block
+`Range` resume, HTTP/3 storages, auth, retries and redirects. The server
+address is never looked up, as in Xray-core. Deliberate differences:
 
 - A storage over HTTP/3 writes its request headers in the vendored `h3`'s
   order (`:method`, `:scheme`, `:authority`, `:path`), where quic-go writes
@@ -922,11 +992,11 @@ looked up, as in Xray-core. Deliberate differences:
   Xray-core, and Drive's throttle counter, which only its tests read, is not
   kept. The `local` service's retry of Windows sharing violations has no
   counterpart: xray-rust does not run on Windows.
-- Unknown fields in `xdriveSettings`, `s3` and `xmux` fail, as everywhere;
-  Go's JSON ignores them and matches field names in any case. Over
-  `tlsSettings.alpn` other than exactly `["h3"]` the UDP masks, Salamander
-  among them, fail, and the TCP fragment mask needs TLS, as on the other
-  carriers; Xray-core accepts them and the masks do nothing there.
+- Unknown fields in `xdriveSettings`, `s3` and `xmux` are ignored as Go's
+  JSON decoder ignores them (field names still match exactly, not in any
+  case). Over `tlsSettings.alpn` other than exactly `["h3"]` the UDP masks,
+  Salamander among them, fail, and the TCP fragment mask needs TLS, as on
+  the other carriers; Xray-core accepts them and the masks do nothing there.
   `disableChromeParrot` is read there as Xray-core reads it.
 
 Evidence: `tools/xdrive-oracle` runs inside Xray-core's `xdrive` package
@@ -1933,23 +2003,51 @@ subjects to the members of a balancer, and counting real dial failures as
 samples. Each would change what a window of `sampling` pings means to
 `leastLoad`.
 
+## Vision record boundaries
+
+Pinned Xray-core v26.12.22's `VisionWriter` tracks inner TLS records across
+writes with `recordRemaining`/`recordType` and `tlsRecordEnd`: when a write
+contains complete application-data records it pads up to the last complete
+record boundary, ends the block with `End` (or `Direct` when XTLS applies), and
+writes any trailing bytes after that boundary unpadded (in direct mode after
+the padded prefix when XTLS applies).
+xray-rust's `VisionStream` ports this state and split behavior, including
+records spanning writes, back-to-back records cut at arbitrary write sizes,
+and the handshake/non-TLS/partial-header cases of `tlsRecordEnd`.
+Tests in `vision_stream.rs` and `vision_stream_tests.rs` mirror the pinned
+`TestVisionWriterSwitchesOnBackToBackRecords` and `TestTlsRecordEnd` cases and
+exercise split writes through the public stream. Rust keeps its existing
+streaming frame sizing (up to 64 KiB Vision frames) instead of Go's per-8 KiB
+`ReshapeMultiBuffer` buffer pooling; the padded-vs-raw byte boundary is
+otherwise the pinned one. Server-side Vision is out of scope.
+
 ## XHTTP HTTP/2 connection preface
 
-Xray's XHTTP client dials HTTP/2 with a bare `golang.org/x/net/http2`
-`Transport` (`transport/internet/splithttp/dialer.go`, only `IdleConnTimeout`
-and `ReadIdleTimeout` set). With x/net v0.62.0, the version v26.11.9 pins
-(its `http2` package is the one v0.61.0 shipped),
-its first SETTINGS frame is ENABLE_PUSH=0, INITIAL_WINDOW_SIZE=4 MiB,
-MAX_FRAME_SIZE=1 MiB, MAX_HEADER_LIST_SIZE=10 MiB, in that order
-(`http2/transport.go` `newClientConn`). xray-rust's XHTTP HTTP/2 client sends
-the same four settings in the same order (INITIAL_WINDOW_SIZE follows
-`xhttpSettings` when a smaller stream window is configured).
+Pinned Xray-core v26.12.22's XHTTP dialer uses `common/http2` with
+`Browser: Chromium` and parses `xhttpSettings.h2Params` at H2/auto dial. Its
+opening SETTINGS are HEADER_TABLE_SIZE=64 KiB, ENABLE_PUSH=0,
+INITIAL_WINDOW_SIZE=6 MiB, MAX_FRAME_SIZE only when not 16 KiB, and
+MAX_HEADER_LIST_SIZE=256 KiB, followed by a connection WINDOW_UPDATE to
+15 MiB (minus the 65,535-byte protocol window). xray-rust's XHTTP HTTP/2
+client sends the same defaults and applies `h2Params` overrides for decoder/
+encoder header table limits, max frame size, stream/connection windows, ping
+and write timeouts and strict concurrency; see
+[configuration semantics](config-compatibility.md#http2-stream-receive-window).
+The Rust-only `h2StreamReceiveWindow` extension still overrides the stream
+window explicitly, and constrained mobile hosts keep their adaptive read gate
+and window policy when no upstream window override is set.
 
-Differences: the connection WINDOW_UPDATE that follows opens 16 MiB of credit
-where Go opens 1 GiB, a deliberate memory bound; h2 writes the client preface
-in its own write where Go buffers it together with SETTINGS and
-WINDOW_UPDATE; and h2 sends that WINDOW_UPDATE once the read side goes idle,
-so a server SETTINGS that is already buffered is acknowledged first.
+Chromium's `refundOnArrival` connection-credit hold/refund policy is
+reproduced by the vendored h2 engine (`Builder::refund_on_arrival`, hold
+`connection_window/2 - connection_window/64`): connection credit is returned
+when DATA arrives, stream credit on consumption, and an explicit
+`MaxReceiveBufferPerConnection` of at least 65,535 disables the refund path as
+in Go. `PermitProhibitedCipherSuites`
+and `MaxConcurrentStreams` are accepted and type-checked but have no client
+transport effect, as in Go's client. `h2Params` is parsed at the H2/auto dial
+(not at config check), matching Go's `parseH2Params` error timing; H1/H3 ignore
+it. The `h2StreamReceiveWindow` extension remains a Rust addition with its
+documented 16 MiB connection credit when configured explicitly.
 
 ## XHTTP HTTP/3 control stream
 
@@ -2348,13 +2446,17 @@ close an untested compatibility item.
   stays rejected. Legacy top-level `mux` is ignored with the same warning as
   v26.12.22. Known unknown-field acceptance differences and the planned
   runtime gaps are tracked in the [parity matrix](parity-matrix.md).
-- XMC v26.12.22 padding/channel/protocol/Yggdrasil settings are parsed and
-  validated but the runtime still uses the legacy xmc login. TURN finalmask is
-  not implemented. XDNS `alphabet`, proxy-protocol TCP headers, decimal
-  bandwidth units, TUN `guid` validation and `scMaxEachPostBytes` range checks
-  are applied.
-- Other v26.12.22 wire/profile updates (Vision record boundaries, Chromium
-  TLS/QUIC impersonation defaults, uTLS profile set, XHTTP `h2Params` runtime
-  meaning) are not yet synchronized. MASQUE `address` follows v26.12.22's
+- XMC v26.12.22 login/padding/channel protocol/probe and Yggdrasil runtime
+  behavior are implemented; client 50 ms tick batching remains a wire-timing
+  follow-up. XHTTP `h2Params` runtime is implemented and checked against
+  pinned v26.12.22 config semantics and Chromium HTTP/2 defaults (dial-time
+  Go JSON decoding, SETTINGS/window/timeout/strict concurrency, H1/H3 ignore
+  and independent download settings); Chromium's arrival-time connection
+  credit hold/refund remains a documented flow-control nuance. XDNS `alphabet`, proxy-protocol
+  TCP headers, decimal bandwidth units, TUN `guid` validation and
+  `scMaxEachPostBytes` range checks are applied.
+- Other v26.12.22 wire/profile updates (Chromium TLS/QUIC impersonation
+  defaults, uTLS profile set) are not yet synchronized; Vision record
+  boundaries are implemented as above. MASQUE `address` follows v26.12.22's
   AnyIP default, and the browser masquerade headers/version distribution
   follow v26.12.22's 16-day Chrome/Firefox cadence and `Edg/` spacing.

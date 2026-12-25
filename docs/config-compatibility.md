@@ -1211,7 +1211,13 @@ them, as Xray-core's VLESS outbound does, at most 64 here:
   held.
 
 On the raw transport, Vision switches each direction to direct mode on its own,
-as Xray-core does. After the peer's `Direct` command the downlink is read from
+as Xray-core does. The writer tracks inner TLS record boundaries across
+writes (`recordRemaining`/`recordType`): when a write contains complete
+application-data records it pads only through the last complete record
+boundary (ending `End` or, with XTLS enabled, `Direct`) and passes any trailing
+bytes through unpadded, switching to direct mode after the padded prefix when
+XTLS is enabled. A write ending inside a record stays padded with `Continue`
+until a later write completes it. After the peer's `Direct` command the downlink is read from
 the connection beneath TLS or REALITY — the socket, or the chained carrier
 under `proxySettings` — while the uplink stays inside the session until this
 side sends its own `Direct`. Until then, reads beneath a Vision flow stop at
@@ -2256,20 +2262,24 @@ upload credit. The setting leaves H1, H3 and gRPC unchanged.
 
 | Value | Standard host | Constrained host (mobile profiles) |
 | --- | --- | --- |
-| Absent or `null` | Fixed 4 MiB | Starts at 65,535 bytes and adapts up to 4 MiB |
+| Absent or `null` | Fixed 6 MiB (Chromium H2 default) | Starts at 65,535 bytes and adapts up to 6 MiB |
 | Integer from 65,535 through 16,777,216 | Fixed at the given byte count | Fixed at the given byte count |
 
 Zero, fractions, strings and ranges are rejected. **Leave the field out to
 keep mobile flow control.** Setting `4194304` explicitly fixes the window
-at 4 MiB and takes that carrier out of the shared read limit.
+at 4 MiB and takes that carrier out of the shared read limit. An explicit
+`h2Params.MaxReceiveBufferPerStream` takes precedence when this Rust-only field
+is absent; an explicit `h2StreamReceiveWindow` wins over the H2 params window.
 
 On constrained hosts, each adaptive download receives additional credit
 after its response headers arrive. Its share of a 4 MiB opening budget sets
 the window to between 64 KiB and 1 MiB. The window can then grow if the
 reader keeps up. The core pauses socket reads when these connections
 together hold 8 MiB of unread response data. Each connection may still
-finish the frame in progress. The 16 MiB connection window remains
-available on top of data held by the streams.
+finish the frame in progress. The Chromium default connection window is
+15 MiB (`h2Params.MaxReceiveBufferPerConnection` changes it); an explicit
+Rust `h2StreamReceiveWindow` without an explicit H2 connection setting keeps
+the extension's 16 MiB connection credit.
 
 This `streamSettings` fragment requests a fixed 4 MiB window on every host.
 
@@ -2294,7 +2304,7 @@ it does not inherit the upload carrier's override. H1/H3 carriers accept a
 valid value but do not use it.
 
 A fixed window permits unread data without allocating the whole window
-in advance. At 8 MiB, two entirely unread streams can exhaust the 16 MiB
+in advance. At 8 MiB, two entirely unread streams can exhaust the 15 MiB
 connection credit. At 16 MiB, one can. Separate connections have separate
 limits. See the [window audit](transport-window-audit.md) for measured
 tradeoffs and the
@@ -2315,9 +2325,33 @@ Range fields accept a JSON integer or Xray's string form such as
 `"100-1000"`; null scalar/range/xmux values retain Go's zero-value semantics.
 `uplinkHTTPMethod` must be an HTTP token and `GET` is allowed only in
 `packet-up`; cookie/header uplink-data placement is also packet-up-only.
-`noSSEHeader`, `serverMaxHeaderBytes` and `h2Params` (added in Xray-core
-v26.10.31; any JSON value) are accepted but have no client-side effect because
-they configure Xray's inbound response/listener. A null
+`h2Params` is preserved as raw JSON text (including duplicate keys inside
+its object) at config checking, as Go's `json.RawMessage` is, and parsed
+only when an HTTP/2 or auto-version XHTTP dial runs, matching pinned
+Xray-core v26.12.22's `parseH2Params`:
+`failed to parse HTTP2Config: ...` is returned at dial for wrong types,
+non-integer numbers, overflow, non-object/non-null roots, or a non-null
+`CountError`; H1 and H3 ignore it. Object fields follow Go's
+case-insensitive names: `MaxConcurrentStreams` (server-only), 
+`StrictMaxConcurrentRequests` (wait for an existing connection's stream slot
+instead of opening another connection), `MaxDecoderHeaderTableSize`,
+`MaxEncoderHeaderTableSize`, `MaxReadFrameSize` (clipped/adjusted to
+16 KiB..16 MiB-1, default Chromium 16 KiB), `MaxReceiveBufferPerStream`
+(Chromium default 6 MiB), `MaxReceiveBufferPerConnection` (Chromium default
+15 MiB), `SendPingTimeout`, `PingTimeout` (default 15 s), `WriteByteTimeout`,
+`PermitProhibitedCipherSuites` (type-checked; no client transport effect) and
+unknown fields ignored; JSON null scalar values act as zero. Chromium's
+opening SETTINGS are HEADER_TABLE_SIZE=64 KiB, ENABLE_PUSH=0,
+INITIAL_WINDOW_SIZE=6 MiB, MAX_FRAME_SIZE only when not 16 KiB, and
+MAX_HEADER_LIST_SIZE=256 KiB, with a 15 MiB connection window unless overridden.
+Chromium's arrival-time connection credit hold/refund (`refundOnArrival`) is
+reproduced by the vendored h2 engine: the connection window is announced, the
+connection-level credit is returned when DATA arrives (with the Chromium hold
+`window/2 - window/64` before WINDOW_UPDATEs), and stream credit is released as
+stream data is consumed. An explicit `MaxReceiveBufferPerConnection` of at
+least 65,535 disables the arrival hold/refund, matching Go's `effectiveParams`.
+`noSSEHeader` and `serverMaxHeaderBytes` remain accepted with no client-side
+effect because they configure Xray's inbound response/listener. A null
 `downloadSettings` is equivalent to absent. A populated effective value selects
 one independent XHTTP download stack, requiring explicit `address`, `port`, and
 `network: "xhttp"` (or `splithttp`, including the `method` alias). It has its own
@@ -2419,7 +2453,7 @@ another address, while QUIC migrates the path. The timer starts once the
 connection exists and stops with it; a failed hop keeps the current path until
 the next interval, as in Xray. Each pooled QUIC connection hops independently.
 H3 takes every UDP mask: noise, `header-custom`, Salamander with Gecko,
-`sudoku`, `xdns`, `realm` and `xicmp`, each in its own section. It rejects TCP
+`sudoku`, `xdns`, `realm`, `xicmp` and `turn`, each in its own section. It rejects TCP
 masks, and the TCP fragment mask does not apply to it. H3 has hermetic mode, wire, pool, lifecycle, TLS, and protected
 UDP tests, and the ignored live Xray-core `packet-up`, `stream-up`, and
 `stream-one` interoperability cases pass. The current pool conservatively
@@ -2742,9 +2776,9 @@ One `noise` mask may stand anywhere among them, and its packets go out through
 the masks after it. One `salamander` mask is a header mask like them, as in
 Xray-core: it joins the `mkcp-legacy` masks next to it under the same limit,
 an eight-byte salt ahead of what it XORs. Gecko, its `packetSize`, is refused
-on mKCP for now. `header-custom`, `sudoku`, `xdns`, `realm` and `xicmp` have
-their own sections below; `udphop`, TCP masks and chaining through another
-outbound are refused on mKCP.
+on mKCP for now. `header-custom`, `sudoku`, `xdns`, `realm`, `xicmp` and
+`turn` have their own sections below; `udphop`, TCP masks and chaining through
+another outbound are refused on mKCP.
 
 The connection runs as Xray's does. It resends a segment once its
 retransmission timeout passes, estimated as RFC 6298 does, and sooner when a
@@ -2930,9 +2964,9 @@ mask and runs every carrier against its servers.
 
 ### xmc mask
 
-`xmc` makes every TCP carrier look like a Minecraft 26.1.2 login. It is
-supported as a TCP mask on raw, TLS, WebSocket, HTTPUpgrade, gRPC and XHTTP
-over TCP, but not under REALITY:
+`xmc` makes every TCP carrier look like a Minecraft client login as
+Xray-core v26.12.22 does. It is supported as a TCP mask on raw, TLS,
+WebSocket, HTTPUpgrade, gRPC and XHTTP over TCP, but not under REALITY:
 
 ```json
 "finalmask": {"tcp": [{"type": "xmc", "settings": {
@@ -2956,19 +2990,39 @@ over TCP, but not under REALITY:
   any form `github.com/google/uuid` reads, and `texturesValue` and
   `texturesSignature` are required.
 
-The client sends a handshake for protocol 775 and a Login Start, checks that
-the server's key is the one the password derives, and sends a shared secret
-and the password under that key. Both sides then switch to AES-128-CFB8. Once
-the server confirms the profile, they exchange about a second of padding
-that copies the lengths and write boundaries of a real login, then carry the
-proxied bytes in configuration-state custom payload packets of at most
-24 KiB; the client answers the server's keep-alives. The mask must be the
-last one in `finalmask.tcp`, [filters](#filter-mask) aside, so the
-`fragment` and `header-custom` masks
-before it run inside the login. REALITY is refused over it: Xray-core's
-REALITY server panics on every connection through xmc.
-`scripts/check-xmc-interop.sh` compares the keys Xray-core derives and runs
-every carrier against its server.
+- `protocolVersion` is `0` or one of the table rows 767..=777; unset/0
+  performs the status probe and falls back to the newest row (777), while a
+  configured value is used as-is.
+- `noPadding` disables startup padding; `paddings` is a validated custom list
+  (up to 256 turns, 8 MiB per turn, 64 MiB total, 110 s total delay) of
+  `length`, `direction` (`c2s`/`s2c`) and optional `delay` ranges. An explicit
+  empty list behaves like disabled padding; absent/empty keeps the built-in
+  26.1.2 preset.
+- `dataChannel` (default `xmc:data`) and `paddingChannel` (default `xmc:pad`)
+  are validated Minecraft resource locations that must differ and may not use
+  the `minecraft` namespace.
+- `yggdrasil` (`api`, `username`, `password`, optional `player`, and server
+  `allow`) selects third-party Yggdrasil authentication and texture signature
+  verification instead of pre-shared-password login. `allow` is parsed for
+  configuration compatibility; server-side enforcement is deferred with the
+  server program.
+
+The client sends a handshake for the selected protocol row, a Login Start,
+and follows the encryption request, optional Set Compression framing, custom
+query and cookie requests, and Login Finished (including the 26.2+ session
+id). In password mode it checks the server's key is the one the password
+derives and sends a shared secret and password under it; Yggdrasil mode joins
+the session server and verifies the signed textures against metadata. Both
+sides then switch to AES-128-CFB8. Startup padding travels as valid custom
+payload frames on the padding channel, then the proxied bytes travel in
+configuration-state custom payload packets of at most 24 KiB; the client
+answers keep-alives, pings and cookie requests and reports disconnects. The
+mask must be the last one in `finalmask.tcp`, [filters](#filter-mask) aside,
+so the `fragment` and `header-custom` masks before it run inside the login.
+REALITY is refused over it: Xray-core's REALITY server panics on every
+connection through xmc. `scripts/check-xmc-interop.sh` compares the keys
+Xray-core derives and runs unit tests and live interop on every carrier,
+custom channels, custom/default padding and status probing.
 
 ### xdns mask
 
@@ -3323,11 +3377,17 @@ bytes (`first`); an announcement that fails fails the session. Frame `n`
 goes into slot `n` modulo the depth as an `XDRVSL07` frame (or `XDRVSL08`
 when wide selective-credit words are present): sequence, mode, size, credit
 fields and up to 16 KiB inline, or a `slotStream` body whose 256 KiB blocks
-each carry the frame's 8-byte sequence tag. The reader verifies each block,
-writes its watermark in the reserved lane, advances cumulative credit (and
-understands wide selective masks), and fails on a writer error mark, an
-invalid frame, an overwritten sequence or a slot that stays unreadable past
-the stall timeout. The writer waits for watermark credit before reusing a
+each carry the frame's 8-byte sequence tag. The reader issues one streaming
+GET for the whole body, emits the first 4 KiB and 32 KiB chunks as they
+arrive without waiting for a block to finish, verifies each block tag,
+response status, `Content-Range`, `Content-Length` and the exact end of the
+body, and after an interruption resumes with `Range` at the tagged block
+containing the next undelivered byte (or re-reads the whole file when the
+first block is incomplete), as Go's `readFrameStream` does. It writes its
+watermark in the reserved lane, advances cumulative credit (and understands
+wide selective masks), and fails on a writer error mark, an invalid frame,
+an overwritten sequence or a slot that stays unreadable past the stall
+timeout. The writer waits for watermark credit before reusing a
 slot, coalesces buffered writes and sends the end frame after the last
 acked frame.
 
@@ -3477,6 +3537,54 @@ dial is introduced again; XHTTP introduces every QUIC connection it opens.
 `scripts/check-realm-interop.sh` replays what Xray-core's own realm code
 does and runs each carrier against its server through a local rendezvous.
 
+### turn mask
+
+`turn` carries a UDP carrier through a TURN allocation on a configured server
+(the client-only `turn` finalmask of Xray-core v26.12.22): mKCP, Hysteria,
+XHTTP with exact `h3` ALPN, MASQUE over HTTP/3, XDRIVE over HTTP/3, freedom and
+WireGuard. It must be the last entry in `finalmask.udp` (even before a filter,
+because Xray's index check counts places); noise, `header-custom`, Salamander,
+`sudoku` and `mkcp-legacy` may be listed before it and shape the relayed
+payload. It cannot be combined with `udphop`, `xdns`, `realm` or `xicmp`.
+
+```json
+"finalmask": {"udp": [{"type": "turn", "settings": {
+  "servers": [{"server": "turn.example.com:3478",
+    "username": "user", "password": "pass"}],
+  "timeout": 5000,
+  "lifetime": 600,
+  "idle": 300,
+  "noChannelBind": false
+}}]}
+```
+
+- `servers` is required and nonempty; each entry needs `server`, `username`
+  and `password`. `server` is normalized as `turn.ParseServer`: `turn:` and
+  `turn://` are stripped, `?transport=udp` is accepted, the default port is
+  3478, and `turns:`, `stun:`, other schemes, paths, userinfo and invalid ports
+  fail.
+- `timeout` is milliseconds (default 5000, clamped 500..30000); `lifetime` is
+  the requested allocation lifetime in seconds (default 600, clamped
+  60..3600); `idle` is the shared-allocation release delay in seconds
+  (default 300, clamped 1..3600). Raw values are preserved by the parser and
+  clamped by the runtime.
+- `noChannelBind` keeps every send in Send Indications; otherwise channel
+  16384 is bound after four sends to a peer and ChannelData is used while the
+  binding lives.
+- All connections from one compiled config share an allocation: long-term
+  MD5/HMAC-SHA1 auth with 401/438 challenge retry, server failover, retry
+  backoff, permissions, a 2 s refresh loop stopped after three failed
+  refreshes, and refcount-zero idle release.
+
+Xray-core v26.12.22 has no TURN server mask, so wiring is checked against an
+independent Pion TURN server (`tools/turn-server`);
+`scripts/check-turn-interop.sh` also compares `ParseServer`/`Turn.Build`
+vectors and pinned `xray run -test` verdicts, runs the non-ignored scripted
+mKCP-over-TURN test and the Pion live mKCP/freedom tests, and compares a
+normalized three-datagram STUN/TURN exchange between pinned Xray-core's own
+TURN client and xray-rust's client through `tools/turn-trace` against
+`tests/fixtures/turn/wire-trace.jsonl`.
+
 ### xicmp mask
 
 `xicmp` carries a UDP carrier in ICMP echo messages: mKCP, Hysteria, XHTTP
@@ -3560,7 +3668,7 @@ Xray-core dials every UDP socket through `FinalMask.DialUDP`, so its UDP
 masks shape freedom's flows and WireGuard's socket as they shape a QUIC
 carrier. Both take the masks the QUIC carriers do, in Xray-core's order and
 with the same code: noise, `header-custom`, Salamander with Gecko, sudoku,
-xdns and xicmp.
+xdns, xicmp and the outer `turn` mask.
 
 ```json
 {"protocol": "wireguard", "settings": {"...": "..."},

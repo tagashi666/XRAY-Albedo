@@ -167,6 +167,60 @@ async fn xmc_wraps_every_tcp_carrier() {
 
 #[tokio::test]
 #[ignore = "requires a pinned Xray-core; run check-xmc-interop.sh"]
+async fn xmc_v26_12_22_channels_padding_and_probe() {
+    let checkout = resolve_xray_checkout();
+    let base = |extra: Value| {
+        let mut settings = json!({
+            "hostname": "mc.example.com",
+            "password": PASSWORD,
+            "profiles": players(),
+        });
+        if let Value::Object(extra) = extra {
+            for (key, value) in extra {
+                settings[key] = value;
+            }
+        }
+        json!([{"type": "xmc", "settings": settings}])
+    };
+    let cases = [
+        (
+            "raw custom channels",
+            base(json!({
+                "protocolVersion": 777,
+                "noPadding": true,
+                "dataChannel": "custom:data",
+                "paddingChannel": "custom:pad",
+            })),
+        ),
+        (
+            "raw configured padding",
+            base(json!({
+                "protocolVersion": 777,
+                "paddings": [
+                    {"length": "8-64", "direction": "c2s", "delay": "0-1"},
+                    {"length": "8-64", "direction": "s2c"}
+                ],
+            })),
+        ),
+        ("raw status probe", base(json!({"noPadding": true}))),
+        ("raw default padding and probe", base(json!({}))),
+    ];
+    for (name, masks) in cases {
+        check(
+            &checkout,
+            name,
+            XrayInboundSecurity::None,
+            XrayInboundTransport::Raw,
+            json!({"network": "raw"}),
+            masks,
+            strangers().map(|mask| json!([mask])),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a pinned Xray-core; run check-xmc-interop.sh"]
 async fn xmc_carries_a_header_custom_handshake() {
     let checkout = resolve_xray_checkout();
     let header = json!({"type": "header-custom", "settings": {

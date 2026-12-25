@@ -104,10 +104,6 @@ fn accounts_read_as_xray_core_reads_them() {
             json!({"accounts": [{"user": 5, "pass": "x"}]}),
             "$.inbounds[0].settings.accounts[0].user",
         ),
-        (
-            json!({"accounts": [{"user": "a", "pass": "b", "email": "x"}]}),
-            "$.inbounds[0].settings.accounts[0].email",
-        ),
         (json!({"users": [null]}), "$.inbounds[0].settings.users[0]"),
         // Both lists must parse, though `accounts` wins.
         (

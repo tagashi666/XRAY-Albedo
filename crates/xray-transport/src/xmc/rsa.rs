@@ -2,7 +2,8 @@
 //! PKCS #1 v1.5 encryption its client sends the shared secret with.
 use num_bigint::BigUint;
 use rand::Rng;
-use sha2::{Digest, Sha256};
+use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use std::{
     collections::HashMap,
     io,
@@ -76,6 +77,29 @@ pub(crate) fn derived_private_key(password: &str) -> PrivateKey {
 
 #[cfg(test)]
 impl PrivateKey {
+    pub(crate) fn sign_pkcs1_sha1(&self, message: &[u8]) -> Vec<u8> {
+        const SHA1_DIGEST_INFO: [u8; 15] = [
+            0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04,
+            0x14,
+        ];
+        let size = (self.n.bits() as usize).div_ceil(8);
+        let digest = sha1::Sha1::digest(message);
+        let info = [&SHA1_DIGEST_INFO[..], &digest[..]].concat();
+        let padding = size - info.len() - 3;
+        let mut block = vec![0xff; size];
+        block[0] = 0;
+        block[1] = 1;
+        let separator = 2 + padding;
+        block[separator] = 0;
+        block[separator + 1..].copy_from_slice(&info);
+        let signature = BigUint::from_bytes_be(&block).modpow(&self.d, &self.n);
+        let mut out = signature.to_bytes_be();
+        while out.len() < size {
+            out.insert(0, 0);
+        }
+        out
+    }
+
     /// `rsa.DecryptPKCS1v15`: the message, or `None` for a block that is
     /// not 0x00 0x02, eight or more nonzero bytes and 0x00.
     pub(crate) fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
@@ -223,6 +247,83 @@ fn der_integer(value: &BigUint) -> Vec<u8> {
 }
 
 impl PublicKey {
+    /// Parses a DER `SubjectPublicKeyInfo` carrying an RSA public key.
+    pub(crate) fn from_pkix(pkix: &[u8]) -> io::Result<Self> {
+        let (spki, rest) = take_der(pkix, 0x30)?;
+        if !rest.is_empty() {
+            return Err(invalid_key("trailing bytes after SubjectPublicKeyInfo"));
+        }
+        let (algorithm, rest) = take_der(spki, 0x30)?;
+        let _ = algorithm;
+        let (bit_string, rest) = take_der(rest, 0x03)?;
+        if !rest.is_empty() || bit_string.is_empty() || bit_string[0] != 0 {
+            return Err(invalid_key("bad subjectPublicKey bit string"));
+        }
+        let (rsa, rest) = take_der(&bit_string[1..], 0x30)?;
+        if !rest.is_empty() {
+            return Err(invalid_key("trailing bytes after RSAPublicKey"));
+        }
+        let (n_bytes, rest) = take_der(rsa, 0x02)?;
+        let (e_bytes, rest) = take_der(rest, 0x02)?;
+        if !rest.is_empty()
+            || n_bytes.is_empty()
+            || e_bytes.is_empty()
+            || n_bytes[0] & 0x80 != 0
+            || e_bytes[0] & 0x80 != 0
+        {
+            return Err(invalid_key("bad RSAPublicKey integers"));
+        }
+        let n = BigUint::from_bytes_be(n_bytes);
+        let e = BigUint::from_bytes_be(e_bytes);
+        if n == BigUint::from(0u32) || e == BigUint::from(0u32) {
+            return Err(invalid_key("empty RSA key component"));
+        }
+        Ok(Self {
+            n,
+            e,
+            pkix: pkix.to_vec(),
+        })
+    }
+
+    pub(crate) fn bit_len(&self) -> usize {
+        self.n.bits() as usize
+    }
+
+    /// `rsa.VerifyPKCS1v15` with SHA-1, as Yggdrasil signs textures.
+    pub(crate) fn verify_pkcs1_sha1(&self, message: &[u8], signature: &[u8]) -> bool {
+        const SHA1_DIGEST_INFO: [u8; 15] = [
+            0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04,
+            0x14,
+        ];
+        let size = (self.n.bits() as usize).div_ceil(8);
+        if signature.len() != size {
+            return false;
+        }
+        let value = BigUint::from_bytes_be(signature);
+        if value >= self.n {
+            return false;
+        }
+        let plain = value.modpow(&self.e, &self.n).to_bytes_be();
+        if plain.len() > size {
+            return false;
+        }
+        let mut block = vec![0u8; size - plain.len()];
+        block.extend_from_slice(&plain);
+        if block.len() != size || block[0] != 0 || block[1] != 1 {
+            return false;
+        }
+        let Some(separator) = block[2..].iter().position(|byte| *byte == 0) else {
+            return false;
+        };
+        let separator = separator + 2;
+        if separator < 10 || !block[2..separator].iter().all(|byte| *byte == 0xff) {
+            return false;
+        }
+        let digest = Sha1::digest(message);
+        let expected = [&SHA1_DIGEST_INFO[..], &digest[..]].concat();
+        block[separator + 1..] == expected
+    }
+
     /// `rsa.EncryptPKCS1v15`: 0x00 0x02, nonzero random padding, 0x00, the
     /// message, raised to `e` modulo `n`.
     pub(crate) fn encrypt(&self, message: &[u8]) -> io::Result<Vec<u8>> {
@@ -248,6 +349,40 @@ impl PublicKey {
         }
         Ok(out)
     }
+}
+
+fn invalid_key(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn take_der(input: &[u8], tag: u8) -> io::Result<(&[u8], &[u8])> {
+    if input.first() != Some(&tag) || input.len() < 2 {
+        return Err(invalid_key("bad DER tag"));
+    }
+    let first = input[1];
+    let (length, header) = if first < 0x80 {
+        (first as usize, 2usize)
+    } else {
+        let count = (first & 0x7f) as usize;
+        if count == 0 || count > 4 || input.len() < 2 + count {
+            return Err(invalid_key("bad DER length"));
+        }
+        let mut length = 0usize;
+        for byte in &input[2..2 + count] {
+            length = length
+                .checked_mul(256)
+                .and_then(|value| value.checked_add(*byte as usize))
+                .ok_or_else(|| invalid_key("DER length overflow"))?;
+        }
+        (length, 2 + count)
+    };
+    let end = header
+        .checked_add(length)
+        .ok_or_else(|| invalid_key("DER length overflow"))?;
+    if input.len() < end {
+        return Err(invalid_key("truncated DER value"));
+    }
+    Ok((&input[header..end], &input[end..]))
 }
 
 #[cfg(test)]

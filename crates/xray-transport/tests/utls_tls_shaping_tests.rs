@@ -2148,4 +2148,139 @@ mod utls_tls_shaping_tests {
 
         assert_eq!(listed, reality_incapable);
     }
+
+    fn go_oracle_plain_client_hello(fingerprint: &str) -> Vec<u8> {
+        use std::process::Command;
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let output = Command::new("go")
+            .current_dir(root)
+            .args([
+                "run",
+                "-mod=readonly",
+                "-tags",
+                "reality_oracle_clienthello_shape",
+                "./tools/reality-oracle/clienthello_shape.go",
+                "-raw",
+                "-fingerprint",
+                fingerprint,
+            ])
+            .output()
+            .unwrap_or_else(|error| panic!("{fingerprint}: go oracle: {error}"));
+        assert!(
+            output.status.success(),
+            "{fingerprint}: oracle failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{fingerprint}: oracle JSON: {error}"));
+        let hex = value["client_hello_hex"].as_str().unwrap();
+        let handshake: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+            .collect();
+        let mut record = vec![
+            0x16,
+            0x03,
+            0x01,
+            (handshake.len() >> 8) as u8,
+            handshake.len() as u8,
+        ];
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    fn strip_tls_extension(record: &[u8], wanted: u16) -> Vec<u8> {
+        let mut cursor = 5 + 4 + 2 + 32;
+        let session_id_len = usize::from(record[cursor]);
+        cursor += 1 + session_id_len;
+        let ciphers_len = usize::from(u16::from_be_bytes([record[cursor], record[cursor + 1]]));
+        cursor += 2 + ciphers_len;
+        let compression_len = usize::from(record[cursor]);
+        cursor += 1 + compression_len;
+        let extensions_len = usize::from(u16::from_be_bytes([record[cursor], record[cursor + 1]]));
+        let extensions_start = cursor + 2;
+        let extensions_end = extensions_start + extensions_len;
+        let mut filtered = Vec::new();
+        let mut index = extensions_start;
+        while index + 4 <= extensions_end {
+            let kind = u16::from_be_bytes([record[index], record[index + 1]]);
+            let len = usize::from(u16::from_be_bytes([record[index + 2], record[index + 3]]));
+            if kind != wanted {
+                filtered.extend_from_slice(&record[index..index + 4 + len]);
+            }
+            index += 4 + len;
+        }
+        let mut rebuilt = Vec::with_capacity(record.len());
+        rebuilt.extend_from_slice(&record[..cursor]);
+        rebuilt.extend_from_slice(&(filtered.len() as u16).to_be_bytes());
+        rebuilt.extend_from_slice(&filtered);
+        let handshake_len = (rebuilt.len() - 5 - 4) as u32;
+        rebuilt[6..9].copy_from_slice(&handshake_len.to_be_bytes()[1..4]);
+        let record_len = (rebuilt.len() - 5) as u16;
+        rebuilt[3..5].copy_from_slice(&record_len.to_be_bytes());
+        rebuilt
+    }
+
+    /// Compares the plain-TLS ClientHello of every fingerprint in Xray's
+    /// table with the pinned v26.12.22 uTLS oracle (`clienthello_shape.go`,
+    /// utls a13c59ffe98b). Per-process random names are checked against every
+    /// fixed modern oracle shape, and the three unimplementable 360 profiles
+    /// are checked to remain refused with their oracle hellos readable.
+    #[test]
+    #[ignore = "requires pinned Go uTLS oracle (go run tools/reality-oracle/clienthello_shape.go)"]
+    fn every_profile_plain_client_hello_matches_pinned_v26_12_22_oracle() {
+        let mut checked = 0usize;
+        let mut refused = 0usize;
+        let modern_oracles: BTreeMap<&str, Vec<u8>> = xray_utls::XRAY_MODERN_FINGERPRINTS
+            .iter()
+            .filter(|fingerprint| !matches!(**fingerprint, "random" | "randomized"))
+            .map(|fingerprint| {
+                (
+                    *fingerprint,
+                    shape_signature(&go_oracle_plain_client_hello(fingerprint)),
+                )
+            })
+            .collect();
+        for &fingerprint in xray_utls::XRAY_UTLS_FINGERPRINTS {
+            let oracle = go_oracle_plain_client_hello(fingerprint);
+            if fingerprint == "random" || fingerprint == "randomized" {
+                let actual = shape_signature(
+                    &plain_tls_client_hello_bytes(&config(fingerprint, &[]))
+                        .unwrap_or_else(|error| panic!("{fingerprint}: {error}")),
+                );
+                assert!(
+                    modern_oracles.values().any(|expected| *expected == actual),
+                    "{fingerprint}: drawn shape is not one of v26.12.22's modern profiles"
+                );
+                continue;
+            }
+            if UNNEGOTIABLE_FINGERPRINTS.contains(&fingerprint) {
+                assert!(
+                    plain_tls_client_hello_bytes(&config(fingerprint, &[])).is_err(),
+                    "{fingerprint}: client must keep refusing a hello with no implemented cipher suite"
+                );
+                assert!(!oracle.is_empty());
+                refused += 1;
+                continue;
+            }
+            let actual = plain_tls_client_hello_bytes(&config(fingerprint, &[]))
+                .unwrap_or_else(|error| panic!("{fingerprint}: {error}"));
+            let actual = if TLS12_ERA_FINGERPRINTS.contains(&fingerprint) {
+                strip_tls_extension(&actual, EXT_SUPPORTED_VERSIONS)
+            } else {
+                actual
+            };
+            assert_eq!(
+                shape_signature(&actual),
+                shape_signature(&oracle),
+                "{fingerprint}: plain ClientHello shape differs from pinned oracle"
+            );
+            checked += 1;
+        }
+        assert_eq!(
+            checked + refused + 2,
+            xray_utls::XRAY_UTLS_FINGERPRINTS.len()
+        );
+        assert!(checked >= 54, "only {checked} profiles compared");
+    }
 }

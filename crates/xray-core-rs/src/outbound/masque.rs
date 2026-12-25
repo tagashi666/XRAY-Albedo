@@ -228,6 +228,13 @@ impl MasqueOutbound {
         outbound: &OutboundConfig,
         flow_limits: FlowLimits,
     ) -> Result<Self, CoreError> {
+        Self::with_flow_limits_and_network_changes(outbound, flow_limits, None)
+    }
+    pub(crate) fn with_flow_limits_and_network_changes(
+        outbound: &OutboundConfig,
+        flow_limits: FlowLimits,
+        network_changes: Option<&crate::NetworkChanges>,
+    ) -> Result<Self, CoreError> {
         let OutboundSettings::Masque(settings) = &outbound.settings else {
             return Err(CoreError::UnsupportedOutboundNetwork);
         };
@@ -264,12 +271,13 @@ impl MasqueOutbound {
             let mut stream = outbound.stream.clone();
             stream.network = Network::Tcp;
             stream.transport = StreamTransport::Raw;
-            let mut carrier = super::carrier::StreamCarrier::new(
+            let mut carrier = super::carrier::StreamCarrier::new_with_network_changes(
                 &stream,
                 &settings.server,
                 settings.port,
                 false,
                 MASQUE_PATHS,
+                network_changes,
             )?;
             let warp = match warp {
                 Some(warp) => {
@@ -288,7 +296,11 @@ impl MasqueOutbound {
                 warp,
             }
         } else {
-            let mut quic = masque_quic_config(&outbound.stream, transport)?;
+            let mut quic = masque_quic_config_with_network_changes(
+                &outbound.stream,
+                transport,
+                network_changes,
+            )?;
             if warp.is_some() {
                 quic.connection_id_len = Some(WARP_CONNECTION_ID_LEN);
             }
@@ -972,9 +984,18 @@ fn stack_error(error: xray_wireguard::Error) -> MasqueError {
 /// `xmux.hKeepAlivePeriod`, no incoming streams, 1350-byte first packets,
 /// four-byte connection IDs, `brutal` as BBR, and never ChromeParrot, which
 /// Xray's MASQUE dial does not set whatever `disableChromeParrot` says.
+#[allow(dead_code)]
 fn masque_quic_config(
     stream: &StreamSettings,
     transport: &MasqueSettings,
+) -> Result<H3QuicConfig, CoreError> {
+    masque_quic_config_with_network_changes(stream, transport, None)
+}
+
+fn masque_quic_config_with_network_changes(
+    stream: &StreamSettings,
+    transport: &MasqueSettings,
+    network_changes: Option<&crate::NetworkChanges>,
 ) -> Result<H3QuicConfig, CoreError> {
     let params = stream.quic_params.as_ref();
     let mut config = xhttp_h3_quic_config(
@@ -1024,6 +1045,13 @@ fn masque_quic_config(
     config.udp_xdns = stream.udp_xdns.as_ref().map(super::carrier::xdns_config);
     config.udp_realm = stream.udp_realm.as_ref().map(super::carrier::realm_config);
     config.udp_xicmp = stream.udp_xicmp.as_ref().map(super::carrier::xicmp_config);
+    config.udp_turn = stream.udp_turn.as_ref().map(|turn| {
+        super::carrier::turn_config_with_options(
+            turn,
+            super::socket_options::compile(stream),
+            network_changes,
+        )
+    });
     config.udp_salamander = stream
         .udp_salamander
         .as_ref()

@@ -72,6 +72,9 @@ pub struct KcpConfig {
     /// The `xicmp` mask, which carries the datagrams in ICMP echoes instead
     /// of a socket.
     pub xicmp: Option<Arc<crate::xicmp::XicmpConfig>>,
+    /// The `turn` mask, which carries the datagrams through a shared TURN
+    /// allocation instead of a socket to the server.
+    pub turn: Option<Arc<crate::turn::TurnConfig>>,
 }
 
 /// A `finalmask.udp` mask on an mKCP stream.
@@ -179,6 +182,26 @@ pub async fn connect(
     };
     let engine_config = config.engine_config().map_err(TransportError::Kcp)?;
     let masks = Masks::new(&config.masks, config.noise.as_ref()).map_err(TransportError::Kcp)?;
+    if let Some(turn) = &config.turn {
+        let peer = candidates.first().copied().ok_or_else(|| {
+            TransportError::Kcp(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "no mKCP server address",
+            ))
+        })?;
+        let peer = crate::canonicalize_socket_addr(peer);
+        let conn = crate::turn::connect(turn, peer, protector)
+            .await
+            .map_err(TransportError::Kcp)?;
+        return Ok(KcpStream::start(
+            KcpSocket::Turn(conn),
+            peer,
+            masks,
+            next_conversation(),
+            engine_config,
+            None,
+        ));
+    }
     if let (Some(realm), Some(env)) = (&config.realm, realm) {
         if candidates.is_empty() {
             return Err(TransportError::Kcp(io::Error::new(
@@ -320,6 +343,7 @@ enum KcpSocket {
     /// A socket the realm mask introduced, which may be dual-stack.
     Realm(crate::realm::RealmUdp),
     Xicmp(Box<crate::xicmp::XicmpClient>),
+    Turn(Arc<crate::turn::TurnConn>),
 }
 
 impl KcpSocket {
@@ -344,6 +368,10 @@ impl KcpSocket {
                 buf[..length].copy_from_slice(&packet.data[..length]);
                 Ok((length, packet.from))
             }
+            Self::Turn(conn) => {
+                let length = conn.recv(buf).await?;
+                Ok((length, conn.peer_addr()))
+            }
         }
     }
 
@@ -353,6 +381,7 @@ impl KcpSocket {
             Self::Xdns(client) => client.send(datagram),
             Self::Realm(socket) => socket.send_to(datagram, peer).await.map(drop),
             Self::Xicmp(client) => client.send(datagram),
+            Self::Turn(conn) => conn.send(datagram).await.map(drop),
         }
     }
 
@@ -364,6 +393,7 @@ impl KcpSocket {
             Self::Realm(socket) => socket.local_addr(),
             // Xray's xicmp client reports the IPv4 wildcard.
             Self::Xicmp(_) => Ok((std::net::Ipv4Addr::UNSPECIFIED, 0).into()),
+            Self::Turn(conn) => Ok(conn.local_addr()),
         }
     }
 }

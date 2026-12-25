@@ -422,10 +422,26 @@ impl TransportDialer {
             ));
         }
         if let Some(config) = self.tcp_xmc() {
-            return Ok(Box::new(
-                crate::xmc::connect(stream, config, remote)
+            let probed = if config.protocol_version() == 0 && self.resolved_tcp_connector.is_none()
+            {
+                Some(
+                    Box::pin(crate::xmc::detect_protocol(
+                        remote,
+                        config.hostname(),
+                        self.socket_protector.as_deref(),
+                    ))
                     .await
                     .map_err(TransportError::Tcp)?,
+                )
+            } else {
+                None
+            };
+            return Ok(Box::new(
+                Box::pin(crate::xmc::connect_with_protocol(
+                    stream, config, remote, probed,
+                ))
+                .await
+                .map_err(TransportError::Tcp)?,
             ));
         }
         Ok(stream)
@@ -1194,6 +1210,7 @@ mod tests {
             xdns: None,
             realm: None,
             xicmp: None,
+            turn: None,
         };
         let tls = ConnectorConfig::Tls(crate::TlsClientConfig {
             server_name: "server.test".into(),

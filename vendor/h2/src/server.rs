@@ -1536,6 +1536,8 @@ where
                             settings: self.builder.settings.clone(),
                             data_frame_budget: self.builder.data_frame_budget,
                             stream_window_update_threshold: None,
+                            local_refund_on_arrival: false,
+                            local_connection_window_hold: None,
                         },
                     );
 

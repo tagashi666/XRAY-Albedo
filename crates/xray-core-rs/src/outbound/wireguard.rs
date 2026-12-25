@@ -68,6 +68,13 @@ impl WireguardOutbound {
         outbound: &OutboundConfig,
         flow_limits: FlowLimits,
     ) -> Result<Self, CoreError> {
+        Self::with_flow_limits_and_network_changes(outbound, flow_limits, None)
+    }
+    pub(crate) fn with_flow_limits_and_network_changes(
+        outbound: &OutboundConfig,
+        flow_limits: FlowLimits,
+        network_changes: Option<&crate::NetworkChanges>,
+    ) -> Result<Self, CoreError> {
         let OutboundSettings::Wireguard(settings) = &outbound.settings else {
             return Err(CoreError::UnsupportedOutboundNetwork);
         };
@@ -90,7 +97,10 @@ impl WireguardOutbound {
             .map_err(|_| CoreError::UnsupportedOutboundNetwork)?;
         // Xray-core dials its masked socket to the first peer's endpoint, so
         // masks take one peer.
-        let masks = super::direct_udp_masks(&outbound.stream)?;
+        let masks = super::carrier::direct_udp_masks_with_network_changes(
+            &outbound.stream,
+            network_changes,
+        )?;
         if masks.is_some() && settings.peers.len() != 1 {
             return Err(CoreError::UnsupportedOutboundNetwork);
         }

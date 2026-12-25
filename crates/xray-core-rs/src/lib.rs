@@ -853,7 +853,10 @@ impl Core {
                 xray_config::OutboundSettings::Freedom(_)
                     | xray_config::OutboundSettings::Wireguard(_)
             ) {
-                outbound::direct_udp_masks(&outbound.stream)?;
+                outbound::direct_udp_masks_with_network_changes(
+                    &outbound.stream,
+                    Some(transport_dialer.network_changes()),
+                )?;
             } else {
                 outbound::validate_udp_noise(&outbound.stream)?;
             }
@@ -863,6 +866,7 @@ impl Core {
                 || outbound.stream.udp_xdns.is_some()
                 || outbound.stream.udp_realm.is_some()
                 || outbound.stream.udp_xicmp.is_some()
+                || outbound.stream.udp_turn.is_some()
                 || outbound.stream.udp_salamander.is_some())
                 && matches!(
                     outbound.settings,
@@ -942,7 +946,11 @@ impl Core {
             }
             // So is an XDRIVE storage.
             if let xray_config::StreamTransport::Xdrive(xdrive) = &outbound.stream.transport {
-                outbound::xdrive::build_xdrive_transport(xdrive, &outbound.stream)?;
+                outbound::xdrive::build_xdrive_transport_with_network_changes(
+                    xdrive,
+                    &outbound.stream,
+                    Some(transport_dialer.network_changes()),
+                )?;
             }
         }
         let config = Arc::new(config);
@@ -955,7 +963,8 @@ impl Core {
                 outbound_graph,
                 tun_runtime_options.hysteria_stream_limits,
             )
-            .with_tunnel_flow_limits(tun_runtime_options.profile.tunnel_flow_limits()),
+            .with_tunnel_flow_limits(tun_runtime_options.profile.tunnel_flow_limits())
+            .with_network_changes(transport_dialer.network_changes().clone()),
         );
         let outbound_router = Arc::new(OutboundRouter::from_factory(outbound_factory));
         // A bridge's outbound is dialed from the start, so its refusals
@@ -3642,5 +3651,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(core.transport_dialer.socket_options(), Some(&own));
+    }
+
+    #[test]
+    fn core_passes_dialer_network_changes_to_outbound_factory() {
+        let raw = r#"{ "outbounds": [ { "tag": "direct", "protocol": "freedom",
+            "streamSettings": { "finalmask": { "udp": [ { "type": "turn",
+                "settings": { "servers": [ { "server": "turn.example.com:3478",
+                    "username": "u", "password": "p" } ] } } ] } } } ] }"#;
+        let parsed = parse_xray_json_legacy(raw).unwrap();
+        let dialer = Arc::new(TransportDialer::system().unwrap());
+        let expected = dialer.network_changes().clone();
+        let core = Core::with_transport_dialer_and_tun_options(
+            parsed.config,
+            dialer,
+            TunRuntimeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            core.outbound_router.factory().network_changes(),
+            Some(&expected)
+        );
+        let graph = core.outbound_router.graph();
+        let node = graph.node_for_tag("direct").unwrap();
+        let outbound = core
+            .outbound_router
+            .factory()
+            .cached_tcp_outbound(node)
+            .unwrap();
+        assert_eq!(outbound.freedom_turn_network_changes(), Some(&expected));
     }
 }

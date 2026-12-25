@@ -18,9 +18,18 @@ use crate::CoreError;
 /// refuses to start here: no service, or a `local` folder that is not
 /// named. A bad template, S3 endpoint or Drive folder fails each dial
 /// instead, as in Xray-core.
+#[allow(dead_code)]
 pub(crate) fn build_xdrive_transport(
     settings: &XdriveSettings,
     stream: &StreamSettings,
+) -> Result<XdriveTransport, CoreError> {
+    build_xdrive_transport_with_network_changes(settings, stream, None)
+}
+
+pub(crate) fn build_xdrive_transport_with_network_changes(
+    settings: &XdriveSettings,
+    stream: &StreamSettings,
+    network_changes: Option<&crate::NetworkChanges>,
 ) -> Result<XdriveTransport, CoreError> {
     let refuse = |reason: String| Err(CoreError::InvalidXdriveConfiguration(reason));
     let storage = match settings.service {
@@ -36,7 +45,7 @@ pub(crate) fn build_xdrive_transport(
         XdriveService::GoogleDrive => XdriveStorageConfig::GoogleDrive {
             folder: settings.remote_folder.clone(),
             secrets: settings.secrets.clone(),
-            http: http_config(settings, stream)?,
+            http: http_config_with_network_changes(settings, stream, network_changes)?,
         },
         XdriveService::S3 => {
             let Some(s3) = &settings.s3 else {
@@ -54,7 +63,7 @@ pub(crate) fn build_xdrive_transport(
                     secret_key: secret(1),
                     session_token: settings.secrets.get(2).cloned(),
                 },
-                http: http_config(settings, stream)?,
+                http: http_config_with_network_changes(settings, stream, network_changes)?,
             }
         }
         XdriveService::Template => {
@@ -67,7 +76,7 @@ pub(crate) fn build_xdrive_transport(
                     folder: settings.remote_folder.clone(),
                     secrets: settings.secrets.clone(),
                 },
-                http: http_config(settings, stream)?,
+                http: http_config_with_network_changes(settings, stream, network_changes)?,
             }
         }
     };
@@ -91,15 +100,28 @@ pub(crate) fn build_xdrive_transport(
 /// is given, or without TLS settings Xray-core's default config, a Chrome
 /// hello offering `h2` and `http/1.1`; and over `alpn` exactly `["h3"]`,
 /// HTTP/3 with the stream's QUIC parameters and UDP masks.
+#[allow(dead_code)]
 pub(super) fn http_config(
     settings: &XdriveSettings,
     stream: &StreamSettings,
+) -> Result<XdriveHttpConfig, CoreError> {
+    http_config_with_network_changes(settings, stream, None)
+}
+
+pub(super) fn http_config_with_network_changes(
+    settings: &XdriveSettings,
+    stream: &StreamSettings,
+    network_changes: Option<&crate::NetworkChanges>,
 ) -> Result<XdriveHttpConfig, CoreError> {
     let mut h3 = None;
     let tls = match &stream.security {
         StreamSecurity::Tls(tls) => {
             if tls.alpn == ["h3"] {
-                h3 = Some(h3_quic(settings, stream)?);
+                h3 = Some(h3_quic_with_network_changes(
+                    settings,
+                    stream,
+                    network_changes,
+                )?);
             }
             TlsClientConfig {
                 server_name: tls.server_name.clone().unwrap_or_default(),
@@ -152,7 +174,16 @@ pub(super) fn http_config(
 /// dial gives every ChromeParrot connection), a keepalive only when asked
 /// for, there or by a positive `xmux.hKeepAlivePeriod`, and the stream's UDP
 /// masks.
+#[allow(dead_code)]
 fn h3_quic(settings: &XdriveSettings, stream: &StreamSettings) -> Result<H3QuicConfig, CoreError> {
+    h3_quic_with_network_changes(settings, stream, None)
+}
+
+fn h3_quic_with_network_changes(
+    settings: &XdriveSettings,
+    stream: &StreamSettings,
+    network_changes: Option<&crate::NetworkChanges>,
+) -> Result<H3QuicConfig, CoreError> {
     let invalid = |error: CoreError| CoreError::InvalidXdriveConfiguration(error.to_string());
     let params = stream.quic_params.as_ref();
     let mut config = xhttp_h3_quic_config(params).map_err(invalid)?;
@@ -176,6 +207,13 @@ fn h3_quic(settings: &XdriveSettings, stream: &StreamSettings) -> Result<H3QuicC
     config.udp_xdns = stream.udp_xdns.as_ref().map(super::carrier::xdns_config);
     config.udp_realm = stream.udp_realm.as_ref().map(super::carrier::realm_config);
     config.udp_xicmp = stream.udp_xicmp.as_ref().map(super::carrier::xicmp_config);
+    config.udp_turn = stream.udp_turn.as_ref().map(|turn| {
+        super::carrier::turn_config_with_options(
+            turn,
+            super::socket_options::compile(stream),
+            network_changes,
+        )
+    });
     // Salamander as on XHTTP over HTTP/3, at its place among the masks.
     config.udp_salamander = stream
         .udp_salamander
@@ -234,6 +272,7 @@ mod tests {
             udp_xdns: None,
             udp_realm: None,
             udp_xicmp: None,
+            udp_turn: None,
             udp_noise: None,
             udp_salamander: None,
             raw_http_header: None,

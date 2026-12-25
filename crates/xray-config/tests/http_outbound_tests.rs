@@ -196,18 +196,6 @@ fn invalid_shapes_and_credentials_are_rejected_at_their_paths_without_secrets() 
             server_with_users(json!([{"level":1}])),
             user_path.to_owned(),
         ),
-        (
-            server_with_users(json!([{"user":USER,"pass":PASS,"extra":true}])),
-            format!("{user_path}.extra"),
-        ),
-        (
-            json!({"servers":[{"address":"proxy.example","port":3128,"user":USER,"pass":PASS}]}),
-            format!("{server_path}.user"),
-        ),
-        (
-            json!({"servers":[{"address":"proxy.example","port":3128,"headers":{}}]}),
-            format!("{server_path}.headers"),
-        ),
     ];
     // Xray silently drops a flat `pass` without `user`.
     let mut lone_pass = flat();
@@ -245,7 +233,6 @@ fn invalid_shapes_and_credentials_are_rejected_at_their_paths_without_secrets() 
         ("address", json!("bad\u{0}host")),
         ("address", json!("a".repeat(256))),
         ("address", json!(1)),
-        ("extra", json!(true)),
     ] {
         let mut raw = flat();
         raw[key] = value.clone();

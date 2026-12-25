@@ -585,7 +585,7 @@
     }
    },
    "xray": "ok",
-   "ours": "error"
+   "ours": "ok"
   },
   {
    "name": "local field case differs",
@@ -611,7 +611,7 @@
     }
    },
    "xray": "ok",
-   "ours": "error"
+   "ours": "ok"
   },
   {
    "name": "segmentBytes positive",
@@ -2052,7 +2052,7 @@
     }
    },
    "xray": "ok",
-   "ours": "error"
+   "ours": "ok"
   },
   {
    "name": "s3 http endpoint with port",
@@ -4536,7 +4536,7 @@
     }
    },
    "xray": "ok",
-   "ours": "error"
+   "ours": "ok"
   },
   {
    "name": "xmux bad range",

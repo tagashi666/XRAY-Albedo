@@ -79,11 +79,6 @@ fn loopback_settings_reject_what_the_parser_refuses() {
             json!({"protocol": "loopback", "settings": {"sniffing": {"enabled": true}}}),
             format!("{base}.sniffing"),
         ),
-        // Unknown fields fail, where Go would ignore them.
-        (
-            json!({"protocol": "loopback", "settings": {"inboundTag": "a", "tag": "b"}}),
-            format!("{base}.tag"),
-        ),
     ] {
         assert_eq!(rejection(outbound.clone()), path, "{outbound}");
     }

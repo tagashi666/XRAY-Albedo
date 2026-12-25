@@ -4,10 +4,14 @@ use super::cfb8::Cfb8;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// A frame's data: at most 32 KiB after the packet ID.
-pub(crate) const MAX_DATA: usize = 32 * 1024;
+/// A frame's data: at most 1 MiB after the packet ID.
+pub(crate) const MAX_DATA: usize = 1024 * 1024;
 /// `maxPacketBodyLength`: the packet ID and its data.
 pub(crate) const MAX_BODY: usize = MAX_DATA + 5;
+/// The most a compressed packet's Packet Length varint can hold.
+pub(crate) const MAX_COMPRESSED_PACKET: usize = (1 << 21) - 1;
+/// Vanilla's cap for an uncompressed packet body after Set Compression.
+pub(crate) const MAX_UNCOMPRESSED_BODY: usize = 1 << 23;
 /// How much one read from the carrier asks for.
 pub(crate) const READ_CHUNK: usize = 16 * 1024;
 
@@ -133,6 +137,12 @@ impl<'a> Fields<'a> {
         }
     }
 
+    pub(crate) fn int(&mut self) -> io::Result<i32> {
+        Ok(i32::from_be_bytes(
+            self.take(4)?.try_into().expect("four bytes"),
+        ))
+    }
+
     pub(crate) fn long(&mut self) -> io::Result<i64> {
         Ok(i64::from_be_bytes(
             self.take(8)?.try_into().expect("eight bytes"),
@@ -202,6 +212,9 @@ pub(crate) struct Conn<S> {
     taken: usize,
     pub(crate) read_cipher: Option<Cfb8>,
     pub(crate) write_cipher: Option<Cfb8>,
+    /// Set Compression: both directions use the Packet Length, Data Length,
+    /// body framing from then on. This side sends uncompressed bodies.
+    compression: bool,
 }
 
 impl<S> Conn<S> {
@@ -212,7 +225,16 @@ impl<S> Conn<S> {
             taken: 0,
             read_cipher: None,
             write_cipher: None,
+            compression: false,
         }
+    }
+
+    pub(crate) fn compression(&self) -> bool {
+        self.compression
+    }
+
+    pub(crate) fn set_compression(&mut self, enabled: bool) {
+        self.compression = enabled;
     }
 
     #[cfg(test)]
@@ -280,6 +302,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
 
     /// `readPacket`: a frame of at most `MAX_BODY` bytes, as its ID and data.
     pub(crate) async fn read_packet(&mut self) -> io::Result<(i32, Vec<u8>)> {
+        if self.compression {
+            let (packet_length, _) = self.read_varint().await?;
+            if packet_length < 1 || packet_length as usize > MAX_COMPRESSED_PACKET {
+                return Err(invalid(format!(
+                    "read compressed packet: bad length: {packet_length}"
+                )));
+            }
+            let mut payload = vec![0u8; packet_length as usize];
+            self.read_exact(&mut payload).await?;
+            let (data_length, used) = decode_varint(&payload)?
+                .ok_or_else(|| invalid("read compressed data length: short"))?;
+            if data_length < 0 || data_length as usize > MAX_UNCOMPRESSED_BODY {
+                return Err(invalid(format!(
+                    "read compressed packet: bad uncompressed length: {data_length}"
+                )));
+            }
+            let compressed = &payload[used..];
+            let body = if data_length > 0 {
+                let mut decoder = flate2::read::ZlibDecoder::new(compressed);
+                let mut out = vec![0u8; data_length as usize];
+                use std::io::Read;
+                decoder
+                    .read_exact(&mut out)
+                    .map_err(|error| invalid(format!("decompress packet: {error}")))?;
+                out
+            } else {
+                compressed.to_vec()
+            };
+            if body.is_empty() {
+                return Err(invalid("read compressed packet: empty body"));
+            }
+            let (id, data) = decode_body(&body)?;
+            return Ok((id, data.to_vec()));
+        }
         let (length, _) = self.read_varint().await?;
         if length < 1 || length as usize > MAX_BODY {
             return Err(invalid(format!("read packet: bad length: {length}")));
@@ -290,11 +346,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         Ok((id, data.to_vec()))
     }
 
-    /// `writePacketWithLength`: the frame in one write, and its length.
+    /// `writePacketWithLength`: the frame in one write, and its plain length.
     pub(crate) async fn write_packet(&mut self, id: i32, data: &[u8]) -> io::Result<usize> {
-        let frame = frame(id, data)?;
-        self.write_all(&frame).await?;
-        Ok(frame.len())
+        let plain = frame(id, data)?;
+        if self.compression {
+            let (body_length, header) =
+                decode_varint(&plain)?.ok_or_else(|| invalid("write packet: short"))?;
+            let body = &plain[header..];
+            let packet_length = body_length
+                .checked_add(1)
+                .filter(|length| *length > 0)
+                .ok_or_else(|| invalid("write compressed packet: bad length"))?;
+            let mut wire = Vec::with_capacity(5 + body.len() + 1);
+            varint(&mut wire, packet_length);
+            wire.push(0);
+            wire.extend_from_slice(body);
+            self.write_all(&wire).await?;
+        } else {
+            self.write_all(&plain).await?;
+        }
+        Ok(plain.len())
     }
 }
 

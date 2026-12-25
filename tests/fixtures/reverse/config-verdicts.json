@@ -1061,8 +1061,8 @@
     }
    },
    "xray": "ok",
-   "ours": "error",
-   "why": "unknown fields are refused everywhere, where Xray-core's decoder ignores them"
+   "ours": "ok",
+   "why": "unknown fields are ignored, as Go does"
   },
   {
    "name": "vision flow",

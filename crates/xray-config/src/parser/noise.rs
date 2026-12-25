@@ -117,6 +117,7 @@ impl Parser<'_> {
         let mut xdns = None;
         let mut realm = None;
         let mut xicmp = None;
+        let mut turn = None;
         // mKCP takes any number of `mkcp-legacy` masks besides these, and
         // every carrier any number of filters, which wrap nothing on a
         // client.
@@ -124,10 +125,10 @@ impl Parser<'_> {
             let kind = mask.get("type").and_then(Value::as_str).map(go_lowercase);
             !matches!(kind.as_deref(), Some("mkcp-legacy" | "filter"))
         };
-        if masks.iter().filter(|mask| counted(mask)).count() > 8 {
+        if masks.iter().filter(|mask| counted(mask)).count() > 9 {
             self.error(
                 &path,
-                "at most one udphop, one noise, one Salamander, one header-custom, one sudoku, one xdns, one realm and one xicmp mask are supported",
+                "at most one udphop, one noise, one Salamander, one header-custom, one sudoku, one xdns, one realm, one xicmp and one turn mask are supported",
             );
             return None;
         }
@@ -172,12 +173,16 @@ impl Parser<'_> {
                 Some("xicmp") if xicmp.is_none() => {
                     xicmp = Some(i);
                 }
+                // Read by `parse_udp_turn`.
+                Some("turn") if turn.is_none() => {
+                    turn = Some(i);
+                }
                 // Read by `parse_kcp_masks`.
                 Some("mkcp-legacy") if network == StreamNetwork::Kcp => {}
                 Some("mkcp-legacy") => self.error(&p, "mkcp-legacy requires mKCP"),
                 _ => self.error(
                     &p,
-                    "only one udphop, one noise, one Salamander, one header-custom, one sudoku, one xdns, one realm and one xicmp UDP mask are supported",
+                    "only one udphop, one noise, one Salamander, one header-custom, one sudoku, one xdns, one realm, one xicmp and one turn UDP mask are supported",
                 ),
             }
         }

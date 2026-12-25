@@ -425,10 +425,6 @@ fn final_rules_reject_what_xray_rejects() {
             json!({"action": "block", "blockDelay": "2147483648"}),
             "blockDelay",
         ),
-        (
-            json!({"action": "block", "domain": ["example.com"]}),
-            "domain",
-        ),
     ] {
         let (path, _) = rejection(json!({ "finalRules": [rule.clone()] }));
         assert_eq!(path, format!("{rule_path}.{field}"), "{rule}");

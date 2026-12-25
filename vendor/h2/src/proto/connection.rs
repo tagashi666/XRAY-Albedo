@@ -88,6 +88,8 @@ pub(crate) struct Config {
     pub settings: frame::Settings,
     pub data_frame_budget: DataFrameBudget,
     pub stream_window_update_threshold: Option<WindowSize>,
+    pub local_refund_on_arrival: bool,
+    pub local_connection_window_hold: Option<WindowSize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -154,6 +156,8 @@ where
                 local_max_error_reset_streams: config.local_error_reset_streams_max,
                 data_frame_budget: config.data_frame_budget,
                 local_stream_window_update_threshold: config.stream_window_update_threshold,
+                local_refund_on_arrival: config.local_refund_on_arrival,
+                local_connection_window_hold: config.local_connection_window_hold,
             }
         }
         let streams = Streams::new(streams_config(&config));

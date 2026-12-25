@@ -21,6 +21,14 @@ use tokio::sync::watch;
 #[derive(Clone, Debug)]
 pub struct NetworkChanges(Arc<Signals>);
 
+impl PartialEq for NetworkChanges {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for NetworkChanges {}
+
 #[derive(Debug)]
 struct Signals {
     /// Followed by the connections that take a fresh socket.

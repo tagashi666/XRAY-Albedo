@@ -82,7 +82,6 @@ fn hysteria2_rejects_unsupported_or_inconsistent_settings_without_exposing_auth(
             "proxySettings",
             json!({"tag":"direct","transportLayer":true}),
         ),
-        ("/outbounds/0/settings", "udpIdleTimeout", json!(60)),
         (
             "/outbounds/0/streamSettings",
             "sockopt",
@@ -98,16 +97,6 @@ fn hysteria2_rejects_unsupported_or_inconsistent_settings_without_exposing_auth(
             "/outbounds/0/streamSettings/tlsSettings",
             "allowInsecure",
             json!(true),
-        ),
-        (
-            "/outbounds/0/streamSettings/hysteriaSettings",
-            "up",
-            json!(100),
-        ),
-        (
-            "/outbounds/0/streamSettings/hysteriaSettings",
-            "obfs",
-            json!("salamander"),
         ),
     ] {
         let mut config = example();
@@ -213,7 +202,6 @@ fn hysteria_salamander_hopping_and_fail_closed_masks() {
     for mask in [
         json!([{"type":"salamander","settings":{"password":"abc"}}]),
         json!([{"type":"salamander","settings":{"password":"synthetic-secret", "packetSize":"0-512"}}]),
-        json!([{"type":"salamander","settings":{"password":"synthetic-secret", "unknown":true}}]),
         json!([{"type":"noise","settings":{"noise":[{"rand":4097}]}}]),
         json!([{"type":"salamander","settings":{"password":"synthetic-secret"}}, {"type":"salamander","settings":{"password":"synthetic-secret"}}]),
         json!({"type":"salamander"}),

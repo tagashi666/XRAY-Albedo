@@ -269,7 +269,6 @@ fn wireguard_multi_peer_order_keys_and_aggregate_prefix_budget() {
         ("publicKey", json!("53".repeat(32))), // same decoded key, different spelling
         ("publicKey", json!("00".repeat(32))),
         ("endpoint", json!("[::1]:0")),
-        ("unknown", json!(true)),
     ] {
         let mut bad_config = value.clone();
         bad_config["outbounds"][0]["settings"]["peers"][7][field] = bad;

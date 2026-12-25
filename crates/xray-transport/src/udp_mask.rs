@@ -95,7 +95,10 @@ impl MaskedUdpSocket {
         Self::validate(masks)?;
         let mut session = CarrierSession::new(masks)?;
         session.open_xdns(masks, protector.clone()).await?;
-        session.open_xicmp(masks, peer.ip(), protector).await?;
+        session
+            .open_xicmp(masks, peer.ip(), protector.clone())
+            .await?;
+        session.open_turn(masks, peer, protector).await?;
         let wire: Arc<dyn AsyncUdpSocket> = match carrier::tunnel(masks, &session, peer)? {
             Some(tunnel) => tunnel,
             None => Arc::new(PlainSocket::connect(socket, peer)?),

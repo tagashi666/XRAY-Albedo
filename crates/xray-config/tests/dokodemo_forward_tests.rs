@@ -259,11 +259,6 @@ fn nearest_refused_forwarder_forms() {
             Value::Null,
             "$.inbounds[0].settings.followRedirect",
         ),
-        (
-            json!({"timeout":30}),
-            Value::Null,
-            "$.inbounds[0].settings.timeout",
-        ),
         // A TPROXY socket option belongs to the followRedirect form.
         (
             json!({"address":"1.1.1.1"}),

@@ -148,10 +148,6 @@ fn domains_are_checked_as_new_domain_checks_them() {
             json!({"names":["t.example.com"],"lenLimit":1.5}),
             "32-bit integer",
         ),
-        (
-            json!({"names":["t.example.com"],"seed":1}),
-            "unsupported field `seed`",
-        ),
     ] {
         let settings = json!({"domains":[domain],"resolvers":[{"addrs":["1.1.1.1"]}]});
         refused(&kcp(json!([xdns(settings)])), expected);

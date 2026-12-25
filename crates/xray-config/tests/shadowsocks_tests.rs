@@ -66,10 +66,7 @@ fn invalid_credentials_shapes_and_options_are_rejected_without_secrets() {
         ("port", json!(65536)),
         ("level", json!(256)),
         ("level", json!(-1)),
-        ("flow", json!("xtls-rprx-vision")),
-        ("flow", json!(false)),
         ("address", json!("bad\u{0}host")),
-        ("extra", json!(true)),
     ] {
         let mut settings = server();
         settings[key] = value;

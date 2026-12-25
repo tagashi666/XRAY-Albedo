@@ -238,11 +238,9 @@ fn trojan_uri_maps_xhttp_extra_through_the_shared_validator() {
             "{extra}"
         );
     }
-    // The parser still rejects what canonical JSON would reject.
-    assert_eq!(
-        import_error("type=xhttp&extra=%7B%22unknownField%22%3A1%7D"),
-        ImportError::Configuration
-    );
+    // Go's decoder ignores unknown fields inside xhttp extra.
+    let xhttp = stream("type=xhttp&extra=%7B%22unknownField%22%3A1%7D");
+    assert_eq!(xhttp["xhttpSettings"]["extra"]["unknownField"], 1);
 }
 
 #[test]
@@ -372,7 +370,6 @@ fn trojan_uri_maps_fm_to_finalmask_through_the_shared_validator() {
         serde_json::json!({"tcp":[{"type":"fragment","settings":{"packets":"0-3","length":"100-200"}}]}),
         serde_json::json!({"tcp":[{"type":"filter","settings":{"blockedSourceIPs":["10.0.0.0/33"]}}]}),
         serde_json::json!({"tcp":[{"type":"xmc","settings":{}}]}),
-        serde_json::json!({"unknown":[]}),
     ] {
         assert_eq!(
             import_error(&format!("fm={}", fm(&mask))),

@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 use async_trait::async_trait;
 use std::net::{SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket};
 use std::pin::Pin;
@@ -36,6 +37,7 @@ mod memory_class;
 mod network_change;
 pub mod realm;
 pub mod sudoku;
+pub mod turn;
 pub mod xdns;
 pub mod xdrive;
 pub mod xicmp;
@@ -414,7 +416,7 @@ impl SocketHandle {
     }
 
     #[cfg(unix)]
-    fn from_std_udp_socket(socket: &StdUdpSocket) -> Self {
+    pub(crate) fn from_std_udp_socket(socket: &StdUdpSocket) -> Self {
         Self {
             raw: socket.as_raw_fd() as i64,
         }
@@ -435,7 +437,7 @@ impl SocketHandle {
     }
 
     #[cfg(windows)]
-    fn from_std_udp_socket(socket: &StdUdpSocket) -> Self {
+    pub(crate) fn from_std_udp_socket(socket: &StdUdpSocket) -> Self {
         Self {
             raw: socket.as_raw_socket() as i64,
         }

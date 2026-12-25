@@ -18,6 +18,9 @@ pub(super) struct Recv {
     /// Released stream capacity that triggers a WINDOW_UPDATE, or `None` to
     /// wait for half of the remaining window.
     stream_window_update_threshold: Option<WindowSize>,
+    /// Chromium's `refundOnArrival` connection-credit behavior.
+    refund_on_arrival: bool,
+    connection_window_hold: Option<WindowSize>,
 
     /// Connection level flow control governing received data
     flow: FlowControl,
@@ -103,6 +106,8 @@ impl Recv {
         Recv {
             init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             stream_window_update_threshold: config.local_stream_window_update_threshold,
+            refund_on_arrival: config.local_refund_on_arrival,
+            connection_window_hold: config.local_connection_window_hold,
             flow,
             in_flight_data: 0 as WindowSize,
             next_stream_id: Ok(next_stream_id.into()),
@@ -459,11 +464,20 @@ impl Recv {
         let _res = self.flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
 
-        if self.flow.unclaimed_capacity().is_some() {
+        if self
+            .flow
+            .unclaimed_capacity_with_hold(None, self.connection_window_hold)
+            .is_some()
+        {
             if let Some(task) = task.take() {
                 task.wake();
             }
         }
+    }
+
+    fn connection_unclaimed(&self) -> Option<WindowSize> {
+        self.flow
+            .unclaimed_capacity_with_hold(None, self.connection_window_hold)
     }
 
     /// Releases capacity back to the connection & stream
@@ -479,7 +493,9 @@ impl Recv {
             return Err(UserError::ReleaseCapacityTooBig);
         }
 
-        self.release_connection_capacity(capacity, task);
+        if !self.refund_on_arrival {
+            self.release_connection_capacity(capacity, task);
+        }
 
         // Decrement in-flight data
         stream.in_flight_recv_data -= capacity;
@@ -562,7 +578,9 @@ impl Recv {
                 stream.in_flight_recv_data,
             );
 
-            self.release_connection_capacity(stream.in_flight_recv_data, task);
+            if !self.refund_on_arrival {
+                self.release_connection_capacity(stream.in_flight_recv_data, task);
+            }
             stream.in_flight_recv_data = 0;
         }
 
@@ -612,7 +630,7 @@ impl Recv {
         // If changing the target capacity means we gained a bunch of capacity,
         // enough that we went over the update threshold, then schedule sending
         // a connection WINDOW_UPDATE.
-        if self.flow.unclaimed_capacity().is_some() {
+        if self.connection_unclaimed().is_some() {
             if let Some(task) = task.take() {
                 task.wake();
             }
@@ -795,6 +813,11 @@ impl Recv {
 
         // Track the data as in-flight
         stream.in_flight_recv_data += sz;
+        if self.refund_on_arrival {
+            // Chromium returns the full connection frame credit on arrival;
+            // reads below return only stream credit.
+            self.release_connection_capacity(sz, &mut None);
+        }
 
         // Auto-release padding overhead (pad_len field + padding bytes),
         // since the user only sees the data payload via `payload()`.
@@ -1177,7 +1200,10 @@ impl Recv {
         T: AsyncWrite + Unpin,
         B: Buf,
     {
-        if let Some(incr) = self.flow.unclaimed_capacity() {
+        if let Some(incr) = self
+            .flow
+            .unclaimed_capacity_with_hold(None, self.connection_window_hold)
+        {
             let frame = frame::WindowUpdate::new(StreamId::zero(), incr);
 
             // Ensure the codec has capacity
@@ -1343,6 +1369,8 @@ mod tests {
             local_max_error_reset_streams: None,
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
             local_stream_window_update_threshold: None,
+            local_refund_on_arrival: false,
+            local_connection_window_hold: None,
         };
         let mut recv = Recv::new(peer::Dyn::Server, &config);
         let mut store = Store::new();
@@ -1389,6 +1417,8 @@ mod tests {
             local_max_error_reset_streams: None,
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
             local_stream_window_update_threshold: Some(4096),
+            local_refund_on_arrival: false,
+            local_connection_window_hold: None,
         }
     }
 
@@ -1493,6 +1523,80 @@ mod tests {
         // that no longer receive, so no update goes out.
         recv.grant_capacity(1 << 20, &mut stream, &mut None).unwrap();
         assert_eq!(stream.in_flight_recv_data, 0);
+    }
+
+    #[test]
+    fn refund_on_arrival_returns_connection_credit_once_without_reading() {
+        let mut cfg = config();
+        cfg.local_refund_on_arrival = true;
+        cfg.local_connection_window_hold = Some(1000);
+        let mut recv = Recv::new(peer::Dyn::Client, &cfg);
+        let mut store = Store::new();
+        let key = open_stream(&mut recv, &mut store);
+        let mut stream = store.resolve(key);
+        let available = recv.flow.available().as_size();
+        let window_size = recv.flow.window_size();
+
+        recv.recv_data(data(100), &mut stream).unwrap();
+        assert_eq!(stream.in_flight_recv_data, 100);
+        assert_eq!(recv.in_flight_data, 0, "connection refunded on arrival");
+        assert_eq!(recv.flow.available().as_size(), available);
+        assert_eq!(recv.flow.window_size(), window_size - 100);
+        assert_eq!(
+            recv.flow.unclaimed_capacity_with_hold(None, Some(1000)),
+            None
+        );
+
+        recv.release_capacity(100, &mut stream, &mut None).unwrap();
+        assert_eq!(stream.in_flight_recv_data, 0);
+        assert_eq!(recv.in_flight_data, 0);
+        assert_eq!(recv.flow.available().as_size(), available);
+        assert_eq!(
+            recv.flow.window_size(),
+            window_size - 100,
+            "reading must not refund the connection a second time"
+        );
+
+        // DATA beyond the hold queues a connection WINDOW_UPDATE without any
+        // read; reading it afterwards must not add the credit a second time.
+        recv.recv_data(data(1001), &mut stream).unwrap();
+        assert_eq!(stream.in_flight_recv_data, 1001);
+        assert_eq!(recv.in_flight_data, 0);
+        assert_eq!(recv.flow.available().as_size(), available);
+        assert_eq!(
+            recv.connection_unclaimed(),
+            Some(1101),
+            "DATA past the hold makes the connection update due"
+        );
+        recv.release_capacity(1001, &mut stream, &mut None).unwrap();
+        assert_eq!(stream.in_flight_recv_data, 0);
+        assert_eq!(recv.in_flight_data, 0);
+        assert_eq!(recv.flow.available().as_size(), available);
+        assert_eq!(recv.flow.window_size(), window_size - 1101);
+        assert_eq!(recv.connection_unclaimed(), Some(1101));
+    }
+
+    #[test]
+    fn without_refund_on_arrival_connection_credit_waits_for_the_reader() {
+        let mut cfg = config();
+        cfg.local_refund_on_arrival = false;
+        cfg.local_connection_window_hold = None;
+        let mut recv = Recv::new(peer::Dyn::Client, &cfg);
+        let mut store = Store::new();
+        let key = open_stream(&mut recv, &mut store);
+        let mut stream = store.resolve(key);
+        let available = recv.flow.available().as_size();
+
+        recv.recv_data(data(1001), &mut stream).unwrap();
+        assert_eq!(stream.in_flight_recv_data, 1001);
+        assert_eq!(recv.in_flight_data, 1001);
+        assert_eq!(recv.flow.available().as_size(), available - 1001);
+        assert_eq!(recv.connection_unclaimed(), None);
+
+        recv.release_capacity(1001, &mut stream, &mut None).unwrap();
+        assert_eq!(stream.in_flight_recv_data, 0);
+        assert_eq!(recv.in_flight_data, 0);
+        assert_eq!(recv.flow.available().as_size(), available);
     }
 }
 

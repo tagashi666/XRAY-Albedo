@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -18,7 +18,7 @@ use tokio::time::Instant;
 use xray_proxy::go_url::{self, Encoding};
 use zeroize::Zeroizing;
 
-use super::client::ServiceResponse;
+use super::client::{ServiceResponse, ServiceResponseHead};
 use super::gojson;
 use super::http_storage::{token_expiry, HttpShared, SessionHttp};
 use super::redirect::{new_request_url, Followed};
@@ -44,10 +44,15 @@ const MAX_ANSWER: usize = 32 << 20;
 /// `driveReservedInflight`: requests in flight a session keeps for the slot
 /// reads and writes that must not wait behind bodies -- watermarks, the head
 /// and its acks.
+const METADATA_INFLIGHT: usize = 48;
 const RESERVED_INFLIGHT: usize = 8;
+const MEDIA_INFLIGHT: usize = 16;
+const HEAD_MEDIA_INFLIGHT: usize = 4;
 /// `driveCooldown`: how long every request of the storage waits, jittered,
 /// once Drive throttled one.
 const COOLDOWN: Duration = Duration::from_secs(2);
+/// `driveRequestSpacing`: GET requests share one pacing clock.
+const REQUEST_SPACING: Duration = Duration::from_nanos(12_500_000);
 /// `driveSlotRead`: one try of a slot description read.
 const SLOT_READ_TIMEOUT: Duration = Duration::from_secs(3);
 /// `driveSlotWrite`: one try of a slot write without a body.
@@ -100,6 +105,10 @@ pub(crate) struct DriveShared {
     ids: Mutex<HashMap<String, String>>,
     /// Until when every request waits after Drive throttled one.
     cool_until: Mutex<Option<Instant>>,
+    /// The growing cooldown base (`coolDelay`).
+    cool_delay: Mutex<Duration>,
+    /// `nextRequest`: GET requests leave at least REQUEST_SPACING apart.
+    next_request: Mutex<Option<Instant>>,
 }
 
 /// The access token and what the last fetches left: `token`, `tokenExpiry`,
@@ -165,6 +174,8 @@ impl DriveShared {
             token_lock: tokio::sync::Mutex::new(()),
             ids: Mutex::new(HashMap::new()),
             cool_until: Mutex::new(None),
+            cool_delay: Mutex::new(Duration::ZERO),
+            next_request: Mutex::new(None),
         })
     }
 
@@ -342,6 +353,9 @@ impl DriveShared {
             })?;
         let body = &answer.body[..answer.body.len().min(MAX_TOKEN_ANSWER)];
         if answer.status != 200 {
+            if retryable_status(answer.status) || answer.status == 408 {
+                self.delay_requests(&answer);
+            }
             if let Ok(code) = gojson::root(body).and_then(|root| gojson::string(&root, "error")) {
                 if matches!(
                     code.as_str(),
@@ -379,6 +393,21 @@ impl DriveShared {
         Ok((Zeroizing::new(token), lifetime))
     }
 
+    /// `pace`: GET requests share one pacing clock, leaving its next slot
+    /// free for the caller.
+    async fn pace_request(&self) {
+        let now = Instant::now();
+        let wait = {
+            let mut next = self.next_request.lock().unwrap();
+            let start = next.map(|at| at.max(now)).unwrap_or(now);
+            *next = Some(start.checked_add(REQUEST_SPACING).unwrap_or(start));
+            start.saturating_duration_since(now)
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
     /// `waitCool`: the wait every request makes while Drive throttles.
     async fn wait_cool(&self) {
         let until = *self.cool_until.lock().unwrap();
@@ -387,11 +416,66 @@ impl DriveShared {
         }
     }
 
-    /// `cool`: Drive throttled a request; every request waits a jittered
-    /// two seconds.
-    fn cool(&self) {
-        *self.cool_until.lock().unwrap() = Instant::now().checked_add(jitter(self.cooldown));
+    /// `delayRequests`: honor `Retry-After` (seconds or an HTTP date, preferring
+    /// Drive's `Date` clock), grow the cooldown 2 s .. 30 s, and make every
+    /// queued request wait until then.
+    fn delay_requests(&self, response: &ServiceResponse) {
+        let now = Instant::now();
+        let mut retry = Duration::ZERO;
+        if let Some(raw) = response.retry_after.as_deref() {
+            if !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_digit()) {
+                let seconds = raw.parse::<u64>().unwrap_or(u64::MAX).min(31_536_000);
+                retry = Duration::from_secs(seconds);
+            } else if let Some(until) = http_date_system_time(raw) {
+                let base = response
+                    .date
+                    .as_deref()
+                    .and_then(http_date_system_time)
+                    .unwrap_or_else(SystemTime::now);
+                retry = until.duration_since(base).unwrap_or(Duration::ZERO);
+            }
+        }
+        let mut cool_delay = self.cool_delay.lock().unwrap();
+        let mut cool_until = self.cool_until.lock().unwrap();
+        let current = cool_until
+            .map(|until| until.saturating_duration_since(now))
+            .unwrap_or(Duration::ZERO);
+        let delay = if current.is_zero() {
+            let expired = cool_until.is_some_and(|until| {
+                now.saturating_duration_since(until) >= Duration::from_secs(60)
+            });
+            if expired {
+                *cool_delay = Duration::ZERO;
+            }
+            let base = if *cool_delay == Duration::ZERO {
+                self.cooldown
+            } else {
+                (*cool_delay * 2)
+                    .max(Duration::from_secs(2))
+                    .min(Duration::from_secs(30))
+            };
+            *cool_delay = base;
+            jitter(base)
+        } else {
+            current
+        };
+        *cool_until = now.checked_add(delay.max(retry));
     }
+}
+
+fn next_lane(lane: Lane) -> Lane {
+    match lane {
+        Lane::Media => Lane::Bulk,
+        Lane::Bulk => Lane::Reserved,
+        Lane::Reserved => Lane::Media,
+        Lane::HeadMedia => Lane::Bulk,
+    }
+}
+
+fn http_date_system_time(raw: &str) -> Option<SystemTime> {
+    let (seconds, nanos) = super::s3::parse_http_date(raw)?;
+    let seconds = u64::try_from(seconds).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, nanos))
 }
 
 /// `rateLimited`: whether a 403's JSON names one of Drive's rate limits.
@@ -475,14 +559,22 @@ pub(crate) struct DriveStorage {
     inflight: Semaphore,
     /// `reserved`: the lane of watermarks, the head and acks.
     reserved: Semaphore,
+    /// `media`: media transfers, separate from metadata.
+    media: Semaphore,
+    /// `headMedia`: reserved HTTP permits in the media pool for the head
+    /// slot read, so body transfers cannot starve it.
+    head_media: Semaphore,
 }
 
 /// Which requests a slot read or write goes with: [`Lane::Reserved`] keeps
-/// watermarks, the head and acks off the queue bodies wait in.
+/// watermarks, the head and acks off the queue bodies wait in, and
+/// [`Lane::Media`] keeps media bodies out of the metadata lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lane {
     Bulk,
     Reserved,
+    Media,
+    HeadMedia,
 }
 
 /// A file a listing found.
@@ -492,12 +584,22 @@ struct DriveFile {
 }
 
 impl DriveStorage {
+    #[cfg(test)]
+    pub(super) async fn hold_all_media_for_test(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.media
+            .acquire_many(MEDIA_INFLIGHT as u32)
+            .await
+            .unwrap()
+    }
+
     pub(crate) fn new(shared: Arc<DriveShared>, http: SessionHttp) -> Self {
         Self {
             shared,
             http,
-            inflight: Semaphore::new(MAX_INFLIGHT),
+            inflight: Semaphore::new(METADATA_INFLIGHT),
             reserved: Semaphore::new(RESERVED_INFLIGHT),
+            media: Semaphore::new(MEDIA_INFLIGHT),
+            head_media: Semaphore::new(HEAD_MEDIA_INFLIGHT),
         }
     }
 
@@ -527,24 +629,77 @@ impl DriveStorage {
 
     async fn exchange_on(
         &self,
-        lane: Lane,
+        initial_lane: Lane,
         timeout: Option<Duration>,
         method: Method,
         target: &str,
         content_type: &str,
         body: Option<Bytes>,
     ) -> Result<ServiceResponse, StorageError> {
+        self.exchange_on_attempts(
+            initial_lane,
+            timeout,
+            method,
+            target,
+            content_type,
+            body,
+            Vec::new(),
+            MAX_ATTEMPTS,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange_on_with_headers(
+        &self,
+        initial_lane: Lane,
+        timeout: Option<Duration>,
+        method: Method,
+        target: &str,
+        content_type: &str,
+        body: Option<Bytes>,
+        extra_headers: Vec<(String, String)>,
+    ) -> Result<ServiceResponse, StorageError> {
+        self.exchange_on_attempts(
+            initial_lane,
+            timeout,
+            method,
+            target,
+            content_type,
+            body,
+            extra_headers,
+            MAX_ATTEMPTS,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange_on_attempts(
+        &self,
+        initial_lane: Lane,
+        timeout: Option<Duration>,
+        method: Method,
+        target: &str,
+        content_type: &str,
+        body: Option<Bytes>,
+        extra_headers: Vec<(String, String)>,
+        attempts: usize,
+    ) -> Result<ServiceResponse, StorageError> {
         let url = new_request_url(target).map_err(|error| {
             StorageError::Failed(format!("failed to build a Drive request > {error}"))
         })?;
         let mut backoff = self.shared.backoff;
         let mut last = String::new();
-        for attempt in 0..MAX_ATTEMPTS {
+        let mut lane = initial_lane;
+        for attempt in 0..attempts {
             if attempt > 0 {
                 tokio::time::sleep(jitter(backoff)).await;
                 backoff = (backoff * 2).min(MAX_BACKOFF);
             }
             self.shared.wait_cool().await;
+            if method == Method::GET {
+                self.shared.pace_request().await;
+            }
             let token = match self.shared.access_token().await {
                 Ok(token) => token,
                 Err(TokenError::Auth(error)) => return Err(StorageError::Auth(error)),
@@ -560,9 +715,12 @@ impl DriveStorage {
             if !content_type.is_empty() {
                 headers.push(("Content-Type".to_owned(), content_type.to_owned()));
             }
+            headers.extend(extra_headers.iter().cloned());
             let pool = match lane {
                 Lane::Bulk => &self.inflight,
                 Lane::Reserved => &self.reserved,
+                Lane::Media => &self.media,
+                Lane::HeadMedia => &self.head_media,
             };
             let permit = pool
                 .acquire()
@@ -583,6 +741,7 @@ impl DriveStorage {
                     Err(_) => {
                         drop(permit);
                         self.http.stalled(began);
+                        lane = next_lane(lane);
                         last = format!("Drive request timed out after {limit:?}");
                         continue;
                     }
@@ -592,6 +751,7 @@ impl DriveStorage {
             let answer = match answer {
                 Ok(answer) => answer,
                 Err(error) => {
+                    lane = next_lane(lane);
                     last = format!("Drive request failed > {error}");
                     continue;
                 }
@@ -611,7 +771,7 @@ impl DriveStorage {
                     "Drive is rate limiting: {}",
                     String::from_utf8_lossy(&answer.body)
                 );
-                self.shared.cool();
+                self.shared.delay_requests(&answer);
                 continue;
             }
             if retryable_status(answer.status) {
@@ -620,8 +780,8 @@ impl DriveStorage {
                     answer.status,
                     String::from_utf8_lossy(&answer.body)
                 );
-                if answer.status == 429 {
-                    self.shared.cool();
+                if answer.status == 429 || answer.retry_after.is_some() {
+                    self.shared.delay_requests(&answer);
                 }
                 continue;
             }
@@ -714,26 +874,70 @@ impl DriveStorage {
             .ok_or(StorageError::NotFound)
     }
 
-    /// `create`: a file with a description and no body; its id.
+    /// Exact-name readback used after an ambiguous create reply.
+    async fn readback_created_id(&self, flat: &str) -> Option<String> {
+        let found = self
+            .query(&format!("name = '{}'", quote_value(flat)))
+            .await
+            .ok()?;
+        let id = found.get(flat)?.id.clone();
+        self.shared.remember(flat, &id);
+        Some(id)
+    }
+
+    async fn readback_created_slot(&self, flat: &str, id: &str) -> bool {
+        self.query(&format!("name = '{}'", quote_value(flat)))
+            .await
+            .ok()
+            .and_then(|found| found.get(flat).map(|file| file.id == id))
+            .unwrap_or(false)
+    }
+
+    /// `create`: a file with a description and no body; its id. A create
+    /// whose answer was ambiguous is confirmed by exact-name readback before
+    /// any retry, so a generated object is not duplicated.
     async fn create(&self, name: &str, description: &str) -> Result<String, StorageError> {
         let flat = flatten(name);
         let body = metadata(Some(&flat), Some(description), Some(&self.shared.folder));
         let target = format!("{}?fields=id", self.shared.urls.files);
-        let answer = self
-            .exchange(Method::POST, &target, JSON, Some(Bytes::from(body)))
-            .await?;
-        if answer.status != 200 {
-            return Err(StorageError::Failed(format!(
-                "Drive rejected the inline upload of {name} with {}: {}",
-                answer.status,
-                String::from_utf8_lossy(&answer.body)
-            )));
+        let mut last = None;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(jitter(self.shared.backoff)).await;
+            }
+            let answer = self
+                .exchange(Method::POST, &target, JSON, Some(Bytes::from(body.clone())))
+                .await;
+            match answer {
+                Ok(answer) if answer.status == 200 => {
+                    let id = parse_id(&answer.body)?;
+                    if !id.is_empty() {
+                        self.shared.remember(&flat, &id);
+                    }
+                    return Ok(id);
+                }
+                Err(StorageError::Failed(message)) => {
+                    if let Some(id) = self.readback_created_id(&flat).await {
+                        return Ok(id);
+                    }
+                    last = Some(StorageError::Failed(message));
+                }
+                Ok(answer) => {
+                    return Err(StorageError::Failed(format!(
+                        "Drive rejected the inline upload of {name} with {}: {}",
+                        answer.status,
+                        String::from_utf8_lossy(&answer.body)
+                    )));
+                }
+                Err(error) => {
+                    if let Some(id) = self.readback_created_id(&flat).await {
+                        return Ok(id);
+                    }
+                    last = Some(error);
+                }
+            }
         }
-        let id = parse_id(&answer.body)?;
-        if !id.is_empty() {
-            self.shared.remember(&flat, &id);
-        }
-        Ok(id)
+        Err(last.unwrap_or_else(|| StorageError::Failed("Drive create failed".to_owned())))
     }
 
     /// `putMedia`: a file with a body, uploaded with its metadata.
@@ -1125,6 +1329,7 @@ impl SlotProtocolStore for DriveStorage {
         } else {
             format!("/{escaped}")
         };
+        let payload_is_media = body.is_some();
         let (method, target, content_type, payload) = if let Some(raw) = body {
             (
                 if create { Method::POST } else { Method::PATCH },
@@ -1143,7 +1348,66 @@ impl SlotProtocolStore for DriveStorage {
                 Bytes::from(metadata.into_bytes()),
             )
         };
-        let lane = if reserved { Lane::Reserved } else { Lane::Bulk };
+        let lane = if payload_is_media {
+            Lane::Media
+        } else if reserved {
+            Lane::Reserved
+        } else {
+            Lane::Bulk
+        };
+        if create {
+            let flat = create_name.map(flatten).unwrap_or_default();
+            let mut backoff = self.shared.backoff;
+            let mut last = None;
+            for attempt in 0..MAX_ATTEMPTS {
+                if attempt > 0 {
+                    tokio::time::sleep(jitter(backoff)).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+                match self
+                    .exchange_on_attempts(
+                        lane,
+                        None,
+                        method.clone(),
+                        &target,
+                        &content_type,
+                        Some(payload.clone()),
+                        Vec::new(),
+                        1,
+                    )
+                    .await
+                {
+                    Ok(answer) if matches!(answer.status, 200 | 201) => return Ok(()),
+                    Ok(answer) if retryable_status(answer.status) => {
+                        if !flat.is_empty() && self.readback_created_slot(&flat, id).await {
+                            return Ok(());
+                        }
+                        last = Some(StorageError::Failed(format!(
+                            "Drive slot write answered {}: {}",
+                            answer.status,
+                            String::from_utf8_lossy(&answer.body)
+                        )));
+                    }
+                    Ok(answer) => {
+                        return Err(StorageError::Failed(format!(
+                            "Drive slot write answered {}: {}",
+                            answer.status,
+                            String::from_utf8_lossy(&answer.body)
+                        )))
+                    }
+                    Err(StorageError::Failed(message)) => {
+                        if !flat.is_empty() && self.readback_created_slot(&flat, id).await {
+                            return Ok(());
+                        }
+                        last = Some(StorageError::Failed(message));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            return Err(
+                last.unwrap_or_else(|| StorageError::Failed("Drive slot create failed".to_owned()))
+            );
+        }
         let answer = self
             .exchange_on(lane, None, method, &target, &content_type, Some(payload))
             .await?;
@@ -1196,16 +1460,201 @@ impl SlotProtocolStore for DriveStorage {
     }
 
     async fn read_slot_body(&self, id: &str) -> Result<Bytes, StorageError> {
+        self.read_slot_body_lane(id, true).await
+    }
+
+    async fn read_slot_body_lane(&self, id: &str, head: bool) -> Result<Bytes, StorageError> {
+        let mut body = Vec::new();
+        for _ in 0..8 {
+            let (chunk, truncated) = self
+                .read_slot_body_range_lane(id, head, body.len(), None)
+                .await?;
+            body.extend_from_slice(&chunk);
+            if !truncated {
+                return Ok(Bytes::from(body));
+            }
+        }
+        Err(StorageError::Failed(
+            "Drive media resume exhausted".to_owned(),
+        ))
+    }
+
+    async fn stream_slot_body_lane(
+        &self,
+        id: &str,
+        head: bool,
+        byte_range: Option<(usize, usize)>,
+        head_tx: tokio::sync::oneshot::Sender<ServiceResponseHead>,
+        sink: tokio::sync::mpsc::Sender<Bytes>,
+    ) -> Result<bool, StorageError> {
         let target = format!(
             "{}/{}?alt=media&supportsAllDrives=true",
             drive_base(&self.shared.urls.files),
             go_url::escape(id.as_bytes(), Encoding::PathSegment)
         );
+        let mut lane = if head { Lane::HeadMedia } else { Lane::Media };
+        let mut send_head = Some(head_tx);
+        let mut backoff = self.shared.backoff;
+        let mut last = String::new();
+        for attempt in 0..MAX_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(jitter(backoff)).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+            self.shared.wait_cool().await;
+            self.shared.pace_request().await;
+            let token = match self.shared.access_token().await {
+                Ok(token) => token,
+                Err(TokenError::Auth(error)) => return Err(StorageError::Auth(error)),
+                Err(TokenError::Failed(error)) => {
+                    last = error;
+                    continue;
+                }
+            };
+            let pool = match lane {
+                Lane::Bulk => &self.inflight,
+                Lane::Reserved => &self.reserved,
+                Lane::Media => &self.media,
+                Lane::HeadMedia => &self.head_media,
+            };
+            let permit = pool
+                .acquire()
+                .await
+                .map_err(|_| StorageError::Failed("the session is closed".to_owned()))?;
+            let mut headers = vec![(
+                "Authorization".to_owned(),
+                format!("Bearer {}", token.as_str()),
+            )];
+            if let Some((start, end)) = byte_range {
+                headers.push(("Range".to_owned(), format!("bytes={start}-{end}")));
+                headers.push(("Accept-Encoding".to_owned(), "identity".to_owned()));
+            }
+            let (attempt_head_tx, mut attempt_head_rx) = tokio::sync::oneshot::channel();
+            let call = self.http.send_stream_following_with_head(
+                Followed {
+                    method: Method::GET,
+                    url: new_request_url(&target).map_err(|error| {
+                        StorageError::Failed(format!("failed to build a Drive request > {error}"))
+                    })?,
+                    headers,
+                    body: Bytes::new(),
+                    max_body: MAX_ANSWER,
+                },
+                sink.clone(),
+                Some(attempt_head_tx),
+            );
+            tokio::pin!(call);
+            let mut head_seen = false;
+            let result = loop {
+                tokio::select! {
+                    biased;
+                    h = &mut attempt_head_rx, if !head_seen => {
+                        head_seen = true;
+                        if let Ok(reply) = h {
+                            if let Some(tx) = send_head.take() {
+                                let _ = tx.send(reply);
+                            }
+                        }
+                    }
+                    result = &mut call => break result,
+                }
+            };
+            drop(permit);
+            let answer = match result {
+                Ok(answer) => answer,
+                Err(error) => {
+                    lane = next_lane(lane);
+                    last = format!("Drive request failed > {error}");
+                    continue;
+                }
+            };
+            if answer.body.len() > MAX_ANSWER {
+                return Err(StorageError::Failed(format!(
+                    "Drive response exceeds the {MAX_ANSWER} byte cap"
+                )));
+            }
+            if matches!(answer.status, 200 | 206) {
+                if let Some(tx) = send_head.take() {
+                    let _ = tx.send(ServiceResponseHead {
+                        status: answer.status,
+                        retry_after: answer.retry_after,
+                        location: answer.location,
+                        date: answer.date,
+                        content_range: answer.content_range,
+                        content_length: answer.content_length,
+                    });
+                }
+                return Ok(answer.truncated);
+            }
+            if answer.status == 401 {
+                self.shared.invalidate_token(&token);
+                last = "Drive rejected the access token".to_owned();
+                lane = next_lane(lane);
+                continue;
+            }
+            if answer.status == 403 && rate_limited(&answer.body) {
+                last = format!(
+                    "Drive is rate limiting: {}",
+                    String::from_utf8_lossy(&answer.body)
+                );
+                self.shared.delay_requests(&answer);
+                lane = next_lane(lane);
+                continue;
+            }
+            if retryable_status(answer.status) {
+                last = format!(
+                    "Drive answered {}: {}",
+                    answer.status,
+                    String::from_utf8_lossy(&answer.body)
+                );
+                if answer.status == 429 || answer.retry_after.is_some() {
+                    self.shared.delay_requests(&answer);
+                }
+                lane = next_lane(lane);
+                continue;
+            }
+            if let Some(tx) = send_head.take() {
+                let _ = tx.send(ServiceResponseHead {
+                    status: answer.status,
+                    retry_after: answer.retry_after,
+                    location: answer.location,
+                    date: answer.date,
+                    content_range: answer.content_range,
+                    content_length: answer.content_length,
+                });
+            }
+            return Ok(answer.truncated);
+        }
+        Err(StorageError::Failed(last))
+    }
+
+    async fn read_slot_body_range_lane(
+        &self,
+        id: &str,
+        head: bool,
+        start: usize,
+        end: Option<usize>,
+    ) -> Result<(Bytes, bool), StorageError> {
+        let target = format!(
+            "{}/{}?alt=media&supportsAllDrives=true",
+            drive_base(&self.shared.urls.files),
+            go_url::escape(id.as_bytes(), Encoding::PathSegment)
+        );
+        let lane = if head { Lane::HeadMedia } else { Lane::Media };
+        let mut headers = Vec::new();
+        if start > 0 || end.is_some() {
+            let range = match end {
+                Some(end) => format!("bytes={start}-{end}"),
+                None => format!("bytes={start}-"),
+            };
+            headers.push(("Range".to_owned(), range));
+            headers.push(("Accept-Encoding".to_owned(), "identity".to_owned()));
+        }
         let answer = self
-            .exchange_on(Lane::Bulk, None, Method::GET, &target, "", None)
+            .exchange_on_with_headers(lane, None, Method::GET, &target, "", None, headers)
             .await?;
         match answer.status {
-            200 => Ok(answer.body),
+            200 | 206 => Ok((answer.body, answer.truncated)),
             404 => Err(StorageError::NotFound),
             status => Err(StorageError::Failed(format!(
                 "Drive body read answered {status}: {}",
@@ -1218,6 +1667,18 @@ impl SlotProtocolStore for DriveStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lane_rotation_cycles_through_all_three_lanes() {
+        let mut lane = Lane::Media;
+        for _ in 0..3 {
+            lane = next_lane(lane);
+        }
+        assert_eq!(lane, Lane::Media);
+        assert_eq!(next_lane(Lane::Media), Lane::Bulk);
+        assert_eq!(next_lane(Lane::Bulk), Lane::Reserved);
+        assert_eq!(next_lane(Lane::Reserved), Lane::Media);
+    }
 
     #[test]
     fn rate_limits_read_as_xray_core_reads_them() {

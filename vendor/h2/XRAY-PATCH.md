@@ -96,6 +96,19 @@ update. Callers that never call it keep upstream behavior. Unit tests in
 `proto/streams/recv.rs` cover the announced window and what it admits, the
 refusal, the untouched connection window and a closed stream.
 
+## Chromium's arrival-time connection credit refund
+
+`client::Builder::refund_on_arrival(hold)` enables Go Chromium
+`refundOnArrival` behavior. The connection-level credit is returned when DATA
+arrives and held from WINDOW_UPDATE while unclaimed capacity stays at or below
+`hold`; stream credit is still released as the application consumes data.
+`release_capacity` does not return the connection credit a second time. The
+XHTTP H2 client enables it by default and passes Chromium's
+`window/2 - window/64` hold; explicit `h2Params.MaxReceiveBufferPerConnection`
+values of at least 65,535 leave it off. Unit tests in
+`proto/streams/flow_control.rs` and `proto/streams/recv.rs` cover the hold and
+single refund.
+
 ## Fuzzing build
 
 `lib.rs` allows `missing_docs` on the `cfg(fuzzing)` bridge module

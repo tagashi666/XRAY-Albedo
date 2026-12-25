@@ -57,7 +57,6 @@ impl Parser<'_> {
                 self.error(user_path, "VMess user must be an object");
                 return None;
             }
-            self.reject_unknown_fields(&users[0], &user_path, &surface::VMESS_USER);
             (&servers[0], &users[0], path, user_path)
         } else {
             (settings, settings, root.clone(), root)

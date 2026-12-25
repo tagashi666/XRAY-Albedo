@@ -293,7 +293,6 @@ impl Parser<'_> {
                 self.error(user_path, "VLESS users: invalid user");
                 return None;
             }
-            self.reject_unknown_fields(user, user_path, &surface::VLESS_USER);
             if user
                 .get("reverse")
                 .is_some_and(|reverse| !reverse.is_null())

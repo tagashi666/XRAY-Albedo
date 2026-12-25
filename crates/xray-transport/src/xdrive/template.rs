@@ -14,7 +14,7 @@ use base64::Engine as _;
 use bytes::Bytes;
 use http::Method;
 use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
@@ -35,6 +35,28 @@ const DEFAULT_CONCURRENCY: usize = super::drive::MAX_INFLIGHT;
 const MAX_CONCURRENCY: usize = 256;
 /// A token answer is read up to 1 MiB.
 const MAX_TOKEN_ANSWER: usize = 1 << 20;
+
+type TokenFlight = watch::Receiver<Option<Result<String, AuthError>>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AuthError {
+    Message(String),
+    Permanent(String),
+}
+
+async fn wait_token(
+    receiver: &mut watch::Receiver<Option<Result<String, AuthError>>>,
+) -> Result<Zeroizing<String>, AuthError> {
+    loop {
+        let current = receiver.borrow().clone();
+        if let Some(result) = current {
+            return result.map(Zeroizing::new);
+        }
+        if receiver.changed().await.is_err() {
+            return Err(AuthError::Message("token flight cancelled".to_owned()));
+        }
+    }
+}
 
 /// `authTemplate`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -294,7 +316,7 @@ pub(crate) struct TemplateShared {
     secrets: Vec<Zeroizing<String>>,
     pub http: Arc<HttpShared>,
     token: Mutex<Option<(Zeroizing<String>, Instant)>>,
-    token_lock: tokio::sync::Mutex<()>,
+    token_flight: tokio::sync::Mutex<Option<TokenFlight>>,
     pub backoff: Duration,
 }
 
@@ -320,7 +342,7 @@ impl TemplateShared {
             secrets,
             http,
             token: Mutex::new(None),
-            token_lock: tokio::sync::Mutex::new(()),
+            token_flight: tokio::sync::Mutex::new(None),
             backoff: INITIAL_BACKOFF,
         }
     }
@@ -354,17 +376,8 @@ impl TemplateShared {
                 && !json_string(payload, &self.template.rate_reason).is_empty())
     }
 
-    /// `accessToken`: the cached token, or a new one from `tokenUrl`.
-    async fn access_token(&self) -> Result<Zeroizing<String>, String> {
-        let _guard = self.token_lock.lock().await;
-        if let Some((token, expiry)) = self.token.lock().unwrap().as_ref() {
-            if !token.is_empty() && Instant::now() < *expiry {
-                return Ok(token.clone());
-            }
-        }
+    async fn fetch_access_token(&self) -> Result<(Zeroizing<String>, i64), AuthError> {
         let vars = self.base_vars();
-        // Xray-core writes the form unescaped, in Go's random map order;
-        // here in the template's order.
         let body: Vec<String> = self
             .template
             .auth
@@ -372,8 +385,9 @@ impl TemplateShared {
             .iter()
             .map(|(key, value)| format!("{key}={}", subst(value, &vars).as_str()))
             .collect();
-        let url = new_request_url(&self.template.auth.token_url)
-            .map_err(|error| format!("failed to build the token request > {error}"))?;
+        let url = new_request_url(&self.template.auth.token_url).map_err(|error| {
+            AuthError::Permanent(format!("failed to build the token request > {error}"))
+        })?;
         let request = Followed {
             method: Method::POST,
             url,
@@ -384,18 +398,24 @@ impl TemplateShared {
             body: Bytes::from(body.join("&")),
             max_body: MAX_TOKEN_ANSWER,
         };
-        let answer = self
-            .http
-            .send_token(request)
-            .await
-            .map_err(|error| format!("failed to fetch the token > {error}"))?;
+        let answer =
+            self.http.send_token(request).await.map_err(|error| {
+                AuthError::Message(format!("failed to fetch the token > {error}"))
+            })?;
         let payload = &answer.body[..answer.body.len().min(MAX_TOKEN_ANSWER)];
         if answer.status != 200 {
-            return Err(format!(
+            let message = format!(
                 "the token endpoint answered {}: {}",
                 answer.status,
                 String::from_utf8_lossy(payload)
-            ));
+            );
+            let permanent =
+                (400..500).contains(&answer.status) && answer.status != 408 && answer.status != 429;
+            return Err(if permanent {
+                AuthError::Permanent(message)
+            } else {
+                AuthError::Message(message)
+            });
         }
         let path = if self.template.auth.token_path.is_empty() {
             "access_token"
@@ -404,7 +424,9 @@ impl TemplateShared {
         };
         let token = json_string(payload, path);
         if token.is_empty() {
-            return Err(format!("the token response has no token at {path}"));
+            return Err(AuthError::Permanent(format!(
+                "the token response has no token at {path}"
+            )));
         }
         let mut lifetime = 3600;
         if !self.template.auth.expiry_path.is_empty() {
@@ -413,12 +435,42 @@ impl TemplateShared {
                 lifetime = n;
             }
         }
+        lifetime = lifetime.min(365 * 24 * 60 * 60);
         if lifetime > 60 {
             lifetime -= 60;
         }
-        let token = Zeroizing::new(token);
-        *self.token.lock().unwrap() = Some((token.clone(), token_expiry(Instant::now(), lifetime)));
-        Ok(token)
+        Ok((Zeroizing::new(token), lifetime))
+    }
+
+    /// `accessToken`: cached token, or one shared in-flight request (`tokenFlight`).
+    async fn access_token(&self) -> Result<Zeroizing<String>, AuthError> {
+        if let Some((token, expiry)) = self.token.lock().unwrap().as_ref() {
+            if !token.is_empty() && Instant::now() < *expiry {
+                return Ok(token.clone());
+            }
+        }
+        let existing = self.token_flight.lock().await.as_ref().cloned();
+        if let Some(mut rx) = existing {
+            return wait_token(&mut rx).await;
+        }
+        let (tx, rx) = watch::channel(None);
+        {
+            let mut flight = self.token_flight.lock().await;
+            if let Some(mut existing) = flight.as_ref().cloned() {
+                drop(flight);
+                return wait_token(&mut existing).await;
+            }
+            *flight = Some(rx.clone());
+        }
+        let result = self.fetch_access_token().await;
+        let shared = result.as_ref().map(|(token, _)| token.to_string());
+        if let Ok((token, lifetime)) = &result {
+            *self.token.lock().unwrap() =
+                Some((token.clone(), token_expiry(Instant::now(), *lifetime)));
+        }
+        *self.token_flight.lock().await = None;
+        let _ = tx.send(Some(shared.map_err(Clone::clone)));
+        result.map(|(token, _)| token)
     }
 
     fn invalidate_token(&self) {
@@ -429,7 +481,7 @@ impl TemplateShared {
     async fn auth_headers(
         &self,
         vars: &mut Vec<(String, Zeroizing<String>)>,
-    ) -> Result<Vec<(String, String)>, String> {
+    ) -> Result<Vec<(String, String)>, AuthError> {
         match self.template.auth.kind.as_str() {
             "" | "none" => Ok(Vec::new()),
             kind @ ("static" | "oauth2") => {
@@ -458,7 +510,9 @@ impl TemplateShared {
                     ),
                 )])
             }
-            other => Err(format!("unsupported auth type: {other}")),
+            other => Err(AuthError::Permanent(format!(
+                "unsupported auth type: {other}"
+            ))),
         }
     }
 }
@@ -528,8 +582,11 @@ impl TemplateStorage {
             } else {
                 match self.shared.auth_headers(&mut vars).await {
                     Ok(headers) => headers,
-                    Err(error) => {
-                        last = Some(error);
+                    Err(AuthError::Permanent(message)) => {
+                        return Err(StorageError::Permanent(message));
+                    }
+                    Err(AuthError::Message(message)) => {
+                        last = Some(message);
                         continue;
                     }
                 }
@@ -574,7 +631,7 @@ impl TemplateStorage {
                 64 << 10
             };
             if answer.body.len() > cap {
-                return Err(StorageError::Failed(format!(
+                return Err(StorageError::Permanent(format!(
                     "adapter response exceeds the {cap} byte cap"
                 )));
             }

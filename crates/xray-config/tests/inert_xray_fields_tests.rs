@@ -293,17 +293,14 @@ fn removed_socket_and_mkcp_knobs_are_ignored_with_warnings() {
 }
 
 #[test]
-fn unknown_keys_next_to_the_inert_ones_still_fail() {
+fn unknown_keys_next_to_the_inert_ones_are_ignored() {
     let raw = json!({
         "stats": {},
         "statistics": {},
         "outbounds": [{"tag": "direct", "protocol": "freedom"}]
     });
-    assert_eq!(error_paths(&raw), ["$.statistics"]);
+    assert!(parse_xray_json_legacy(&raw.to_string()).is_ok());
 
     let raw = tls_profile(json!({"serverName": "proxy.example", "masterKeyLog": "keys.log"}));
-    assert_eq!(
-        error_paths(&raw),
-        ["$.outbounds[0].streamSettings.tlsSettings.masterKeyLog"]
-    );
+    assert!(parse_xray_json_legacy(&raw.to_string()).is_ok());
 }

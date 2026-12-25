@@ -85,6 +85,12 @@ pub struct Config {
     /// Released stream capacity that triggers a WINDOW_UPDATE, or `None` to
     /// wait for half of the remaining window.
     pub local_stream_window_update_threshold: Option<WindowSize>,
+
+    /// Chromium's `refundOnArrival`: return connection credit as DATA
+    /// arrives, holding the WINDOW_UPDATE until `local_connection_window_hold`
+    /// is exceeded.
+    pub local_refund_on_arrival: bool,
+    pub local_connection_window_hold: Option<WindowSize>,
 }
 
 trait DebugStructExt<'a, 'b> {

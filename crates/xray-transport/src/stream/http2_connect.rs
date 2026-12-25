@@ -23,7 +23,7 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::xhttp::{
-    connect_h2_with_window, H2Client, H2Error, H2ReceiveWindow, H2ResponseBody, H2Upload,
+    connect_h2_with_go_defaults, H2Client, H2Error, H2ReceiveWindow, H2ResponseBody, H2Upload,
 };
 use crate::{memory_class, BoxedTransportStream, ParallelRead, ParallelWrite, TransportStream};
 
@@ -84,9 +84,10 @@ pub struct Http2ConnectClient {
 impl Http2ConnectClient {
     /// Starts HTTP/2 on a TLS session to the proxy that negotiated `h2`.
     pub async fn handshake(io: BoxedTransportStream) -> Result<Self, Http2ConnectError> {
-        let client = connect_h2_with_window(io, None, H2ReceiveWindow::for_host(memory_class()))
-            .await
-            .map_err(|error| Http2ConnectError::Protocol(error.to_string()))?;
+        let client =
+            connect_h2_with_go_defaults(io, None, H2ReceiveWindow::for_host(memory_class()))
+                .await
+                .map_err(|error| Http2ConnectError::Protocol(error.to_string()))?;
         Ok(Self {
             client,
             tunnels: Arc::default(),

@@ -1,16 +1,24 @@
 //! The startup padding of Xray-core's xmc mask: turns that copy the
 //! lengths and write boundaries of a Minecraft 26.1.2 login, with broad
-//! random timing. Each side writes its turns as records, a varint length
-//! and zeros, and reads the other side's, checking only the length.
-use super::proto::{invalid, varint, Conn};
+//! random timing. Each turn travels as valid configuration-state custom
+//! payload frames on the padding channel; only the wire sizes are padded.
+use super::{
+    proto::{invalid, string, varint_size, Conn},
+    XmcPadding,
+};
 use rand::Rng;
 use std::{io, ops::RangeInclusive, time::Duration};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-/// `paddingBufferLength`: the default write chunk and the read buffer.
+/// `paddingBufferLength`: the default write chunk.
 const DEFAULT_CHUNK: usize = 16 * 1024;
 const MAX_CHUNK: usize = 48 * 1024;
 const MAX_TURN: usize = 8 * 1024 * 1024;
+/// The bounds configured padding is held to.
+const MAX_PADDING_TURNS: usize = 256;
+const MAX_PADDING_TOTAL_LENGTH: usize = 64 * 1024 * 1024;
+const MAX_PADDING_SCHEDULE_DELAY_MS: u64 = 110 * 1000;
+const MAX_PADDING_FRAME_DATA: usize = 32767;
 
 type Delay = RangeInclusive<Duration>;
 
@@ -37,6 +45,8 @@ pub(crate) struct Turn {
     pub(crate) write_chunk: Option<RangeInclusive<usize>>,
     /// The narrower range this side sends within.
     pub(crate) send: Option<RangeInclusive<usize>>,
+    /// The inter-turn pause a configured schedule puts before this turn.
+    pub(crate) delay: Option<Delay>,
 }
 
 fn chunks(chunks: &[usize]) -> Variant {
@@ -67,6 +77,7 @@ fn variants(client_sends: bool, variants: Vec<Variant>, start: Option<Delay>) ->
         chunk_delay: None,
         write_chunk: None,
         send: None,
+        delay: None,
     }
 }
 
@@ -88,6 +99,7 @@ fn client_play(min: usize, max: usize) -> Turn {
         chunk_delay: None,
         write_chunk: Some(1024..=1024),
         send: None,
+        delay: None,
     }
 }
 
@@ -101,6 +113,7 @@ fn server_play(min: usize, max: usize) -> Turn {
         chunk_delay: Some(ms(1, 4)),
         write_chunk: Some(32 * 1024..=MAX_CHUNK),
         send: None,
+        delay: None,
     }
 }
 
@@ -291,8 +304,88 @@ async fn pause(delay: &Option<Delay>) {
 /// before each.
 pub(crate) type Plan = (usize, Vec<usize>, Vec<Option<Delay>>);
 
+/// The custom payload framing of one padding channel. Frame padding carries
+/// the startup padding in ordinary Minecraft custom payload packets, so the
+/// channel name decides the frame overhead and the exact frame sizes.
+#[derive(Clone, Debug)]
+pub(crate) struct Framing<'a> {
+    channel: &'a str,
+}
+
+impl<'a> Framing<'a> {
+    pub(crate) fn new(channel: &'a str) -> Self {
+        Self { channel }
+    }
+
+    fn overhead(&self) -> usize {
+        3 + self.channel.len()
+    }
+
+    fn max_frame_length(&self) -> usize {
+        self.frame_length(MAX_PADDING_FRAME_DATA)
+    }
+
+    fn frame_length(&self, data_length: usize) -> usize {
+        let body = 2 + self.channel.len() + data_length;
+        varint_size(body as i32) + body
+    }
+
+    fn frame_data_length(&self, frame_length: usize) -> Option<usize> {
+        for overhead in self.overhead()..=self.overhead() + 2 {
+            let Some(data_length) = frame_length.checked_sub(overhead) else {
+                continue;
+            };
+            if data_length <= MAX_PADDING_FRAME_DATA
+                && self.frame_length(data_length) == frame_length
+            {
+                return Some(data_length);
+            }
+        }
+        None
+    }
+
+    /// `plan` splits a byte count into reachable frame wire sizes summing to
+    /// it where possible; lengths below the smallest frame round up to it.
+    pub(crate) fn plan(&self, length: usize) -> io::Result<Vec<usize>> {
+        if length == 0 {
+            return Ok(Vec::new());
+        }
+        let overhead = self.overhead();
+        if length < overhead {
+            return Ok(vec![overhead]);
+        }
+        let max_frame = self.max_frame_length();
+        let mut frame_lengths = Vec::with_capacity(length / DEFAULT_CHUNK + 1);
+        let mut remaining = length;
+        while remaining > 0 {
+            let mut candidate = remaining.min(max_frame);
+            let mut picked = 0;
+            while candidate >= overhead {
+                if self.frame_data_length(candidate).is_none() {
+                    candidate -= 1;
+                    continue;
+                }
+                let rest = remaining - candidate;
+                if rest > 0 && rest < overhead {
+                    candidate -= 1;
+                    continue;
+                }
+                picked = candidate;
+                break;
+            }
+            if picked == 0 {
+                return Err(invalid(format!("cannot frame {length} padding bytes")));
+            }
+            frame_lengths.push(picked);
+            remaining -= picked;
+        }
+        Ok(frame_lengths)
+    }
+}
+
 impl Turn {
     /// `paddingTurnAcceptsLength`.
+    #[allow(dead_code)]
     pub(crate) fn accepts(&self, total: usize) -> bool {
         match &self.length {
             Some(range) => range.contains(&total),
@@ -304,7 +397,9 @@ impl Turn {
     }
 
     /// `selectPaddingVariant` and the chunking of `writePaddingTurn`, after
-    /// `prefix` bytes another packet already took from the turn.
+    /// `prefix` bytes another packet already took from the turn. The returned
+    /// length is the bytes left for this turn's frames, not counting the
+    /// prefix.
     pub(crate) fn plan(&self, prefix: usize) -> io::Result<Plan> {
         if self.variants.is_empty() {
             let range = self
@@ -350,87 +445,143 @@ impl Turn {
         ))
     }
 
+    /// Writes one local turn as custom payload frames on `channel`.
     async fn write<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         conn: &mut Conn<S>,
         prefix: usize,
+        channel: &str,
+        packet_id: i32,
     ) -> io::Result<()> {
         pause(&self.start_delay).await;
-        let (record, chunks, delays) = self.plan(prefix)?;
-        let mut header = Vec::new();
-        varint(&mut header, record as i32);
-        if chunks[0] < header.len() {
-            return Err(invalid(format!(
-                "first padding chunk {} is shorter than header {}",
-                chunks[0],
-                header.len()
-            )));
+        let (payload_len, chunks, delays) = self.plan(prefix)?;
+        if chunks.is_empty() {
+            return Err(invalid("padding turn without chunks"));
         }
-        if let Some(chunk) = chunks
-            .iter()
-            .find(|chunk| **chunk == 0 || **chunk > MAX_CHUNK)
-        {
-            return Err(invalid(format!("invalid padding chunk length: {chunk}")));
-        }
-        let mut buffer = vec![0u8; chunks.iter().copied().max().unwrap_or(0)];
-        buffer[..header.len()].copy_from_slice(&header);
-        for (i, (chunk, delay)) in chunks.iter().zip(&delays).enumerate() {
+        debug_assert_eq!(chunks.iter().sum::<usize>(), payload_len);
+        let framing = Framing::new(channel);
+        for (chunk, delay) in chunks.iter().zip(&delays) {
             pause(delay).await;
-            conn.write_all(&buffer[..*chunk]).await?;
-            if i == 0 {
-                buffer[..header.len()].fill(0);
+            for frame_length in framing.plan(*chunk)? {
+                let data_length = framing
+                    .frame_data_length(frame_length)
+                    .ok_or_else(|| invalid(format!("cannot frame {frame_length} padding bytes")))?;
+                let mut data = Vec::with_capacity(1 + channel.len() + data_length);
+                string(&mut data, channel);
+                data.resize(data.len() + data_length, 0);
+                conn.write_packet(packet_id, &data).await?;
             }
-        }
-        Ok(())
-    }
-
-    async fn read<S: AsyncRead + AsyncWrite + Unpin>(
-        &self,
-        conn: &mut Conn<S>,
-        prefix: usize,
-    ) -> io::Result<()> {
-        let (record, header) = conn.read_varint().await?;
-        let record = usize::try_from(record)
-            .ok()
-            .filter(|record| *record >= header && *record <= MAX_TURN)
-            .ok_or_else(|| invalid(format!("invalid padding record length: {record}")))?;
-        if !self.accepts(prefix + record) {
-            return Err(invalid(format!(
-                "padding turn length {} is not allowed",
-                prefix + record
-            )));
-        }
-        let mut remaining = record - header;
-        let mut buffer = vec![0u8; DEFAULT_CHUNK];
-        while remaining > 0 {
-            let chunk = remaining.min(buffer.len());
-            conn.read_exact(&mut buffer[..chunk]).await?;
-            remaining -= chunk;
         }
         Ok(())
     }
 }
 
-/// `runPaddingSchedule`: the Login Acknowledged packet of `prefix` bytes
-/// opens the first turn.
+/// `paddingScheduleFromConfig` builds the complete schedule from configured
+/// turns, bounded at build time so one handshake cannot ask for unbounded
+/// padding.
+pub(crate) fn configured_schedule(paddings: &[XmcPadding]) -> io::Result<Vec<Turn>> {
+    if paddings.len() > MAX_PADDING_TURNS {
+        return Err(invalid(format!(
+            "too many padding turns: {} (at most {MAX_PADDING_TURNS})",
+            paddings.len()
+        )));
+    }
+    let mut total_length = 0usize;
+    let mut total_delay = 0u64;
+    let mut schedule = Vec::with_capacity(paddings.len());
+    for (i, padding) in paddings.iter().enumerate() {
+        if padding.length_min < 1 || padding.length_max < padding.length_min {
+            return Err(invalid(format!("invalid padding length range at turn {i}")));
+        }
+        if padding.length_max > MAX_TURN {
+            return Err(invalid(format!(
+                "padding turn {i} is too long: {}",
+                padding.length_max
+            )));
+        }
+        if padding.delay_min > padding.delay_max {
+            return Err(invalid(format!("invalid padding delay range at turn {i}")));
+        }
+        let delay_max_ms = padding.delay_max.as_millis() as u64;
+        total_length = total_length
+            .checked_add(padding.length_max)
+            .ok_or_else(|| invalid("padding turns are too long in total"))?;
+        if total_length > MAX_PADDING_TOTAL_LENGTH {
+            return Err(invalid(format!(
+                "padding turns are longer than {MAX_PADDING_TOTAL_LENGTH} bytes in total"
+            )));
+        }
+        total_delay = total_delay
+            .checked_add(delay_max_ms)
+            .ok_or_else(|| invalid("padding pauses are too long in total"))?;
+        if total_delay > MAX_PADDING_SCHEDULE_DELAY_MS {
+            return Err(invalid(format!(
+                "padding pauses are longer than {MAX_PADDING_SCHEDULE_DELAY_MS} ms in total"
+            )));
+        }
+        schedule.push(Turn {
+            client_sends: padding.client_sends,
+            length: Some(padding.length_min..=padding.length_max),
+            variants: Vec::new(),
+            start_delay: None,
+            chunk_delay: None,
+            write_chunk: None,
+            send: None,
+            delay: Some(padding.delay_min..=padding.delay_max),
+        });
+    }
+    if !schedule.is_empty() && !schedule[0].client_sends {
+        return Err(invalid(
+            "first prefixed padding turn is not client-to-server",
+        ));
+    }
+    Ok(schedule)
+}
+
+/// `runPaddingSchedule`: writes this side's turns and applies the configured
+/// pauses. Peer padding is drained lazily by the stream, filtering frames on
+/// the padding channel.
 pub(crate) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     conn: &mut Conn<S>,
     schedule: &[Turn],
     client: bool,
     prefix: usize,
+    padding_channel: &str,
+    packet_id: i32,
 ) -> io::Result<()> {
+    let first_prefix = if schedule.is_empty() {
+        return Ok(());
+    } else {
+        prefix
+    };
+    if first_prefix > 0 && !schedule[0].client_sends {
+        return Err(invalid(
+            "first prefixed padding turn is not client-to-server",
+        ));
+    }
     for (i, turn) in schedule.iter().enumerate() {
-        let prefix = if i == 0 { prefix } else { 0 };
+        let prefix = if i == 0 { first_prefix } else { 0 };
         let sends = turn.client_sends == client;
-        let result = if sends {
-            turn.write(conn, prefix).await
-        } else {
-            turn.read(conn, prefix).await
-        };
-        result.map_err(|error| {
-            let side = if sends { "write" } else { "read" };
-            io::Error::new(error.kind(), format!("{side} padding turn {i}: {error}"))
-        })?;
+        if !sends {
+            if let Some(delay) = &turn.delay {
+                let minimum = *delay.start();
+                if !minimum.is_zero() {
+                    tokio::time::sleep(minimum).await;
+                }
+            }
+            continue;
+        }
+        if let Some(delay) = &turn.delay {
+            let delay = pick(delay);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+        turn.write(conn, prefix, padding_channel, packet_id)
+            .await
+            .map_err(|error| {
+                io::Error::new(error.kind(), format!("write padding turn {i}: {error}"))
+            })?;
     }
     Ok(())
 }

@@ -14,19 +14,27 @@ struct Payload {
     level: u32,
 }
 impl VmessOutbound {
+    #[allow(dead_code)]
     pub(super) fn new(config: &OutboundConfig) -> Result<Self, CoreError> {
+        Self::new_with_network_changes(config, None)
+    }
+    pub(super) fn new_with_network_changes(
+        config: &OutboundConfig,
+        network_changes: Option<&crate::NetworkChanges>,
+    ) -> Result<Self, CoreError> {
         let OutboundSettings::Vmess(settings) = &config.settings else {
             return Err(CoreError::NoSupportedOutbound);
         };
         if matches!(&config.stream.security, StreamSecurity::Tls(tls) if tls.allow_insecure) {
             return Err(CoreError::UnsupportedOutboundSecurity);
         }
-        let carrier = StreamCarrier::new(
+        let carrier = StreamCarrier::new_with_network_changes(
             &config.stream,
             &settings.server,
             settings.port,
             false,
             carrier::VLESS_PATHS,
+            network_changes,
         )?;
         Account::validate_target(&carrier.server)
             .map_err(|_| CoreError::UnsupportedOutboundServerAddress)?;

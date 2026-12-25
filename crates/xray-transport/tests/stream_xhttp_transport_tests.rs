@@ -22,8 +22,10 @@ use xray_transport::stream::xhttp_composer_test_only::{
     NormalizedRange, XhttpConfig, XhttpConfigInput, XhttpEndpoint, XhttpMetadataPlacement,
     XhttpModeSelection, XhttpRange, XhttpScheme, XhttpUplinkDataPlacement,
 };
+use xray_transport::stream::xhttp_h3_test_only::H3Error;
 use xray_transport::stream::xhttp_transport_test_only::{
-    XhttpClock, XhttpDial, XhttpHttpVersion, XhttpTransport, XhttpXmuxPolicy,
+    XhttpClock, XhttpDial, XhttpH3Dial, XhttpH3DialFuture, XhttpHttpVersion, XhttpTransport,
+    XhttpXmuxPolicy,
 };
 use xray_transport::stream::HeaderMap;
 use xray_transport::{BoxedTransportStream, TransportError, TransportStream};
@@ -3068,4 +3070,181 @@ async fn h2_packet_up_header_placement_ends_the_post_on_its_headers_frame() {
         .await
         .expect("stream shutdown failed after delayed header-placement response")
         .unwrap();
+}
+
+fn transport_with_h2_params(
+    mode: XhttpModeSelection,
+    version: XhttpHttpVersion,
+    xmux: XhttpXmuxPolicy,
+    max_post: i32,
+    h2_params: Option<&str>,
+) -> XhttpTransport {
+    let mut input = XhttpConfigInput {
+        h2_params: h2_params.map(ToOwned::to_owned),
+        mode,
+        path: "/api".to_owned(),
+        x_padding_bytes: XhttpRange::exact(1),
+        sc_max_each_post_bytes: XhttpRange::exact(max_post),
+        sc_min_posts_interval_ms: XhttpRange::exact(1),
+        sc_max_buffered_posts: 4,
+        ..XhttpConfigInput::default()
+    };
+    input.is_reality = mode == XhttpModeSelection::StreamOne;
+    let mut config = XhttpConfig::normalize(input).unwrap();
+    config.min_posts_interval_ms = NormalizedRange::exact(0);
+    let endpoint = XhttpEndpoint::new(XhttpScheme::Http, "example.com").unwrap();
+    XhttpTransport::new(config, endpoint, version, xmux)
+        .unwrap()
+        .with_rng(Box::new(StepRng::new(0x0102_0304_0506_0708, 1)))
+        .unwrap()
+}
+
+async fn read_preface_settings_and_update(
+    reader: &mut DuplexStream,
+) -> (Vec<(u16, u32)>, Option<u32>) {
+    let mut preface = [0u8; 24];
+    reader.read_exact(&mut preface).await.unwrap();
+    assert_eq!(&preface, H2_PREFACE);
+    let mut settings = None;
+    let mut increment = None;
+    while settings.is_none() || increment.is_none() {
+        let mut header = [0u8; 9];
+        reader.read_exact(&mut header).await.unwrap();
+        let len =
+            usize::from(header[0]) << 16 | usize::from(header[1]) << 8 | usize::from(header[2]);
+        let mut payload = vec![0u8; len];
+        reader.read_exact(&mut payload).await.unwrap();
+        match header[3] {
+            H2_SETTINGS_FRAME if header[4] & H2_ACK_FLAG == 0 => {
+                settings = Some(
+                    payload
+                        .chunks_exact(6)
+                        .map(|setting| {
+                            (
+                                u16::from_be_bytes([setting[0], setting[1]]),
+                                u32::from_be_bytes([
+                                    setting[2], setting[3], setting[4], setting[5],
+                                ]),
+                            )
+                        })
+                        .collect(),
+                );
+            }
+            0x8 if header[5..9] == [0, 0, 0, 0] && len == 4 => {
+                increment = Some(u32::from_be_bytes([
+                    payload[0], payload[1], payload[2], payload[3],
+                ]));
+            }
+            _ => {}
+        }
+    }
+    (settings.unwrap(), increment)
+}
+
+#[tokio::test]
+async fn h2_params_chromium_defaults_and_overrides_reach_wire_settings() {
+    for (params, expected_settings, expected_connection) in [
+        (
+            None,
+            vec![(1, 64 << 10), (2, 0), (4, 6 << 20), (6, 256 << 10)],
+            15 << 20,
+        ),
+        (
+            Some(
+                r#"{
+                    "MaxDecoderHeaderTableSize": 4096,
+                    "MaxEncoderHeaderTableSize": 8192,
+                    "MaxReadFrameSize": 32768,
+                    "MaxReceiveBufferPerStream": 1048576,
+                    "MaxReceiveBufferPerConnection": 2097152
+                }"#,
+            ),
+            vec![(1, 4096), (2, 0), (4, 1 << 20), (5, 32768), (6, 256 << 10)],
+            2 << 20,
+        ),
+    ] {
+        let (client_io, mut server_io) = tokio::io::duplex(1024 * 1024);
+        let transport = transport_with_h2_params(
+            XhttpModeSelection::StreamOne,
+            XhttpHttpVersion::Http2,
+            unlimited_xmux(),
+            1024,
+            params,
+        );
+        let task = tokio::spawn(async move {
+            let _ = transport
+                .open_stream_with_dial(queued_dial([client_io]))
+                .await;
+        });
+        let (settings, increment) =
+            timeout(DEADLINE, read_preface_settings_and_update(&mut server_io))
+                .await
+                .expect("opening H2 frames within deadline");
+        assert_eq!(settings, expected_settings);
+        assert_eq!(increment, Some(expected_connection - 65_535));
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn invalid_h2_params_fail_at_h2_dial_and_are_ignored_by_h1_and_h3() {
+    let invalid = r#"{"MaxReadFrameSize": "not an int"}"#;
+    for invalid_h2 in [invalid, r#"{"CountError":false,"CountError":null}"#] {
+        let dials = Arc::new(AtomicUsize::new(0));
+        let h2 = transport_with_h2_params(
+            XhttpModeSelection::StreamOne,
+            XhttpHttpVersion::Http2,
+            unlimited_xmux(),
+            1024,
+            Some(invalid_h2),
+        );
+        let Err(error) = h2
+            .open_stream_with_dial(counted_queued_dial([], Arc::clone(&dials)))
+            .await
+        else {
+            panic!("invalid h2 params {invalid_h2} must fail the H2 dial");
+        };
+        assert!(
+            error.to_string().contains("failed to parse HTTP2Config"),
+            "{invalid_h2}: {error}"
+        );
+        assert_eq!(dials.load(Ordering::Acquire), 0);
+    }
+
+    let dials = Arc::new(AtomicUsize::new(0));
+    let h1 = transport_with_h2_params(
+        XhttpModeSelection::StreamOne,
+        XhttpHttpVersion::Http1,
+        unlimited_xmux(),
+        1024,
+        Some(invalid),
+    );
+    let Err(error) = h1
+        .open_stream_with_dial(counted_queued_dial([], Arc::clone(&dials)))
+        .await
+    else {
+        panic!("empty H1 dial queue must fail the dial");
+    };
+    assert!(!error.to_string().contains("HTTP2Config"), "{error}");
+    assert_eq!(dials.load(Ordering::Acquire), 1);
+
+    let h3_dials = Arc::new(AtomicUsize::new(0));
+    let h3 = transport_with_h2_params(
+        XhttpModeSelection::StreamOne,
+        XhttpHttpVersion::Http3,
+        unlimited_xmux(),
+        1024,
+        Some(invalid),
+    );
+    let counted = Arc::clone(&h3_dials);
+    let h3_dial: XhttpH3Dial = Arc::new(move || {
+        counted.fetch_add(1, Ordering::AcqRel);
+        let future: XhttpH3DialFuture = Box::pin(async { Err(H3Error::NoResolvedCandidate) });
+        future
+    });
+    let Err(error) = h3.open_stream_with_h3_dial(h3_dial).await else {
+        panic!("failing H3 dial must fail");
+    };
+    assert!(!error.to_string().contains("HTTP2Config"), "{error}");
+    assert_eq!(h3_dials.load(Ordering::Acquire), 1);
 }

@@ -314,8 +314,8 @@
      }
     }
    },
-   "ours": "error",
-   "why": "unknown fields are refused",
+   "ours": "ok",
+   "why": "unknown fields are ignored, as Go does",
    "xray": "ok"
   },
   {
@@ -1761,8 +1761,8 @@
      }
     }
    },
-   "ours": "error",
-   "why": "unknown fields are refused",
+   "ours": "ok",
+   "why": "unknown fields are ignored, as Go does",
    "xray": "ok"
   },
   {

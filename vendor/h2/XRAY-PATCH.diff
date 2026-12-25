@@ -1,6 +1,6 @@
 --- a/src/client.rs
 +++ b/src/client.rs
-@@ -348,6 +348,23 @@
+@@ -348,6 +348,27 @@
      ///
      /// When this gets exhausted, we issue a GOAWAY with `ENHANCE_YOUR_CALM`.
      data_frame_budget: proto::DataFrameBudget,
@@ -21,10 +21,14 @@
 +
 +    /// xray-rust: request pseudo-headers in the order of Go's client.
 +    go_request_pseudo_order: bool,
++
++    /// xray-rust: Chromium's `refundOnArrival` connection credit.
++    refund_on_arrival: bool,
++    connection_window_hold: Option<u32>,
  }
  
  #[derive(Debug)]
-@@ -375,6 +392,14 @@
+@@ -375,6 +396,14 @@
          Poll::Ready(Ok(()))
      }
  
@@ -39,7 +43,7 @@
      /// Consumes `self`, returning a future that returns `self` back once it is
      /// ready to send a request.
      ///
-@@ -669,6 +694,11 @@
+@@ -669,6 +698,13 @@
              stream_id: 1.into(),
              local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
              data_frame_budget: proto::DataFrameBudget::Auto,
@@ -48,10 +52,27 @@
 +            authority_after_method: false,
 +            go_hpack_choices: false,
 +            go_request_pseudo_order: false,
++            refund_on_arrival: false,
++            connection_window_hold: None,
          }
      }
  
-@@ -1175,6 +1205,53 @@
+@@ -1152,6 +1188,14 @@
+         self
+     }
+ 
++    /// xray-rust: Chromium `refundOnArrival` connection flow control with
++    /// `hold` bytes (`window/2 - window/64`).
++    pub fn refund_on_arrival(&mut self, hold: u32) -> &mut Self {
++        self.refund_on_arrival = true;
++        self.connection_window_hold = Some(hold);
++        self
++    }
++
+     /// Sets a connection-level budget for limiting memory overhead from
+     /// received small DATA frames.
+     ///
+@@ -1175,6 +1219,53 @@
          self
      }
  
@@ -105,7 +126,7 @@
      /// Sets the first stream ID to something other than 1.
      #[cfg(feature = "unstable")]
      pub fn initial_stream_id(&mut self, stream_id: u32) -> &mut Self {
-@@ -1349,6 +1426,13 @@
+@@ -1349,6 +1440,13 @@
              codec.set_max_recv_header_list_size(max as usize);
          }
  
@@ -119,11 +140,13 @@
          // Send initial settings frame
          codec
              .buffer(builder.settings.clone().into())
-@@ -1366,6 +1450,7 @@
+@@ -1366,6 +1464,9 @@
                  local_error_reset_streams_max: builder.local_max_error_reset_streams,
                  settings: builder.settings,
                  data_frame_budget: builder.data_frame_budget,
 +                stream_window_update_threshold: builder.stream_window_update_threshold,
++                local_refund_on_arrival: builder.refund_on_arrival,
++                local_connection_window_hold: builder.connection_window_hold,
              },
          );
          let send_request = SendRequest {
@@ -239,13 +262,10 @@
              fields: self.fields.into_iter(),
          };
  
-@@ -1103,6 +1130,63 @@
-     fn huff_decode(src: &[u8]) -> BytesMut {
-         let mut buf = BytesMut::new();
-         huffman::decode(src, &mut buf).unwrap()
-+    }
-+
-+    #[test]
+@@ -1106,6 +1133,63 @@
+     }
+ 
+     #[test]
 +    fn authority_first_follows_method() {
 +        let pseudo_names = |authority_first: bool| {
 +            let mut encoder = Encoder::default();
@@ -300,9 +320,12 @@
 +            })
 +            .unwrap();
 +        assert_eq!(names, [":authority", ":method", ":path", ":scheme"]);
-     }
- 
-     #[test]
++    }
++
++    #[test]
+     fn test_connect_request_pseudo_headers_omits_path_and_scheme() {
+         // CONNECT requests MUST NOT include :scheme & :path pseudo-header fields
+         // See: https://datatracker.ietf.org/doc/html/rfc9113#section-8.5
 --- a/src/hpack/encoder.rs
 +++ b/src/hpack/encoder.rs
 @@ -18,6 +18,16 @@
@@ -514,12 +537,10 @@
          if encode_int_one_byte(huff_len, 7) {
              // Write the string head
              dst[idx] = 0x80 | huff_len as u8;
-@@ -749,6 +835,87 @@
-     #[ignore]
-     fn test_evicted_overflow() {
+@@ -751,6 +837,87 @@
          // Not sure what the best way to do this is.
-+    }
-+
+     }
+ 
 +    #[test]
 +    fn a_zero_table_limit_announces_itself_and_indexes_nothing() {
 +        let mut encoder = Encoder::default();
@@ -599,9 +620,11 @@
 +        let mut upstream = Encoder::default();
 +        let path = encode(&mut upstream, vec![Header::Path(BytesStr::from_static("/v1/object"))]);
 +        assert_eq!(0x04, path[0]);
-     }
- 
++    }
++
      fn encode(e: &mut Encoder, hdrs: Vec<Header<Option<HeaderName>>>) -> BytesMut {
+         let mut dst = BytesMut::with_capacity(1024);
+         e.encode(hdrs, &mut dst);
 --- a/src/hpack/table.rs
 +++ b/src/hpack/table.rs
 @@ -18,6 +18,9 @@
@@ -678,35 +701,41 @@
  pub use crate::error::{Error, Reason};
 --- a/src/proto/connection.rs
 +++ b/src/proto/connection.rs
-@@ -87,6 +87,7 @@
+@@ -87,6 +87,9 @@
      pub local_error_reset_streams_max: Option<usize>,
      pub settings: frame::Settings,
      pub data_frame_budget: DataFrameBudget,
 +    pub stream_window_update_threshold: Option<WindowSize>,
++    pub local_refund_on_arrival: bool,
++    pub local_connection_window_hold: Option<WindowSize>,
  }
  
  #[derive(Clone, Copy, Debug)]
-@@ -152,6 +153,7 @@
+@@ -152,6 +155,9 @@
                      .map(|max| max as usize),
                  local_max_error_reset_streams: config.local_error_reset_streams_max,
                  data_frame_budget: config.data_frame_budget,
 +                local_stream_window_update_threshold: config.stream_window_update_threshold,
++                local_refund_on_arrival: config.local_refund_on_arrival,
++                local_connection_window_hold: config.local_connection_window_hold,
              }
          }
          let streams = Streams::new(streams_config(&config));
 --- a/src/proto/streams/counts.rs
 +++ b/src/proto/streams/counts.rs
-@@ -390,6 +390,7 @@
+@@ -390,6 +390,9 @@
              remote_max_initiated: None,
              local_max_error_reset_streams: None,
              data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
 +            local_stream_window_update_threshold: None,
++            local_refund_on_arrival: false,
++            local_connection_window_hold: None,
          }
      }
  
 --- a/src/proto/streams/flow_control.rs
 +++ b/src/proto/streams/flow_control.rs
-@@ -26,6 +26,45 @@
+@@ -26,6 +26,67 @@
      assert!(UNCLAIMED_DENOMINATOR > 0);
  }
  
@@ -749,17 +778,54 @@
 +    assert_eq!(flow.unclaimed_capacity_at(Some(4096)), Some(1000));
 +}
 +
++#[test]
++fn refund_on_arrival_hold_waits_until_unclaimed_exceeds_hold() {
++    let hold = (15 << 20) / 2 - (15 << 20) / 64;
++    let mut flow = FlowControl::new();
++    flow.inc_window(15 << 20).unwrap();
++    flow.assign_capacity(15 << 20).unwrap();
++
++    flow.send_data(4 << 20).unwrap();
++    flow.assign_capacity(4 << 20).unwrap();
++    assert_eq!(
++        flow.unclaimed_capacity_with_hold(None, Some(hold)),
++        None
++    );
++
++    flow.send_data(4 << 20).unwrap();
++    flow.assign_capacity(4 << 20).unwrap();
++    assert_eq!(
++        flow.unclaimed_capacity_with_hold(None, Some(hold)),
++        Some(8 << 20)
++    );
++}
++
  #[derive(Copy, Clone, Debug)]
  pub struct FlowControl {
      /// Window the peer knows about.
-@@ -101,6 +140,27 @@
-         let threshold = self.window_size.0 / UNCLAIMED_DENOMINATOR * UNCLAIMED_NUMERATOR;
- 
-         if unclaimed < threshold {
-+            None
-+        } else {
-+            Some(unclaimed as WindowSize)
+@@ -104,6 +165,45 @@
+             None
+         } else {
+             Some(unclaimed as WindowSize)
 +        }
++    }
++
++    /// Returns unclaimed capacity to release once it is greater than `hold`
++    /// (Chromium's `refundOnArrival`), or applies `min_update` / the default
++    /// half-window threshold when `hold` is none.
++    pub fn unclaimed_capacity_with_hold(
++        &self,
++        min_update: Option<WindowSize>,
++        hold: Option<WindowSize>,
++    ) -> Option<WindowSize> {
++        if let Some(hold) = hold {
++            if self.window_size >= self.available {
++                return None;
++            }
++            let unclaimed = self.available.0 - self.window_size.0;
++            return (unclaimed > hold as i32).then_some(unclaimed as WindowSize);
++        }
++        self.unclaimed_capacity_at(min_update)
 +    }
 +
 +    /// [`Self::unclaimed_capacity`], or with `min_update` set, Go's
@@ -777,12 +843,15 @@
 +
 +        let unclaimed = available.0 - self.window_size.0;
 +        if unclaimed < min_update as i32 && unclaimed < self.window_size.0 {
-             None
-         } else {
-             Some(unclaimed as WindowSize)
++            None
++        } else {
++            Some(unclaimed as WindowSize)
+         }
+     }
+ 
 --- a/src/proto/streams/mod.rs
 +++ b/src/proto/streams/mod.rs
-@@ -81,6 +81,10 @@
+@@ -81,6 +81,16 @@
  
      /// Connection-level budget policy for DATA framing overhead.
      pub(crate) data_frame_budget: DataFrameBudget,
@@ -790,31 +859,77 @@
 +    /// Released stream capacity that triggers a WINDOW_UPDATE, or `None` to
 +    /// wait for half of the remaining window.
 +    pub local_stream_window_update_threshold: Option<WindowSize>,
++
++    /// Chromium's `refundOnArrival`: return connection credit as DATA
++    /// arrives, holding the WINDOW_UPDATE until `local_connection_window_hold`
++    /// is exceeded.
++    pub local_refund_on_arrival: bool,
++    pub local_connection_window_hold: Option<WindowSize>,
  }
  
  trait DebugStructExt<'a, 'b> {
 --- a/src/proto/streams/recv.rs
 +++ b/src/proto/streams/recv.rs
-@@ -15,6 +15,10 @@
+@@ -15,6 +15,13 @@
      /// Initial window size of remote initiated streams
      init_window_sz: WindowSize,
  
 +    /// Released stream capacity that triggers a WINDOW_UPDATE, or `None` to
 +    /// wait for half of the remaining window.
 +    stream_window_update_threshold: Option<WindowSize>,
++    /// Chromium's `refundOnArrival` connection-credit behavior.
++    refund_on_arrival: bool,
++    connection_window_hold: Option<WindowSize>,
 +
      /// Connection level flow control governing received data
      flow: FlowControl,
  
-@@ -98,6 +102,7 @@
+@@ -98,6 +105,9 @@
  
          Recv {
              init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
 +            stream_window_update_threshold: config.local_stream_window_update_threshold,
++            refund_on_arrival: config.local_refund_on_arrival,
++            connection_window_hold: config.local_connection_window_hold,
              flow,
              in_flight_data: 0 as WindowSize,
              next_stream_id: Ok(next_stream_id.into()),
-@@ -484,7 +489,11 @@
+@@ -454,13 +464,22 @@
+         let _res = self.flow.assign_capacity(capacity);
+         debug_assert!(_res.is_ok());
+ 
+-        if self.flow.unclaimed_capacity().is_some() {
++        if self
++            .flow
++            .unclaimed_capacity_with_hold(None, self.connection_window_hold)
++            .is_some()
++        {
+             if let Some(task) = task.take() {
+                 task.wake();
+             }
+         }
+     }
+ 
++    fn connection_unclaimed(&self) -> Option<WindowSize> {
++        self.flow
++            .unclaimed_capacity_with_hold(None, self.connection_window_hold)
++    }
++
+     /// Releases capacity back to the connection & stream
+     pub fn release_capacity(
+         &mut self,
+@@ -474,7 +493,9 @@
+             return Err(UserError::ReleaseCapacityTooBig);
+         }
+ 
+-        self.release_connection_capacity(capacity, task);
++        if !self.refund_on_arrival {
++            self.release_connection_capacity(capacity, task);
++        }
+ 
+         // Decrement in-flight data
+         stream.in_flight_recv_data -= capacity;
+@@ -484,7 +505,11 @@
          let _res = stream.recv_flow.assign_capacity(capacity);
          debug_assert!(_res.is_ok());
  
@@ -827,7 +942,7 @@
              // Queue the stream for sending the WINDOW_UPDATE frame.
              self.pending_window_updates.push(stream);
  
-@@ -496,6 +505,47 @@
+@@ -496,6 +521,47 @@
          Ok(())
      }
  
@@ -875,7 +990,51 @@
      /// Release any unclaimed capacity for a closed stream.
      pub fn release_closed_capacity(
          &mut self,
-@@ -1159,6 +1209,7 @@
+@@ -512,7 +578,9 @@
+                 stream.in_flight_recv_data,
+             );
+ 
+-            self.release_connection_capacity(stream.in_flight_recv_data, task);
++            if !self.refund_on_arrival {
++                self.release_connection_capacity(stream.in_flight_recv_data, task);
++            }
+             stream.in_flight_recv_data = 0;
+         }
+ 
+@@ -562,7 +630,7 @@
+         // If changing the target capacity means we gained a bunch of capacity,
+         // enough that we went over the update threshold, then schedule sending
+         // a connection WINDOW_UPDATE.
+-        if self.flow.unclaimed_capacity().is_some() {
++        if self.connection_unclaimed().is_some() {
+             if let Some(task) = task.take() {
+                 task.wake();
+             }
+@@ -745,6 +813,11 @@
+ 
+         // Track the data as in-flight
+         stream.in_flight_recv_data += sz;
++        if self.refund_on_arrival {
++            // Chromium returns the full connection frame credit on arrival;
++            // reads below return only stream credit.
++            self.release_connection_capacity(sz, &mut None);
++        }
+ 
+         // Auto-release padding overhead (pad_len field + padding bytes),
+         // since the user only sees the data payload via `payload()`.
+@@ -1127,7 +1200,10 @@
+         T: AsyncWrite + Unpin,
+         B: Buf,
+     {
+-        if let Some(incr) = self.flow.unclaimed_capacity() {
++        if let Some(incr) = self
++            .flow
++            .unclaimed_capacity_with_hold(None, self.connection_window_hold)
++        {
+             let frame = frame::WindowUpdate::new(StreamId::zero(), incr);
+ 
+             // Ensure the codec has capacity
+@@ -1159,6 +1235,7 @@
          T: AsyncWrite + Unpin,
          B: Buf,
      {
@@ -883,7 +1042,7 @@
          loop {
              // Ensure the codec has capacity
              if !dst.has_send_capacity() {
-@@ -1186,7 +1237,7 @@
+@@ -1186,7 +1263,7 @@
                  }
  
                  // TODO: de-dup
@@ -892,19 +1051,20 @@
                      // Create the WINDOW_UPDATE frame
                      let frame = frame::WindowUpdate::new(stream.id, incr);
  
-@@ -1291,6 +1342,7 @@
+@@ -1291,6 +1368,9 @@
              remote_max_initiated: None,
              local_max_error_reset_streams: None,
              data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
 +            local_stream_window_update_threshold: None,
++            local_refund_on_arrival: false,
++            local_connection_window_hold: None,
          };
          let mut recv = Recv::new(peer::Dyn::Server, &config);
          let mut store = Store::new();
-@@ -1318,6 +1370,129 @@
-         assert!(stream.pending_recv.is_empty());
+@@ -1319,6 +1399,205 @@
          assert_eq!(stream.in_flight_recv_data, 0);
          assert_eq!(recv.in_flight_data, 0);
-+    }
+     }
 +
 +    use crate::proto::streams::store::Resolve;
 +
@@ -923,6 +1083,8 @@
 +            local_max_error_reset_streams: None,
 +            data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
 +            local_stream_window_update_threshold: Some(4096),
++            local_refund_on_arrival: false,
++            local_connection_window_hold: None,
 +        }
 +    }
 +
@@ -1027,9 +1189,84 @@
 +        // that no longer receive, so no update goes out.
 +        recv.grant_capacity(1 << 20, &mut stream, &mut None).unwrap();
 +        assert_eq!(stream.in_flight_recv_data, 0);
-     }
++    }
++
++    #[test]
++    fn refund_on_arrival_returns_connection_credit_once_without_reading() {
++        let mut cfg = config();
++        cfg.local_refund_on_arrival = true;
++        cfg.local_connection_window_hold = Some(1000);
++        let mut recv = Recv::new(peer::Dyn::Client, &cfg);
++        let mut store = Store::new();
++        let key = open_stream(&mut recv, &mut store);
++        let mut stream = store.resolve(key);
++        let available = recv.flow.available().as_size();
++        let window_size = recv.flow.window_size();
++
++        recv.recv_data(data(100), &mut stream).unwrap();
++        assert_eq!(stream.in_flight_recv_data, 100);
++        assert_eq!(recv.in_flight_data, 0, "connection refunded on arrival");
++        assert_eq!(recv.flow.available().as_size(), available);
++        assert_eq!(recv.flow.window_size(), window_size - 100);
++        assert_eq!(
++            recv.flow.unclaimed_capacity_with_hold(None, Some(1000)),
++            None
++        );
++
++        recv.release_capacity(100, &mut stream, &mut None).unwrap();
++        assert_eq!(stream.in_flight_recv_data, 0);
++        assert_eq!(recv.in_flight_data, 0);
++        assert_eq!(recv.flow.available().as_size(), available);
++        assert_eq!(
++            recv.flow.window_size(),
++            window_size - 100,
++            "reading must not refund the connection a second time"
++        );
++
++        // DATA beyond the hold queues a connection WINDOW_UPDATE without any
++        // read; reading it afterwards must not add the credit a second time.
++        recv.recv_data(data(1001), &mut stream).unwrap();
++        assert_eq!(stream.in_flight_recv_data, 1001);
++        assert_eq!(recv.in_flight_data, 0);
++        assert_eq!(recv.flow.available().as_size(), available);
++        assert_eq!(
++            recv.connection_unclaimed(),
++            Some(1101),
++            "DATA past the hold makes the connection update due"
++        );
++        recv.release_capacity(1001, &mut stream, &mut None).unwrap();
++        assert_eq!(stream.in_flight_recv_data, 0);
++        assert_eq!(recv.in_flight_data, 0);
++        assert_eq!(recv.flow.available().as_size(), available);
++        assert_eq!(recv.flow.window_size(), window_size - 1101);
++        assert_eq!(recv.connection_unclaimed(), Some(1101));
++    }
++
++    #[test]
++    fn without_refund_on_arrival_connection_credit_waits_for_the_reader() {
++        let mut cfg = config();
++        cfg.local_refund_on_arrival = false;
++        cfg.local_connection_window_hold = None;
++        let mut recv = Recv::new(peer::Dyn::Client, &cfg);
++        let mut store = Store::new();
++        let key = open_stream(&mut recv, &mut store);
++        let mut stream = store.resolve(key);
++        let available = recv.flow.available().as_size();
++
++        recv.recv_data(data(1001), &mut stream).unwrap();
++        assert_eq!(stream.in_flight_recv_data, 1001);
++        assert_eq!(recv.in_flight_data, 1001);
++        assert_eq!(recv.flow.available().as_size(), available - 1001);
++        assert_eq!(recv.connection_unclaimed(), None);
++
++        recv.release_capacity(1001, &mut stream, &mut None).unwrap();
++        assert_eq!(stream.in_flight_recv_data, 0);
++        assert_eq!(recv.in_flight_data, 0);
++        assert_eq!(recv.flow.available().as_size(), available);
++    }
  }
  
+ // ===== impl Open =====
 --- a/src/proto/streams/streams.rs
 +++ b/src/proto/streams/streams.rs
 @@ -103,6 +103,12 @@
@@ -1045,7 +1282,7 @@
  }
  
  /// Contains the buffer of frames to be written to the wire.
-@@ -246,15 +252,32 @@
+@@ -246,13 +252,30 @@
  
          me.counts.apply_remote_settings(frame, is_initial);
  
@@ -1063,8 +1300,8 @@
 +            me.actions.wake_remote_settings();
 +        }
 +        result
-     }
- 
++    }
++
 +    /// xray-rust: ready once the peer's first SETTINGS frame was applied, or
 +    /// with the connection's error once it failed first.
 +    pub fn poll_remote_settings(&self, cx: &Context) -> Poll<Result<(), proto::Error>> {
@@ -1075,11 +1312,9 @@
 +        me.actions.ensure_no_conn_error()?;
 +        me.actions.remote_settings_waker = Some(cx.waker().clone());
 +        Poll::Pending
-+    }
-+
+     }
+ 
      pub fn apply_local_settings(&mut self, frame: &frame::Settings) -> Result<(), Error> {
-         let mut me = self.inner.lock().unwrap();
-         let me = &mut *me;
 @@ -461,6 +484,8 @@
                  send: Send::new(&config),
                  task: None,
@@ -1134,27 +1369,29 @@
      /// Clear the receive queue and set the status to no longer receive data frames.
      pub(crate) fn clear_recv_buffer(&mut self) {
          let mut me = self.inner.lock().unwrap();
-@@ -1830,6 +1872,13 @@
-             self.send.ensure_not_idle(id)
-         } else {
-             self.recv.ensure_not_idle(id)
-+        }
-+    }
-+
+@@ -1833,6 +1875,13 @@
+         }
+     }
+ 
 +    /// xray-rust: wakes the task waiting for the peer's first SETTINGS.
 +    fn wake_remote_settings(&mut self) {
 +        if let Some(waker) = self.remote_settings_waker.take() {
 +            waker.wake();
-         }
-     }
- 
++        }
++    }
++
+     fn ensure_no_conn_error(&self) -> Result<(), proto::Error> {
+         if let Some(ref err) = self.conn_error {
+             Err(err.clone())
 --- a/src/server.rs
 +++ b/src/server.rs
-@@ -1535,6 +1535,7 @@
+@@ -1535,6 +1535,9 @@
                                  .local_max_error_reset_streams,
                              settings: self.builder.settings.clone(),
                              data_frame_budget: self.builder.data_frame_budget,
 +                            stream_window_update_threshold: None,
++                            local_refund_on_arrival: false,
++                            local_connection_window_hold: None,
                          },
                      );
  
@@ -1232,13 +1469,10 @@
  features = ["stream"]
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -136,32 +136,6 @@
-  "libc",
-  "r-efi",
-  "rand_core 0.10.1",
--]
--
--[[package]]
+@@ -139,32 +139,6 @@
+ ]
+ 
+ [[package]]
 -name = "h2"
 -version = "0.4.20"
 -dependencies = [
@@ -1262,9 +1496,12 @@
 - "tracing",
 - "walkdir",
 - "webpki-roots",
- ]
- 
- [[package]]
+-]
+-
+-[[package]]
+ name = "hashbrown"
+ version = "0.17.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
 @@ -702,6 +676,32 @@
  checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
  

@@ -29,6 +29,60 @@ async fn vision_stream_write_emits_padded_blocks() {
 }
 
 #[tokio::test]
+async fn vision_stream_write_tracks_record_boundaries_across_writes_and_sends_the_tail_raw() {
+    let (client, mut server) = tokio::io::duplex(4096);
+    let mut stream = VisionStream::new(client, USER_ID, [0, 0, 0, 0]);
+    let server_hello = tls13_server_hello_fixture();
+    let mut padding = VisionPadding::new(USER_ID, [0, 0, 0, 0]);
+    let server_hello_frame = padding
+        .pad(
+            BytesMut::from(server_hello.as_slice()),
+            VisionCommand::Continue,
+            0,
+        )
+        .unwrap();
+    server.write_all(&server_hello_frame).await.unwrap();
+    let mut received_server_hello = vec![0; server_hello.len()];
+    stream.read_exact(&mut received_server_hello).await.unwrap();
+
+    let mut first_record = vec![0x17, 0x03, 0x03, 0x00, 10];
+    first_record.extend_from_slice(b"0123456789");
+    // The first write ends in the middle of an application-data record, so
+    // the whole write stays padded with Continue.
+    stream.write_all(&first_record[..8]).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut first_frame = vec![0; 16 + 5 + 8];
+    server.read_exact(&mut first_frame).await.unwrap();
+    let unpadded = unpad_vision_block(&first_frame, &USER_ID).unwrap();
+    assert_eq!(unpadded.command, VisionCommand::Continue);
+    assert_eq!(&unpadded.payload[..], &first_record[..8]);
+
+    // The next write completes that record and begins another partial record;
+    // padding ends at the completed record boundary and the trailing bytes go
+    // out unpadded in direct mode.
+    let mut partial_next = vec![0x17, 0x03, 0x03, 0x00, 8];
+    partial_next.extend_from_slice(b"abc");
+    let mut second_write = first_record[8..].to_vec();
+    second_write.extend_from_slice(&partial_next);
+    stream.write_all(&second_write).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut direct_frame = vec![0; 5 + 7];
+    server.read_exact(&mut direct_frame).await.unwrap();
+    let unpadded = unpad_vision_block(&direct_frame, &USER_ID).unwrap();
+    assert_eq!(unpadded.command, VisionCommand::Direct);
+    assert_eq!(&unpadded.payload[..], &first_record[8..]);
+    let mut raw_tail = vec![0; partial_next.len()];
+    server.read_exact(&mut raw_tail).await.unwrap();
+    assert_eq!(raw_tail, partial_next);
+
+    stream.write_all(b"after").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut after = vec![0; 5];
+    server.read_exact(&mut after).await.unwrap();
+    assert_eq!(&after, b"after");
+}
+
+#[tokio::test]
 async fn vision_stream_write_ends_padding_without_tls13_confirmation() {
     let (client, mut server) = tokio::io::duplex(4096);
     let mut stream = VisionStream::new(client, USER_ID, [0, 0, 0, 0]);

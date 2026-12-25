@@ -13,12 +13,12 @@ use thiserror::Error;
 
 use super::super::http_headers::HeaderMap;
 
-pub(crate) const DEFAULT_H2_STREAM_RECEIVE_WINDOW: u32 = 4 * 1024 * 1024;
-pub(crate) const H2_CONNECTION_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
+pub(crate) const DEFAULT_H2_STREAM_RECEIVE_WINDOW: u32 = 6 * 1024 * 1024;
+pub(crate) const MAX_H2_STREAM_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
 
 pub(crate) fn h2_stream_receive_window(configured: Option<u32>) -> Result<u32, XhttpConfigError> {
     let value = configured.unwrap_or(DEFAULT_H2_STREAM_RECEIVE_WINDOW);
-    if !(65_535..=H2_CONNECTION_RECEIVE_WINDOW).contains(&value) {
+    if !(65_535..=MAX_H2_STREAM_RECEIVE_WINDOW).contains(&value) {
         return Err(XhttpConfigError::InvalidH2StreamReceiveWindow(value));
     }
     Ok(value)
@@ -203,6 +203,8 @@ impl Default for XhttpSessionIdConfig {
 /// resolve `mode: auto`.
 #[derive(Debug, Clone)]
 pub struct XhttpConfigInput {
+    /// Raw `h2Params` JSON value, validated lazily at H2 dial as Go does.
+    pub h2_params: Option<String>,
     /// Fixed H2 receive credit in bytes. With `None`, constrained hosts
     /// adapt each stream up to 4 MiB and standard hosts use a fixed 4 MiB.
     pub h2_stream_receive_window: Option<u32>,
@@ -236,6 +238,7 @@ pub struct XhttpConfigInput {
 impl Default for XhttpConfigInput {
     fn default() -> Self {
         Self {
+            h2_params: None,
             h2_stream_receive_window: None,
             mode: XhttpModeSelection::Auto,
             is_reality: false,
@@ -268,6 +271,9 @@ impl Default for XhttpConfigInput {
 
 #[derive(Debug, Clone)]
 pub struct XhttpConfig {
+    /// Raw `h2Params` JSON value from the winning XHTTP settings. Parsed at
+    /// the H2 dial into Go-compatible `net/http.HTTP2Config` values.
+    pub h2_params: Option<String>,
     /// Fixed H2 stream window or upper bound for adaptive streams, in bytes.
     /// H1 and H3 ignore this setting.
     pub h2_stream_receive_window: u32,
@@ -400,6 +406,7 @@ impl XhttpConfig {
         validate_generated_names(&padding, &session, &sequence, &uplink_data)?;
 
         Ok(Self {
+            h2_params: input.h2_params,
             h2_stream_receive_window: h2_stream_receive_window(input.h2_stream_receive_window)?,
             h2_stream_receive_window_configured: input.h2_stream_receive_window.is_some(),
             mode,

@@ -267,6 +267,9 @@ pub struct H3QuicConfig {
     /// The `xicmp` UDP mask, outside the others, carrying every datagram in
     /// ICMP echoes.
     pub udp_xicmp: Option<Arc<crate::xicmp::XicmpConfig>>,
+    /// The `turn` UDP mask, outside the others, carrying every datagram
+    /// through a shared TURN allocation.
+    pub udp_turn: Option<Arc<crate::turn::TurnConfig>>,
     /// The `salamander` UDP mask, Gecko's fragments with it, at its place
     /// among the noise, `header-custom` and `sudoku` masks.
     pub udp_salamander: Option<crate::hysteria::SalamanderCarrier>,
@@ -319,6 +322,7 @@ impl Default for H3QuicConfig {
             udp_xdns: None,
             udp_realm: None,
             udp_xicmp: None,
+            udp_turn: None,
             udp_salamander: None,
             debug: false,
             initial_packet_size: None,
@@ -388,6 +392,14 @@ impl H3QuicConfig {
                 H3Error::UdpSocket(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "an invalid realm UDP mask, or one with udphop, xdns or header-custom",
+                ))
+            })?;
+        }
+        if self.udp_turn.is_some() {
+            self.hop_carrier().validate().map_err(|_| {
+                H3Error::UdpSocket(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "an invalid turn UDP mask, or one with udphop, xdns, realm or xicmp",
                 ))
             })?;
         }
@@ -503,6 +515,7 @@ impl H3QuicConfig {
             xdns: self.udp_xdns.clone(),
             realm: self.udp_realm.clone(),
             xicmp: self.udp_xicmp.clone(),
+            turn: self.udp_turn.clone(),
         }
     }
 
@@ -1423,6 +1436,12 @@ fn rebind_carrier(
     }
     crate::protect_std_udp_socket(&socket, protector).map_err(io::Error::other)?;
     socket.set_nonblocking(true)?;
+    if carrier.turn.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "a TURN connection is replaced on a network change",
+        ));
+    }
     let socket = if carrier.enabled() {
         crate::hysteria::carrier::wrap(
             socket,
@@ -1580,6 +1599,14 @@ pub(crate) async fn connect_quic_transport_with_datagrams(
             .open_xicmp(carrier, remote_addr.ip(), config.socket_protector.clone())
             .await
             .map_err(H3Error::UdpSocket)?;
+        session
+            .open_turn(
+                carrier,
+                crate::canonicalize_socket_addr(remote_addr),
+                config.socket_protector.clone(),
+            )
+            .await
+            .map_err(H3Error::UdpSocket)?;
         wire_peer = realm_peer.unwrap_or_else(|| carrier.next_peer(remote_addr));
         crate::hysteria::carrier::wrap(socket, remote_addr, wire_peer, carrier, &session)
             .map_err(H3Error::UdpSocket)?
@@ -1649,6 +1676,7 @@ pub async fn connect_h3_candidates(
             && candidates.len() >= 2
             && config.quic.udp_realm.is_none()
             && config.quic.udp_xicmp.is_none()
+            && config.quic.udp_turn.is_none()
     }) else {
         let mut config = config;
         config.remote_addr = first;
@@ -2969,5 +2997,42 @@ mod keep_alive_tests {
             transport_keep_alive(None, idle),
             "keep_alive_interval: None"
         );
+    }
+
+    #[test]
+    fn quic_defaults_and_chrome_parrot_match_pinned_v26_12_22() {
+        const MIB: u64 = 1024 * 1024;
+        let defaults = H3QuicConfig::default();
+        assert_eq!(defaults.version, H3QuicVersion::V1);
+        assert_eq!(defaults.initial_stream_receive_window, 2 * MIB);
+        assert_eq!(defaults.initial_connection_receive_window, 3 * MIB);
+        assert_eq!(defaults.max_stream_receive_window, None);
+        assert_eq!(defaults.max_connection_receive_window, None);
+        assert_eq!(defaults.max_idle_timeout, Duration::from_secs(300));
+        assert_eq!(defaults.max_incoming_bidirectional_streams, 0);
+        assert!(!defaults.chrome_parrot);
+        let standard = defaults.receive_window(MemoryClass::Standard);
+        assert_eq!(standard.max_stream, 6 * MIB);
+        assert_eq!(standard.max_connection, 15 * MIB);
+
+        let parrot = H3QuicConfig {
+            chrome_parrot: true,
+            ..H3QuicConfig::default()
+        }
+        .populated()
+        .into_owned();
+        assert_eq!(parrot.max_idle_timeout, Duration::from_secs(30));
+        assert_eq!(parrot.initial_stream_receive_window, 6 * MIB);
+        assert_eq!(parrot.initial_connection_receive_window, 15 * MIB);
+        assert_eq!(parrot.max_incoming_bidirectional_streams, 100);
+        assert_eq!(parrot.initial_packet_size, Some(1250));
+        assert_eq!(
+            crate::chrome_parrot::MAX_INCOMING_UNI_STREAMS,
+            103,
+            "ChromeParrot unidirectional stream limit"
+        );
+        let parrot_window = parrot.receive_window(MemoryClass::Standard);
+        assert_eq!(parrot_window.max_stream, 6 * MIB);
+        assert_eq!(parrot_window.max_connection, 15 * MIB);
     }
 }

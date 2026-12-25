@@ -554,15 +554,15 @@ async fn template_tokens_past_gos_durations_run_out_as_on_arm64() {
             Bytes::from_static(b"payload")
         );
     }
-    // 1e300 saturates to int64's maximum; less the minute's margin and
-    // times a second, it wraps to a minute ago, so each request asks for
-    // a token again.
+    // 1e300 saturates to int64's maximum, then Go's pinned template caps
+    // the lifetime at 365 days (minus the minute margin), so the token stays
+    // cached across both reads.
     let token_requests = server
         .seen()
         .into_iter()
         .filter(|s| s.target == "/token")
         .count();
-    assert_eq!(token_requests, 2);
+    assert_eq!(token_requests, 1);
 }
 
 /// A Drive folder in memory, answering the requests `drive.rs` sends.
@@ -1294,6 +1294,68 @@ async fn drive_throttling_cools_every_request() {
     }
 }
 
+/// Reserved headMedia permits let the head slot body start while every ordinary
+/// media permit is held by stalled transfers.
+#[tokio::test]
+async fn head_media_starts_while_all_ordinary_media_slots_are_held() {
+    use super::slots::SlotProtocolStore;
+    let server = serve(|request, _| {
+        if request.target == "/token" {
+            return (
+                200,
+                vec![],
+                br#"{"access_token":"tok","expires_in":3600}"#.to_vec(),
+            );
+        }
+        (200, vec![], b"slot-body".to_vec())
+    })
+    .await;
+    let (_shared, storage) = drive_parts(&server);
+    let _held = storage.hold_all_media_for_test().await;
+    let body = tokio::time::timeout(Duration::from_millis(300), storage.read_slot_body("slot"))
+        .await
+        .expect("headMedia must not wait for ordinary media slots")
+        .expect("head media request");
+    assert_eq!(body, Bytes::from_static(b"slot-body"));
+}
+
+/// `delayRequests`: Retry-After seconds and HTTP dates extend Drive's
+/// cooldown; an HTTP date is measured against Drive's Date header.
+#[tokio::test]
+async fn drive_retry_after_seconds_and_http_date_extend_the_cooldown() {
+    use super::slots::SlotStore;
+    for headers in [
+        vec![("Retry-After", "1".to_owned())],
+        vec![
+            ("Date", "Wed, 21 Oct 2015 07:28:00 GMT".to_owned()),
+            ("Retry-After", "Wed, 21 Oct 2015 07:28:01 GMT".to_owned()),
+        ],
+    ] {
+        let server = serve(move |request, index| {
+            if request.target == "/token" {
+                return (
+                    200,
+                    vec![],
+                    br#"{"access_token":"tok","expires_in":3600}"#.to_vec(),
+                );
+            }
+            if index == 1 {
+                return (429, headers.clone(), Vec::new());
+            }
+            (200, vec![], br#"{"description":"frame"}"#.to_vec())
+        })
+        .await;
+        let (_shared, storage) = drive_parts(&server);
+        let started = tokio::time::Instant::now();
+        assert_eq!(storage.read_description("slot").await.unwrap(), "frame");
+        assert!(
+            started.elapsed() >= Duration::from_millis(750),
+            "Retry-After one second exceeded the sub-second cooldown: {:?}",
+            started.elapsed()
+        );
+    }
+}
+
 /// `TestTokenBackgroundFailureBacksOff`: a token with a fifth of its life
 /// left is refreshed in the background, and a failed refresh holds the next
 /// one off while the cached token still serves.
@@ -1400,4 +1462,280 @@ async fn drive_answers_past_32_mib_fail() {
     let (_shared, storage) = drive_parts(&server);
     let error = storage.read_body("slot").await.unwrap_err().to_string();
     assert!(error.contains("exceeds the 33554432 byte cap"), "{error}");
+}
+
+/// A media body cut after a few bytes resumes with `Range: bytes=N-` and
+/// reassembles byte-for-byte.
+#[tokio::test]
+async fn media_read_resumes_with_range_after_partial_response() {
+    use super::slots::SlotProtocolStore;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let full = b"0123456789abcdef".to_vec();
+    let expected = full.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let Some(request) = read_request(&mut stream).await else {
+                continue;
+            };
+            if request.target == "/token" {
+                let body = br#"{"access_token":"tok","expires_in":3600}"#;
+                let _ = stream
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len())
+                            .as_bytes(),
+                    )
+                    .await;
+                let _ = stream.write_all(body).await;
+                continue;
+            }
+            let range = request.header("range");
+            if let Some(range) = range {
+                let start = range
+                    .strip_prefix("bytes=")
+                    .and_then(|value| value.strip_suffix('-'))
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                let rest = &full[start..];
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\n\r\n",
+                            rest.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = stream.write_all(rest).await;
+            } else {
+                let _ = stream
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", full.len())
+                            .as_bytes(),
+                    )
+                    .await;
+                let _ = stream.write_all(&full[..4]).await;
+                // Drop the socket early to make the body truncated.
+            }
+        }
+    });
+    let server = Server {
+        addr,
+        seen: Arc::new(Mutex::new(Vec::new())),
+    };
+    let (_shared, storage) = drive_parts(&server);
+    let body = storage.read_slot_body_lane("slot", true).await.unwrap();
+    assert_eq!(body.as_ref(), expected.as_slice());
+}
+
+/// Streaming slot read uses one whole GET first, delivers the first 4 KiB
+/// before a 256 KiB block is complete, and after an interruption asks only
+/// for the tagged block containing the next undelivered byte (Go
+/// `readFrameStream`).
+#[tokio::test]
+async fn media_stream_is_one_get_and_resumes_at_the_tagged_block() {
+    use super::slots::stream_slot_body_for_test;
+    use super::wal::Cancel;
+    use std::sync::atomic::AtomicI64;
+    use tokio::sync::mpsc;
+    const SLOT_TAG_BLOCK: usize = 256 << 10;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::<Seen>::new()));
+    let seen = Arc::clone(&requests);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                while let Some(request) = read_request(&mut stream).await {
+                    seen.lock().unwrap().push(request.clone());
+                    if request.target == "/token" {
+                        let body = br#"{"access_token":"tok","expires_in":3600}"#;
+                        let _ = stream
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                    body.len()
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                        let _ = stream.write_all(body).await;
+                        continue;
+                    }
+                    if request.target.contains("alt=media") {
+                        if let Some(range) = request.header("range") {
+                            let (start, end) = range
+                                .strip_prefix("bytes=")
+                                .and_then(|value| value.split_once('-'))
+                                .map(|(a, b)| {
+                                    (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap())
+                                })
+                                .unwrap();
+                            let block = SLOT_TAG_BLOCK + 12;
+                            let total = 2 * 8 + block;
+                            assert_eq!((start, end), (SLOT_TAG_BLOCK + 8, total - 1));
+                            let mut rest = vec![0u8; 8];
+                            rest.extend_from_slice(&[0x22; 12]);
+                            let head = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{total}\r\n\r\n",
+                                rest.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes()).await;
+                            let _ = stream.write_all(&rest).await;
+                        } else {
+                            let size = SLOT_TAG_BLOCK + 12;
+                            let total = 2 * 8 + size;
+                            let head =
+                                format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n\r\n");
+                            let _ = stream.write_all(head.as_bytes()).await;
+                            let mut first = vec![0x11; SLOT_TAG_BLOCK + 8];
+                            first[..8].fill(0);
+                            let _ = stream.write_all(&first).await;
+                            let mut partial = vec![0u8; 8 + 4];
+                            partial[8..].fill(0x22);
+                            let _ = stream.write_all(&partial).await;
+                            // Close early: the response is interrupted.
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let server = Server {
+        addr,
+        seen: Arc::default(),
+    };
+    let (_shared, storage) = drive_parts(&server);
+    let size = SLOT_TAG_BLOCK + 12;
+    let (tx, mut rx) = mpsc::channel(16);
+    let cancel = Cancel::default();
+    let head = AtomicI64::new(0);
+    let worker = async move {
+        let result =
+            stream_slot_body_for_test(&storage, "slot", 0, size, &head, &cancel, &tx).await;
+        drop(tx);
+        result
+    };
+    let collect = async move {
+        let mut body = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            body.extend_from_slice(&chunk);
+        }
+        body
+    };
+    let (result, body) = tokio::join!(worker, collect);
+    result.unwrap();
+    assert_eq!(body.len(), size);
+    assert!(body[..SLOT_TAG_BLOCK].iter().all(|byte| *byte == 0x11));
+    assert!(body[SLOT_TAG_BLOCK..].iter().all(|byte| *byte == 0x22));
+    let media: Vec<_> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request.target.contains("alt=media"))
+        .cloned()
+        .collect();
+    assert_eq!(media.len(), 2, "one GET and one resumed GET: {media:?}");
+    assert!(media[0].header("range").is_none());
+    assert_ne!(media[0].header("accept-encoding"), Some("identity"));
+    assert_eq!(
+        media[1].header("range"),
+        Some(format!("bytes={}-{}", SLOT_TAG_BLOCK + 8, SLOT_TAG_BLOCK + 27).as_str())
+    );
+    assert_eq!(media[1].header("accept-encoding"), Some("identity"));
+}
+
+/// An ambiguous slot create (HTTP 503) is fenced by exact-name/id readback
+/// before any retry, so a stored object is never created twice.
+#[tokio::test]
+async fn slot_create_fencing_reads_back_before_retry_without_duplicate() {
+    use super::slots::SlotProtocolStore;
+    let posts = Arc::new(Mutex::new(0usize));
+    let queries = Arc::new(Mutex::new(0usize));
+    let p = Arc::clone(&posts);
+    let q = Arc::clone(&queries);
+    let server = serve(move |request, _| {
+        if request.target == "/token" {
+            return (
+                200,
+                vec![],
+                br#"{"access_token":"tok","expires_in":3600}"#.to_vec(),
+            );
+        }
+        if request.method == "POST" {
+            *p.lock().unwrap() += 1;
+            return (503, vec![], b"slow down".to_vec());
+        }
+        if request.target.contains("files") {
+            *q.lock().unwrap() += 1;
+            return (
+                200,
+                vec![],
+                br#"{"nextPageToken":"","files":[{"id":"slot1","name":"slots","description":""}]}"#
+                    .to_vec(),
+            );
+        }
+        (404, vec![], Vec::new())
+    })
+    .await;
+    let (_shared, storage) = drive_parts(&server);
+    storage
+        .write_slot_file("slot1", Some("slots"), "", None, false)
+        .await
+        .expect("readback confirms the ambiguous create");
+    assert_eq!(
+        *posts.lock().unwrap(),
+        1,
+        "no duplicate POST after readback"
+    );
+    assert!(*queries.lock().unwrap() >= 1);
+}
+
+/// Empty readback after an ambiguous create retries the POST in Go order:
+/// POST, readback query, POST, and the final object exists once.
+#[tokio::test]
+async fn slot_create_empty_readback_retries_post_in_order() {
+    use super::slots::SlotProtocolStore;
+    let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let posts = Arc::new(Mutex::new(0usize));
+    let e = Arc::clone(&events);
+    let p = Arc::clone(&posts);
+    let server = serve(move |request, _| {
+        if request.target == "/token" {
+            return (
+                200,
+                vec![],
+                br#"{"access_token":"tok","expires_in":3600}"#.to_vec(),
+            );
+        }
+        if request.method == "POST" {
+            let mut count = p.lock().unwrap();
+            *count += 1;
+            e.lock().unwrap().push("post");
+            if *count == 1 {
+                return (503, vec![], b"ambiguous".to_vec());
+            }
+            return (200, vec![], br#"{"id":"slot1"}"#.to_vec());
+        }
+        if request.target.contains("files") {
+            e.lock().unwrap().push("query");
+            return (200, vec![], br#"{"nextPageToken":"","files":[]}"#.to_vec());
+        }
+        (404, vec![], Vec::new())
+    })
+    .await;
+    let (_shared, storage) = drive_parts(&server);
+    storage
+        .write_slot_file("slot1", Some("slots"), "", None, false)
+        .await
+        .expect("second POST succeeds after empty readback");
+    assert_eq!(*posts.lock().unwrap(), 2);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["post", "query", "post"],
+        "readback must happen between the failed create and retry"
+    );
 }
