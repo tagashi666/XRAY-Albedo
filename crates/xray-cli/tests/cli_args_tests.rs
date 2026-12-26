@@ -1,11 +1,15 @@
-use std::{fs, net::SocketAddr, path::PathBuf};
+use std::{
+    fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
 
 use tokio::sync::oneshot;
 use xray_cli::{
     format_bound_inbounds, format_config_warnings, load_config, load_config_with_diagnostics,
     load_config_with_options, parse_cli_args, parse_tun_fd_env_from_pairs,
     parse_tun_runtime_options_env_from_pairs, run_cli_with_shutdown, run_with_shutdown, CliArgs,
-    CliError,
+    CliError, RunArgs,
 };
 use xray_config::Diagnostic;
 use xray_core_rs::{TunFdClosePolicy, TunFdPacketFormat, TunRuntimeOptions, TunRuntimeProfile};
@@ -16,10 +20,7 @@ fn parses_run_dash_config() {
 
     assert_eq!(
         args,
-        CliArgs::Run {
-            config_path: PathBuf::from("client.json"),
-            legacy_config: false,
-        }
+        CliArgs::Run(RunArgs::single(Path::new("client.json"), false))
     );
 }
 
@@ -29,10 +30,7 @@ fn parses_run_double_dash_config() {
 
     assert_eq!(
         args,
-        CliArgs::Run {
-            config_path: PathBuf::from("client.json"),
-            legacy_config: false,
-        }
+        CliArgs::Run(RunArgs::single(Path::new("client.json"), false))
     );
 }
 
@@ -48,10 +46,7 @@ fn parses_run_with_explicit_legacy_config_option() {
     .unwrap();
     assert_eq!(
         args,
-        CliArgs::Run {
-            config_path: PathBuf::from("client.json"),
-            legacy_config: true,
-        }
+        CliArgs::Run(RunArgs::single(Path::new("client.json"), true))
     );
     let error = parse_cli_args([
         "xray-rust",
@@ -70,7 +65,7 @@ fn parses_run_with_explicit_legacy_config_option() {
 
 #[test]
 fn rejects_unknown_command() {
-    let error = parse_cli_args(["xray-rust", "version"]).unwrap_err();
+    let error = parse_cli_args(["xray-rust", "definitely-not-a-command"]).unwrap_err();
 
     assert!(matches!(
         error,

@@ -2460,3 +2460,24 @@ close an untested compatibility item.
   boundaries are implemented as above. MASQUE `address` follows v26.12.22's
   AnyIP default, and the browser masquerade headers/version distribution
   follow v26.12.22's 16-day Chrome/Firefox cadence and `Edg/` spacing.
+
+## CLI and local control plane
+
+The client-first CLI implements Xray-core v26.12.22's local utility commands
+and `run` flags, with the following deliberate boundaries (see
+[the Stage 3 audit](stage3-cli-control-plane-audit.md)):
+
+- `convert pb/json` and YAML/TOML/protobuf configuration input are not
+  supported; JSON/JSONC configs are consumed directly. `run -dump` prints the
+  merged JSON value rather than Xray's proto-reflect JSON with defaults.
+- The `xray api` subset is a local Unix-socket JSON-lines protocol exposing
+  the typed Rust control APIs, not Xray-core's gRPC wire API. Server-management
+  commands (add/remove inbounds/outbounds/users/routing rules, source-IP block,
+  online-user/statistics services, logger restart) are outside client scope.
+- `tls ping` uses stock rustls as a diagnostic helper rather than uTLS Chrome
+  shaping, so its handshake metadata reporting is not byte-identical to
+  Xray-core.
+- `base64 encode -gzip` produces valid gzip output; its deflate bytes need not
+  equal Go's compressor output, and decode accepts either.
+- `config` tooling (`check`/`contract`/`example`) and its strict default remain
+  Rust-specific additions alongside the Xray-compatible commands.

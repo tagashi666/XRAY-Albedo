@@ -132,6 +132,11 @@ For VLESS, copy a synthetic fixture from `tests/fixtures/configs/` outside the
 repository and replace every placeholder. Never commit a live UUID, key, short
 ID, endpoint, or subscription URL.
 
+Xray-compatible local CLI utilities (`version`, `uuid`, `x25519`, `wg`,
+`mldsa65`, `mlkem768`, `vlessenc`, `base64`, `tls cert/hash/ping/ech`) and the
+local control plane (`run --control-socket <path>` plus `api status/stats/lsi/lso/bi/bo/...`)
+are documented in the [Stage 3 audit](docs/stage3-cli-control-plane-audit.md).
+
 ## Mobile SDKs
 
 ### Building from source

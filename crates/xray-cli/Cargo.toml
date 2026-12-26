@@ -14,8 +14,27 @@ path = "src/main.rs"
 
 [dependencies]
 libc.workspace = true
+aws-lc-rs.workspace = true
+base64.workspace = true
+blake3.workspace = true
+flate2.workspace = true
+ml-dsa.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+time = "0.3"
+uuid.workspace = true
+x25519-dalek.workspace = true
+x509-parser.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+webpki-roots.workspace = true
 xray-config = { path = "../xray-config" }
 xray-core-rs = { path = "../xray-core-rs" }
+xray-routing = { path = "../xray-routing" }
+xray-tun = { path = "../xray-tun" }

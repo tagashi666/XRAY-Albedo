@@ -133,6 +133,11 @@ cargo run --locked -p xray-cli -- run \
 Для VLESS скопируйте синтетическую фикстуру из `tests/fixtures/configs/` за
 пределы репозитория и замените все плейсхолдеры. Никогда не коммитьте живые
 UUID, ключи, short ID, адреса серверов или ссылки подписок.
+Локальные утилиты Xray-совместимого CLI (`version`, `uuid`, `x25519`, `wg`,
+`mldsa65`, `mlkem768`, `vlessenc`, `base64`, `tls cert/hash/ping/ech`) и
+локальная control-plane (`run --control-socket <path>` + `api status/stats/lsi/lso/bi/bo/...`)
+описаны в [Stage 3 audit](docs/stage3-cli-control-plane-audit.md).
+
 
 ## Мобильные SDK
 

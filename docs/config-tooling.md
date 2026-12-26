@@ -64,6 +64,24 @@ A missing database/category fails with the original parser diagnostic and JSON
 path. The tool does not download or substitute databases. Prefix filenames
 beginning with `-` with `./` to distinguish them from options.
 
+## Local CLI utilities and control plane
+
+`xray-rust` also implements the local Xray-compatible utility commands:
+`version`, `help`, `uuid`, `x25519`, `wg`, `mldsa65`, `mlkem768`, `vlessenc`,
+`base64 encode/decode`, `tls cert/hash/ping/ech`, and `run -test` / `run -dump`
+with repeatable `-c`/`-config`, `-confdir`, `-format` and explicit
+`--legacy-config`. See the [Stage 3 audit](stage3-cli-control-plane-audit.md)
+for deterministic vectors and boundaries (`convert` protobuf config and
+YAML/TOML input are not supported).
+
+`xray-rust run --control-socket /path/to/sock` (or `XRAY_CONTROL_SOCKET`)
+opens a local Unix-socket JSON-lines control plane. `xray-rust api status`,
+`stats`, `statssys`, `lsi`, `lso`, `bi`, `bo`, `connections`, `routing`,
+`close-connection`, `network-changed`, `rebind` and `probe` call it with
+`--server <socket>`. The socket is mode 0600, local-only, and removed on
+graceful shutdown; the gRPC Xray API and mutable server-management commands
+remain outside the client scope.
+
 ## Report contract
 
 JSON mode writes exactly one report to stdout for accepted inputs, rejected

@@ -2841,12 +2841,31 @@ dependencies = [
 name = "xray-cli"
 version = "0.12.0"
 dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "blake3",
+ "flate2",
  "libc",
+ "ml-dsa",
+ "rand 0.8.8",
+ "rcgen",
+ "serde",
  "serde_json",
+ "sha1",
+ "sha2",
+ "sha3",
+ "shaped-rustls",
  "thiserror 2.0.21",
+ "time",
  "tokio",
+ "uuid",
+ "webpki-roots",
+ "x25519-dalek",
+ "x509-parser",
  "xray-config",
  "xray-core-rs",
+ "xray-routing",
+ "xray-tun",
 ]
 
 [[package]]
