@@ -11,7 +11,10 @@ The exact source is modified by
 `tools/wireguard-adapter-prototype/patches/gotatun-mobile-build.patch`, then
 `tools/wireguard-adapter-prototype/patches/gotatun-mobile-progress.patch`, then
 `tools/wireguard-adapter-prototype/patches/gotatun-windows-msgsize.patch`, then
-`tools/wireguard-adapter-prototype/patches/gotatun-tai64n-base.patch`.
+`tools/wireguard-adapter-prototype/patches/gotatun-tai64n-base.patch`, then
+`tools/wireguard-adapter-prototype/patches/gotatun-windows-tun-feature.patch`.
+The latter gates the Wintun error downcast on the optional `tun` feature.
+The Windows device-only build still handles raw EOF errors.
 It adds opt-in bounded device resources; see that directory's README for the
 changed files and scope. The second patch replaces owned PSK arrays with a
 redacted `PresharedKey(Box<Zeroizing<[u8; 32]>>)` through peer, update and Noise
@@ -44,8 +47,8 @@ nanoseconds stay unwhitened.
 README and license notices, expands workspace manifest fields/dependencies and
 removes benchmark declarations. It does not copy upstream's privileged TUN runner.
 
-The same script makes the copy the package `xray-gotatun` 0.9.101: GotaTun
-0.9.1, fork release 1 (`docs/vendored-forks.md`). It sets the manifest's name,
+The same script makes the copy the package `xray-gotatun` 0.9.102: GotaTun
+0.9.1, fork release 2 (`docs/vendored-forks.md`). It sets the manifest's name,
 version, description and `repository`, names the library `gotatun` as before,
 and puts a notice above upstream's README.
 

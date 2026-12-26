@@ -481,8 +481,8 @@ mod tests {
         );
         assert_eq!(parse_server("2001:db8::1").unwrap(), "[2001:db8::1]:3478");
         assert_eq!(
-            parse_server("turn:1.2.3.4:3478?transport=udp").unwrap(),
-            "1.2.3.4:3478"
+            parse_server("turn:192.0.2.1:3478?transport=udp").unwrap(),
+            "192.0.2.1:3478"
         );
         for bad in [
             "",

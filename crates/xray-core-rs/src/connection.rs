@@ -88,11 +88,11 @@ pub enum ConnectionCloseError {
     NotFound(u64),
 }
 
-#[derive(Debug)]
 struct ConnectionEntry {
     info: ConnectionInfo,
     close: watch::Sender<bool>,
     host_close_requested: bool,
+    identity: Option<(String, std::net::IpAddr)>,
     traffic: Arc<ConnectionTraffic>,
 }
 
@@ -112,15 +112,138 @@ impl ConnectionTraffic {
     }
 }
 
+/// Count negotiation bytes separately from relayed payload. The wrapper
+/// lives only for one handshake operation, never for a whole relay.
+pub(crate) struct Handshake<'a> {
+    stream: &'a mut tokio::net::TcpStream,
+    tag: Option<&'a str>,
+    registry: &'a ConnectionRegistry,
+    up: u64,
+    down: u64,
+}
+
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+impl AsyncRead for Handshake<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut *self.stream).poll_read(cx, buf);
+        self.up += (buf.filled().len() - before) as u64;
+        result
+    }
+}
+impl AsyncWrite for Handshake<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut *self.stream).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = result {
+            self.down += n as u64;
+        }
+        result
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.stream).poll_shutdown(cx)
+    }
+}
+impl Drop for Handshake<'_> {
+    fn drop(&mut self) {
+        let Some(tag) = self.tag else { return };
+        if !self.registry.metered.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut state = self
+            .registry
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(api) = &mut state.api {
+            for (dir, n) in [("uplink", self.up), ("downlink", self.down)] {
+                let total = api
+                    .counters
+                    .entry(format!("inbound>>>{tag}>>>traffic>>>{dir}"))
+                    .or_default();
+                *total = total.saturating_add(n);
+            }
+        }
+    }
+}
+
+/// Cumulative payload bytes and currently connected authenticated peers.
+impl std::fmt::Debug for ConnectionEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionEntry")
+            .field("id", &self.info.id)
+            .finish_non_exhaustive()
+    }
+}
+impl std::fmt::Debug for ApiTraffic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiTraffic")
+            .field("counters", &self.counters.len())
+            .finish_non_exhaustive()
+    }
+}
+#[derive(Clone, Default)]
+pub struct ApiTraffic {
+    policy: BTreeMap<String, [bool; 3]>,
+    pub counters: BTreeMap<String, u64>,
+    pub online: BTreeMap<String, BTreeMap<String, u64>>,
+}
+
+impl ApiTraffic {
+    fn flags(&self, entry: &ConnectionEntry) -> [bool; 3] {
+        self.policy
+            .get(entry.info.inbound_tag.as_deref().unwrap_or_default())
+            .copied()
+            .unwrap_or_default()
+    }
+    fn add(&mut self, entry: &ConnectionEntry, up: u64, down: u64) {
+        for (kind, tag) in [
+            ("inbound", entry.info.inbound_tag.as_deref()),
+            ("outbound", entry.info.outbound_tag.as_deref()),
+            ("user", entry.identity.as_ref().map(|(s, _)| s.as_str())),
+        ] {
+            if let Some(tag) = tag {
+                for (dir, bytes) in [("uplink", up), ("downlink", down)] {
+                    if kind == "user" && !self.flags(entry)[usize::from(dir == "downlink")] {
+                        continue;
+                    }
+                    let total = self
+                        .counters
+                        .entry(format!("{kind}>>>{tag}>>>traffic>>>{dir}"))
+                        .or_default();
+                    *total = total.saturating_add(bytes);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct ConnectionRegistryState {
     revision: u64,
     active: BTreeMap<ConnectionId, ConnectionEntry>,
     accounting: BTreeMap<Option<String>, OutboundAccounting>,
+    api: Option<ApiTraffic>,
 }
 
 #[derive(Debug, Default)]
 pub struct ConnectionRegistry {
+    metered: std::sync::atomic::AtomicBool,
     next_id: AtomicU64,
     state: Mutex<ConnectionRegistryState>,
 }
@@ -128,11 +251,51 @@ pub struct ConnectionRegistry {
 impl ConnectionRegistry {
     pub fn new() -> Self {
         Self {
+            metered: Default::default(),
             next_id: AtomicU64::new(1),
             state: Mutex::new(ConnectionRegistryState::default()),
         }
     }
 
+    pub(crate) fn handshake<'a>(
+        &'a self,
+        stream: &'a mut tokio::net::TcpStream,
+        tag: Option<&'a str>,
+    ) -> Handshake<'a> {
+        Handshake {
+            stream,
+            tag,
+            registry: self,
+            up: 0,
+            down: 0,
+        }
+    }
+    pub(crate) fn enable_api(&self, policy: BTreeMap<String, [bool; 3]>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.api.get_or_insert_with(Default::default).policy = policy;
+        self.metered.store(true, Ordering::Relaxed);
+    }
+    pub(crate) fn api_snapshot(&self) -> ApiTraffic {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut stats) = state.api.clone() else {
+            return ApiTraffic::default();
+        };
+        for entry in state.active.values() {
+            stats.add(
+                entry,
+                entry.traffic.uplink_bytes.load(Ordering::Acquire),
+                entry.traffic.downlink_bytes.load(Ordering::Acquire),
+            );
+            if let Some((user, ip)) = entry.identity.as_ref().filter(|_| stats.flags(entry)[2]) {
+                stats
+                    .online
+                    .entry(user.clone())
+                    .or_default()
+                    .insert(ip.to_string(), entry.info.started_unix_ms / 1000);
+            }
+        }
+        stats
+    }
     pub fn snapshot(&self) -> ConnectionSnapshot {
         let state = self
             .state
@@ -231,6 +394,7 @@ impl ConnectionRegistry {
                 info,
                 close,
                 host_close_requested: false,
+                identity: None,
                 traffic: Arc::clone(&traffic),
             },
         );
@@ -283,6 +447,9 @@ impl ConnectionRegistry {
         };
         let uplink_bytes = entry.traffic.uplink_bytes.load(Ordering::Acquire);
         let downlink_bytes = entry.traffic.downlink_bytes.load(Ordering::Acquire);
+        if let Some(api) = &mut state.api {
+            api.add(&entry, uplink_bytes, downlink_bytes);
+        }
         if let Some(accounting) = state.accounting.get_mut(&entry.info.outbound_tag) {
             accounting.completed_connections = accounting.completed_connections.saturating_add(1);
             accounting.host_closed_connections = accounting
@@ -312,6 +479,24 @@ impl std::fmt::Debug for ConnectionLease {
 }
 
 impl ConnectionLease {
+    pub(crate) fn identify(&self, user: Option<&str>, source: Option<std::net::SocketAddr>) {
+        let (Some(user), Some(peer), Some(registry)) = (user, source, self.registry.upgrade())
+        else {
+            return;
+        };
+        let mut state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !user.is_empty()
+            && state
+                .api
+                .as_ref()
+                .zip(state.active.get(&self.id))
+                .is_some_and(|(api, entry)| api.flags(entry).contains(&true))
+        {
+            if let Some(entry) = state.active.get_mut(&self.id) {
+                entry.identity = Some((user.to_owned(), peer.ip()));
+            }
+        }
+    }
     pub(crate) fn close_receiver(&self) -> watch::Receiver<bool> {
         self.close_receiver.clone()
     }

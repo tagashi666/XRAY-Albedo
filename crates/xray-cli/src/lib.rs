@@ -1,8 +1,14 @@
 #![recursion_limit = "512"]
 
+mod compat;
 mod config;
+mod config_pb;
 mod control;
+mod convert;
+mod dump;
+mod grpc;
 mod merge;
+mod remote;
 mod tools;
 
 pub use config::ConfigCommand;
@@ -100,11 +106,14 @@ pub enum CliArgs {
     Tls {
         command: TlsCommand,
     },
+    Grpc {
+        args: Vec<String>,
+    },
     Api {
         invocation: ApiInvocation,
     },
     Convert {
-        command: Option<String>,
+        args: Vec<String>,
     },
 }
 
@@ -185,7 +194,8 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    let args = args.into_iter().map(Into::into).collect::<Vec<_>>();
+    let mut args = args.into_iter().map(Into::into).collect::<Vec<_>>();
+    compat::prepare(&mut args)?;
     if args.is_empty() {
         return Err(CliError::InvalidArguments(USAGE.to_owned()));
     }
@@ -243,11 +253,20 @@ where
         "tls" => parse_tls(&args[2..]).map(|command| CliArgs::Tls { command }),
         "api" => {
             let default = default_control_socket();
+            if grpc::handles(&args[2..], default.is_some()) {
+                if args[2] == "bo" {
+                    // Apply the shared required group/target checks during parsing.
+                    control::parse_api_invocation(&args[2..], None)?;
+                }
+                return Ok(CliArgs::Grpc {
+                    args: args[2..].to_vec(),
+                });
+            }
             control::parse_api_invocation(&args[2..], default)
                 .map(|invocation| CliArgs::Api { invocation })
         }
         "convert" => Ok(CliArgs::Convert {
-            command: args.get(2).cloned(),
+            args: args[2..].to_vec(),
         }),
         "--help" | "-h" => Ok(CliArgs::Help {
             topic: args[2..].to_vec(),
@@ -359,7 +378,8 @@ fn parse_base64(args: &[String]) -> Result<Base64Command, CliError> {
                 _ => return Err(CliError::InvalidArguments(USAGE.to_owned())),
             }
         } else {
-            positional.push(raw.clone());
+            positional.extend_from_slice(&args[index..]);
+            break;
         }
         index += 1;
     }
@@ -420,6 +440,10 @@ fn parse_tls(args: &[String]) -> Result<TlsCommand, CliError> {
             let mut index = 0_usize;
             while index < rest.len() {
                 let raw = &rest[index];
+                if raw == "--" {
+                    positionals.extend_from_slice(&rest[index + 1..]);
+                    break;
+                }
                 if raw.starts_with('-') && raw != "-" {
                     let (flag, inline) = split_flag(raw);
                     match flag {
@@ -427,7 +451,8 @@ fn parse_tls(args: &[String]) -> Result<TlsCommand, CliError> {
                         _ => return Err(CliError::InvalidArguments(USAGE.to_owned())),
                     }
                 } else {
-                    positionals.push(raw.clone());
+                    positionals.extend_from_slice(&rest[index..]);
+                    break;
                 }
                 index += 1;
             }
@@ -792,50 +817,6 @@ impl Drop for ControlSocketGuard {
     }
 }
 
-#[cfg(unix)]
-enum RunningCore {
-    Plain(Box<Core>),
-    Controlled {
-        core: std::sync::Arc<Core>,
-        cancel: tokio::sync::watch::Sender<bool>,
-        task: tokio::task::JoinHandle<()>,
-        _socket: Box<ControlSocketGuard>,
-    },
-}
-
-#[cfg(not(unix))]
-type RunningCore = Core;
-
-#[cfg(unix)]
-async fn stop_running_core(running: RunningCore) -> Result<(), CliError> {
-    match running {
-        RunningCore::Plain(core) => {
-            let mut core = *core;
-            core.stop().await?;
-        }
-        RunningCore::Controlled {
-            core,
-            cancel,
-            task,
-            _socket,
-        } => {
-            let _ = cancel.send(true);
-            let _ = task.await;
-            let mut core = std::sync::Arc::try_unwrap(core).map_err(|_| {
-                CliError::Tool("local control plane still holds the core".to_owned())
-            })?;
-            core.stop().await?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-async fn stop_running_core(mut core: Core) -> Result<(), CliError> {
-    core.stop().await?;
-    Ok(())
-}
-
 pub async fn run_with_shutdown<F>(config: CoreConfig, shutdown: F) -> Result<(), CliError>
 where
     F: Future<Output = ()>,
@@ -851,6 +832,16 @@ pub async fn run_with_options_and_shutdown<F>(
 where
     F: Future<Output = ()>,
 {
+    run_services(config, control_socket, grpc::Settings::default(), shutdown).await
+}
+
+async fn run_services<F: Future<Output = ()>>(
+    config: CoreConfig,
+    control_socket: Option<&Path>,
+    api: grpc::Settings,
+    shutdown: F,
+) -> Result<(), CliError> {
+    let listener = api.bind().await?;
     #[cfg(unix)]
     let _ = raise_nofile_limit();
     if control_socket.is_some() {
@@ -882,6 +873,7 @@ where
     let tun_fd_config = parse_tun_fd_env()?;
     let tun_runtime_options = parse_tun_runtime_options_env()?;
     let mut core = Core::with_tun_runtime_options(config, tun_runtime_options)?;
+    api.configure(&mut core)?;
     core.start().await?;
     let mut tun_fd_runtime = None;
     if let Some(config) = tun_fd_config {
@@ -900,28 +892,17 @@ where
                 .map(|addr| (inbound.tag.clone(), addr))
         })
         .collect::<Vec<_>>();
+    let core = std::sync::Arc::new(core);
+    let (cancel, rx) = tokio::sync::watch::channel(false);
+    let mut tasks = tokio::task::JoinSet::new();
     #[cfg(unix)]
-    let running = match control_setup {
-        Some((listener, socket, metadata)) => {
-            let core = std::sync::Arc::new(core);
-            let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
-            let task = tokio::spawn(control::serve(
-                listener,
-                std::sync::Arc::clone(&core),
-                metadata,
-                cancel_rx,
-            ));
-            RunningCore::Controlled {
-                core,
-                cancel,
-                task,
-                _socket: Box::new(socket),
-            }
-        }
-        None => RunningCore::Plain(Box::new(core)),
-    };
-    #[cfg(not(unix))]
-    let running: RunningCore = core;
+    let _socket = control_setup.map(|(listener, socket, metadata)| {
+        tasks.spawn(control::serve(listener, core.clone(), metadata, rx.clone()));
+        socket
+    });
+    if let Some(listener) = listener {
+        tasks.spawn(grpc::serve(listener, core.clone(), api, rx));
+    }
     // Poll the shutdown future once before reporting the bound inbounds. A
     // signal-backed future installs its handlers on its first poll, and the
     // report is the readiness line that supervisors and tests wait for, so a
@@ -938,7 +919,11 @@ where
     if let Some(runtime) = tun_fd_runtime.take() {
         runtime.stop().await;
     }
-    stop_running_core(running).await?;
+    let _ = cancel.send(true);
+    while tasks.join_next().await.is_some() {}
+    let mut core = std::sync::Arc::try_unwrap(core)
+        .map_err(|_| CliError::Tool("control service still holds the core".into()))?;
+    core.stop().await?;
 
     Ok(())
 }
@@ -964,7 +949,10 @@ where
             let mut stdout = io::stdout().lock();
             tools::run_uuid(input.as_deref(), &mut stdout)
         }
-        CliArgs::X25519 { input, std_encoding } => {
+        CliArgs::X25519 {
+            input,
+            std_encoding,
+        } => {
             let mut stdout = io::stdout().lock();
             tools::run_x25519(input.as_deref(), std_encoding, &mut stdout)
         }
@@ -992,11 +980,9 @@ where
             let mut stdout = io::stdout().lock();
             tools::run_tls(&command, &mut stdout)
         }
+        CliArgs::Grpc { args } => grpc::execute(&args).await,
         CliArgs::Api { invocation } => control::execute_api(&invocation).await,
-        CliArgs::Convert { .. } => Err(CliError::Tool(
-            "config protobuf conversion is not supported by xray-rust; pass JSON directly to config check or run"
-                .to_owned(),
-        )),
+        CliArgs::Convert { args } => convert::execute(&args).await,
         CliArgs::Run(args) => run_run_command(args, shutdown).await,
     }
 }
@@ -1006,8 +992,9 @@ where
     F: Future<Output = ()>,
 {
     if args.dump {
-        let dumped =
-            merge::dump(&args).map_err(|error| CliError::StartupFailed(error.to_string()))?;
+        let dumped = merge::dump(&args)
+            .await
+            .map_err(|error| CliError::StartupFailed(error.to_string()))?;
         print!("{dumped}");
         io::stdout().flush().map_err(CliError::io_output)?;
         return Ok(());
@@ -1017,6 +1004,7 @@ where
         legacy_config: args.legacy_config,
     };
     let loaded = merge::load(&args, options)
+        .await
         .map_err(|error| CliError::StartupFailed(format!("Failed to start: {error}")))?;
     if !loaded.diagnostics.is_empty() {
         eprintln!("{}", format_config_warnings(&loaded.diagnostics));
@@ -1031,12 +1019,17 @@ where
     let control_socket = args
         .control_socket
         .or_else(|| env::var_os("XRAY_CONTROL_SOCKET").map(PathBuf::from));
-    run_with_options_and_shutdown(loaded.config, control_socket.as_deref(), shutdown)
-        .await
-        .map_err(|error| match error {
-            CliError::Output { .. } | CliError::StartupFailed(_) => error,
-            other => startup_error(other),
-        })
+    run_services(
+        loaded.config,
+        control_socket.as_deref(),
+        loaded.grpc,
+        shutdown,
+    )
+    .await
+    .map_err(|error| match error {
+        CliError::Output { .. } | CliError::StartupFailed(_) => error,
+        other => startup_error(other),
+    })
 }
 
 fn startup_error(error: CliError) -> CliError {
@@ -1044,115 +1037,15 @@ fn startup_error(error: CliError) -> CliError {
 }
 
 fn help_text(topic: &[String]) -> Result<String, CliError> {
-    let Some(first) = topic.first() else {
-        return Ok(HELP_ROOT.to_owned());
-    };
-    let text = match first.as_str() {
-        "run" if topic.len() == 1 => HELP_RUN,
-        "version" if topic.len() == 1 => HELP_VERSION,
-        "uuid" if topic.len() == 1 => HELP_UUID,
-        "x25519" if topic.len() == 1 => HELP_X25519,
-        "wg" if topic.len() == 1 => HELP_WG,
-        "mldsa65" if topic.len() == 1 => HELP_MLDSA65,
-        "mlkem768" if topic.len() == 1 => HELP_MLKEM768,
-        "vlessenc" if topic.len() == 1 => HELP_VLESSENC,
-        "base64" if topic.len() == 1 => HELP_BASE64,
-        "base64" if topic.len() == 2 && topic[1] == "encode" => HELP_BASE64_ENCODE,
-        "base64" if topic.len() == 2 && topic[1] == "decode" => HELP_BASE64_DECODE,
-        "tls" if topic.len() == 1 => HELP_TLS,
-        "tls" if topic.len() == 2 && topic[1] == "cert" => HELP_TLS_CERT,
-        "tls" if topic.len() == 2 && topic[1] == "hash" => HELP_TLS_HASH,
-        "tls" if topic.len() == 2 && topic[1] == "ping" => HELP_TLS_PING,
-        "tls" if topic.len() == 2 && topic[1] == "ech" => HELP_TLS_ECH,
-        "api" if topic.len() == 1 => HELP_API,
-        "convert" if topic.len() == 1 => HELP_CONVERT,
-        "config" if topic.len() == 1 => return Ok(config_help_text()),
-        _ => {
-            return Err(CliError::InvalidArguments(format!(
-                "xray-rust help {}: unknown help topic. Run 'xray-rust help'.",
-                topic.join(" ")
-            )));
-        }
-    };
-    Ok(text.to_owned())
+    match topic {
+        [name] if name == "config" => Ok(config_help_text()),
+        [name] if name == "local" => Ok(HELP_API.to_owned()),
+        _ => compat::help(topic),
+    }
 }
 
 fn config_help_text() -> String {
     "usage: xray-rust config check -config <file|-> [--json] [--geodata-dir <dir>]... [--legacy-config]\n       xray-rust config contract\n       xray-rust config example <name>\n".to_owned()
 }
 
-const HELP_ROOT: &str = "A compact, fail-closed Xray-core v26.12.22-compatible client core.
-
-Usage:
-
-\txray-rust <command> [arguments]
-
-The commands are:
-
-\trun          Run xray-rust with config, the default command
-\tversion      Show current version of xray-rust
-\tapi          Call the local control plane of a running xray-rust
-\tbase64       Encode and decode Base64
-\tconvert      Convert configs (protobuf conversion is outside client scope)
-\ttls          TLS tools
-\tuuid         Generate UUIDv4 or UUIDv5 (VLESS)
-\tx25519       Generate key pair for X25519 key exchange (REALITY, VLESS Encryption)
-\twg           Generate key pair for X25519 key exchange (WireGuard)
-\tmldsa65      Generate key pair for ML-DSA-65 post-quantum signature (REALITY)
-\tmlkem768     Generate key pair for ML-KEM-768 post-quantum key exchange (VLESS Encryption)
-\tvlessenc     Generate decryption/encryption json pair (VLESS Encryption)
-\tconfig       Validate configurations and inspect the executable config contract
-
-Use \"xray-rust help <command>\" for more information about a command.
-";
-
-const HELP_RUN: &str = "usage: xray-rust run [-c config.json]... [-confdir dir] [-format json] [-test] [-dump] [--legacy-config] [--control-socket path]
-
-Run xray-rust with config, the default command.
-
-The -config, -c flags set the config files for xray-rust. Multiple assign is
-accepted. The -confdir=dir flag sets a dir with multiple json config.
-The -format=json flag sets the format of config files. Default \"auto\".
-The -test flag tells xray-rust to test config files only, without launching
-the server. The -dump flag tells xray-rust to print the merged config.
-The --control-socket flag opens a local Unix control socket (or set
-XRAY_CONTROL_SOCKET). The --legacy-config flag is explicit opt-in for removed
-legacy outbound forms.
-";
-
-const HELP_VERSION: &str =
-    "usage: xray-rust version\n\nVersion prints the build information for xray-rust.\n";
-
-const HELP_UUID: &str = "usage: xray-rust uuid [-i \"example\"]\n\nGenerate UUIDv4 or UUIDv5 (VLESS).\n\nUUIDv4 (random): xray-rust uuid\n\nUUIDv5 (from input): xray-rust uuid -i \"example\"\n";
-
-const HELP_X25519: &str = "usage: xray-rust x25519 [-i \"private key (base64.RawURLEncoding)\"] [--std-encoding]\n\nGenerate key pair for X25519 key exchange (REALITY, VLESS Encryption).\n\nRandom: xray-rust x25519\n\nFrom private key: xray-rust x25519 -i \"private key (base64.RawURLEncoding)\"\nFor Std Encoding: xray-rust x25519 --std-encoding\n";
-
-const HELP_WG: &str = "usage: xray-rust wg [-i \"private key (base64.StdEncoding)\"]\n\nGenerate key pair for X25519 key exchange (WireGuard).\n\nRandom: xray-rust wg\n\nFrom private key: xray-rust wg -i \"private key (base64.StdEncoding)\"\n";
-
-const HELP_MLDSA65: &str = "usage: xray-rust mldsa65 [-i \"seed (base64.RawURLEncoding)\"]\n\nGenerate key pair for ML-DSA-65 post-quantum signature (REALITY).\n\nRandom: xray-rust mldsa65\n\nFrom seed: xray-rust mldsa65 -i \"seed (base64.RawURLEncoding)\"\n";
-
-const HELP_MLKEM768: &str = "usage: xray-rust mlkem768 [-i \"seed (base64.RawURLEncoding)\"]\n\nGenerate key pair for ML-KEM-768 post-quantum key exchange (VLESS Encryption).\n\nRandom: xray-rust mlkem768\n\nFrom seed: xray-rust mlkem768 -i \"seed (base64.RawURLEncoding)\"\n";
-
-const HELP_VLESSENC: &str =
-    "usage: xray-rust vlessenc\n\nGenerate decryption/encryption json pair (VLESS Encryption).\n";
-
-const HELP_BASE64: &str = "xray-rust base64 provides tools to encode and decode arbitrary bytes.\n\nUsage:\n\n\txray-rust base64 <command> [arguments]\n\nThe commands are:\n\n\tencode       Encode as Base64\n\tdecode       Decode Base64\n\nUse \"xray-rust help base64 <command>\" for more information about a command.\n";
-
-const HELP_BASE64_ENCODE: &str = "usage: xray-rust base64 encode [-gzip] <input-file | - | stdin:>\n\nEncode input-file as Base64 with the base64: prefix.\nPass \"-\" or \"stdin:\" to read stdin.\nUse -gzip to compress and output base64+gzip:.\n";
-
-const HELP_BASE64_DECODE: &str = "usage: xray-rust base64 decode [-gzip] <value | - | stdin:> [output-file]\n\nDecode a Base64 value, or pass \"-\" or \"stdin:\" to read stdin.\nWrite to output-file, or stdout if omitted.\nAccepts base64:, base64+gzip:, or no prefix; gzip is enabled by base64+gzip: or -gzip.\n";
-
-const HELP_TLS: &str = "xray-rust tls provides tools for TLS.\n\nUsage:\n\n\txray-rust tls <command> [arguments]\n\nThe commands are:\n\n\tcert         Generate TLS certificates\n\tping         Ping the domain with TLS handshake\n\thash         Calculate TLS certificate hash.\n\tech          Generate TLS-ECH certificates (outside client scope)\n\nUse \"xray-rust help tls <command>\" for more information about a command.\n";
-
-const HELP_TLS_CERT: &str = "usage: xray-rust tls cert [--ca] [--domain=example.com] [--expire=240h]\n\nGenerate TLS certificates.\n\nArguments:\n\n\t-domain=domain_name  The domain name for the certificate (repeatable)\n\t-name=common_name   The common name for the certificate\n\t-org=organization   The organization name for the certificate\n\t-ca                  Whether this certificate is a CA\n\t-json                Print certificate in JSON format (default true)\n\t-file                Save certificate and key as <file>.crt/<file>.key\n\t-expire              Expire time of the certificate (default 2160h)\n";
-
-const HELP_TLS_HASH: &str =
-    "usage: xray-rust tls hash --cert <cert.pem>\n\nCalculate TLS certificate hash.\n";
-
-const HELP_TLS_PING: &str = "usage: xray-rust tls ping [-ip <ip>] <domain>\n\nPing the domain with TLS handshake.\nArguments:\n\n\t-ip  The IP address of the domain.\n";
-
-const HELP_TLS_ECH: &str = "usage: xray-rust tls ech [--serverName (string)] [--pem] [-i \"ECHServerKeys (base64.StdEncoding)\"]\n\nTLS-ECH server key generation is outside the client-parity subset.\n";
-
-const HELP_API: &str = "xray-rust api provides local control-plane commands for a running xray-rust process.\n\nUsage:\n\n\txray-rust api <command> [arguments]\n\nThe commands are:\n\n\tstatus        Retrieve core process state\n\tstats         Retrieve outbound accounting and TUN statistics\n\tstatssys      Retrieve process and TUN statistics\n\tlsi           List inbounds\n\tlso           List outbounds\n\tbi            Retrieve balancer/selector and outbound health information\n\tbo            Override or remove a balancer target\n\tconnections   List active/opening managed connections\n\trouting       Show active routing policy revision\n\tclose-connection  Cancel one active connection by id\n\tnetwork-changed   Apply the host's one network-change report\n\tprobe         Probe an outbound URL once\n\trebind        Rebind WireGuard, Hysteria or QUIC carriers\n\nCommon arguments:\n\n\t-s, -server, --control-socket <path>  Local Unix control socket path\n\t-t, -timeout <seconds>                Dial/request timeout (default 3)\n\t-json                                 Accepted for compatibility; output is JSON\n\nStart a controllable core with: xray-rust run -c config.json --control-socket /tmp/xray-rust.sock\nOr set XRAY_CONTROL_SOCKET. The gRPC API server and server-management commands (add/remove inbounds, users, rules, stats reset, remote logger restart) remain outside client scope.\n";
-
-const HELP_CONVERT: &str = "usage: xray-rust convert pb|json ...\n\nProtobuf config conversion is not supported by xray-rust. JSON and JSONC configs are consumed directly by config check and run.\n";
+const HELP_API: &str = "xray-rust api provides local control-plane commands for a running xray-rust process.\n\nUsage:\n\n\txray-rust api <command> [arguments]\n\nThe commands are:\n\n\tstatus        Retrieve core process state\n\tstats         Retrieve outbound accounting and TUN statistics\n\tstatssys      Retrieve process and TUN statistics\n\tlsi           List inbounds\n\tlso           List outbounds\n\tbi            Retrieve balancer/selector and outbound health information\n\tbo            Override or remove a balancer target\n\tconnections   List active/opening managed connections\n\trouting       Show active routing policy revision\n\tclose-connection  Cancel one active connection by id\n\tnetwork-changed   Apply the host's one network-change report\n\tprobe         Probe an outbound URL once\n\trebind        Rebind WireGuard, Hysteria or QUIC carriers\n\nCommon arguments:\n\n\t-s, -server, --control-socket <path>  Local Unix control socket path\n\t-t, -timeout <seconds>                Dial/request timeout (default 3)\n\t-json                                 Accepted for compatibility; output is JSON\n\nStart a controllable core with: xray-rust run -c config.json --control-socket /tmp/xray-rust.sock\nOr set XRAY_CONTROL_SOCKET. For gRPC monitoring, configure api.listen on loopback and use api statsquery --server=127.0.0.1:8080.\n";

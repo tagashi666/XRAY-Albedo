@@ -41,7 +41,7 @@ fn chain_config(upstream_port: u16, pass: &str, upstream_inbound: bool) -> CoreC
         ]}}
     }}"#
     );
-    parse_xray_json_legacy(&raw)
+    xray_config::parse_xray_json(&raw)
         .expect("synthetic SOCKS chain config parses")
         .config
 }
@@ -403,8 +403,12 @@ async fn socks_outbound_udp_unspecified_relay_uses_the_connected_server_candidat
                 "user": "synthetic-user", "pass": "synthetic-pass"
             }, "streamSettings": {"sockopt": {"happyEyeballs": {"tryDelayMs": 10}}}}]
         });
-        let mut core =
-            Core::new(parse_xray_json_legacy(&profile.to_string()).unwrap().config).unwrap();
+        let mut core = Core::new(
+            xray_config::parse_xray_json(&profile.to_string())
+                .unwrap()
+                .config,
+        )
+        .unwrap();
         core.start().await.unwrap();
         let client = UdpClient::associate(core.inbound_addr(Some("client-in")).unwrap()).await;
         client.send(SYNTHETIC_UDP_TARGET, b"fallback").await;
@@ -429,11 +433,8 @@ async fn socks_runtime_tun_udp_and_dns_against_pinned_xray() {
         let upstream = spawn_observed_udp_dns_a_server(Ipv4Addr::LOCALHOST).await;
         let probe = upstream.probe();
         let (echo, _echo) = crate::hysteria_support::udp_echo().await;
-        let settings = reference::outbound_settings(
-            reference::Form::Flat,
-            server.password,
-            Some((reference::USER, reference::PASS)),
-        );
+        let settings =
+            reference::outbound_settings(server.password, Some((reference::USER, reference::PASS)));
         let mut profile = reference::profile(settings, false);
         profile["dns"] = serde_json::json!({
             "queryStrategy":"UseIPv4", "hosts":{"bootstrap.example":"127.0.0.1"},
@@ -446,7 +447,9 @@ async fn socks_runtime_tun_udp_and_dns_against_pinned_xray() {
                 .with_socket_protector(protector.clone()),
         );
         let mut core = Core::with_transport_dialer_and_tun_options(
-            parse_xray_json_legacy(&profile.to_string()).unwrap().config,
+            xray_config::parse_xray_json(&profile.to_string())
+                .unwrap()
+                .config,
             dialer,
             TunRuntimeOptions {
                 dns_bootstrap: DnsBootstrapMode::StaticOnly,
@@ -561,7 +564,7 @@ async fn socks_outbound_udp_associates_over_a_transport_and_names_its_server() {
             }, "streamSettings": {"network": "httpupgrade",
                 "httpupgradeSettings": {"path": "/socks-upgrade"}}}]
         });
-        let mut core = Core::new(parse_xray_json_legacy(&profile.to_string()).unwrap().config).unwrap();
+        let mut core = Core::new(xray_config::parse_xray_json(&profile.to_string()).unwrap().config).unwrap();
         core.start().await.unwrap();
         let client = UdpClient::associate(core.inbound_addr(Some("client-in")).unwrap()).await;
         client.send(SYNTHETIC_UDP_TARGET, b"upgraded").await;
@@ -610,8 +613,12 @@ async fn socks_outbound_udp_moves_on_from_a_relay_of_the_other_family() {
                 "user": "synthetic-user", "pass": "synthetic-pass"
             }}]
         });
-        let mut core =
-            Core::new(parse_xray_json_legacy(&profile.to_string()).unwrap().config).unwrap();
+        let mut core = Core::new(
+            xray_config::parse_xray_json(&profile.to_string())
+                .unwrap()
+                .config,
+        )
+        .unwrap();
         core.start().await.unwrap();
         let client = UdpClient::associate(core.inbound_addr(Some("client-in")).unwrap()).await;
         client.send(SYNTHETIC_UDP_TARGET, b"next family").await;

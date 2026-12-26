@@ -1,0 +1,105 @@
+{
+  "outbounds": [
+    {
+      "protocol": "blackhole",
+      "tag": "p0",
+      "settings": {}
+    },
+    {
+      "protocol": "blackhole",
+      "tag": "p1",
+      "settings": {
+        "response": {
+          "type": "custom",
+          "customResponseData": "SGk="
+        }
+      }
+    },
+    {
+      "protocol": "dns",
+      "tag": "p2",
+      "settings": {}
+    },
+    {
+      "protocol": "dns",
+      "tag": "p3",
+      "settings": {
+        "rewriteAddress": "1.1.1.1",
+        "rewritePort": 53,
+        "rewriteNetwork": "tcp",
+        "userLevel": 2,
+        "rules": [
+          {
+            "action": "return",
+            "rCode": 5,
+            "qType": "1,28",
+            "domain": [
+              "domain:example.org"
+            ]
+          },
+          {
+            "action": "drop",
+            "qType": "15-17"
+          },
+          {
+            "action": "direct"
+          }
+        ]
+      }
+    },
+    {
+      "protocol": "shadowsocks",
+      "tag": "p4",
+      "settings": {
+        "address": "example.org",
+        "port": 443,
+        "method": "aes-128-gcm",
+        "password": "example"
+      }
+    },
+    {
+      "protocol": "shadowsocks",
+      "tag": "p5",
+      "settings": {
+        "address": "example.org",
+        "port": 443,
+        "method": "2022-blake3-aes-128-gcm",
+        "password": "AAECAwQFBgcICQoLDA0ODw=="
+      }
+    },
+    {
+      "tag": "legacy",
+      "protocol": "dns",
+      "settings": {
+        "address": "9.9.9.9",
+        "network": "udp",
+        "nonIPQuery": "reject",
+        "blockTypes": [
+          15,
+          16
+        ]
+      }
+    },
+    {
+      "tag": "http-reply",
+      "protocol": "blackhole",
+      "settings": {
+        "response": {
+          "type": "http"
+        }
+      }
+    },
+    {
+      "tag": "chacha",
+      "protocol": "shadowsocks",
+      "settings": {
+        "address": "example.org",
+        "port": 8443,
+        "method": "chacha20-ietf-poly1305",
+        "password": "test",
+        "level": 1,
+        "email": "test@example.org"
+      }
+    }
+  ]
+}

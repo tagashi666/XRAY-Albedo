@@ -5,7 +5,11 @@ mod geodata_wire;
 mod json_comments;
 pub use json_comments::strip as strip_json_comments;
 mod json_raw;
+#[doc(hidden)]
+pub use json_raw::parse_json as parse_preserving_h2_params;
 mod model;
+mod system_hosts;
+pub use system_hosts::read_system_hosts;
 mod parser;
 pub mod profile_import;
 mod surface;

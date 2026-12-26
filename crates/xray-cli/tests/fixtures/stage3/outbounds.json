@@ -1,0 +1,63 @@
+{
+  "outbounds": [
+    {
+      "tag": "http",
+      "protocol": "http",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "level": 2,
+        "email": "test@example.org",
+        "user": "alice",
+        "pass": "abc"
+      }
+    },
+    {
+      "tag": "socks",
+      "protocol": "socks",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "level": 2,
+        "email": "test@example.org",
+        "user": "alice",
+        "pass": "abc"
+      }
+    },
+    {
+      "tag": "trojan",
+      "protocol": "trojan",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "level": 2,
+        "email": "test@example.org",
+        "password": "abc"
+      }
+    },
+    {
+      "tag": "vless",
+      "protocol": "vless",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "level": 2,
+        "email": "test@example.org",
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none"
+      }
+    },
+    {
+      "tag": "vmess",
+      "protocol": "vmess",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "level": 2,
+        "email": "test@example.org",
+        "id": "00000000-0000-4000-8000-000000000001",
+        "security": "auto"
+      }
+    }
+  ]
+}

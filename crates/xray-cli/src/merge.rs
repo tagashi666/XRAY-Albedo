@@ -6,19 +6,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use serde::Serialize;
 use serde_json::Value;
 use xray_config::{CoreConfig, Diagnostic, ParseOptions};
 
-use crate::{CliError, RunArgs};
+use crate::{remote::Endpoint, CliError, RunArgs};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigSource {
+    Remote(Endpoint),
     Stdin,
     File(PathBuf),
 }
 
 #[derive(Debug, Clone)]
 pub struct LoadedRunConfig {
+    pub(crate) grpc: crate::grpc::Settings,
     pub config: CoreConfig,
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -35,12 +37,22 @@ pub fn resolve_sources(args: &RunArgs) -> Result<Vec<ConfigSource>, CliError> {
             }
             stdin_seen = true;
             sources.push(ConfigSource::Stdin);
+        } else if let Some(endpoint) = Endpoint::parse(path)? {
+            sources.push(ConfigSource::Remote(endpoint));
         } else {
             sources.push(ConfigSource::File(PathBuf::from(path)));
         }
     }
 
-    if let Some(dir) = &args.config_dir {
+    let env_dir = env::var_os("xray.location.confdir")
+        .or_else(|| env::var_os("XRAY_LOCATION_CONFDIR"))
+        .map(PathBuf::from);
+    if let Some(dir) = args
+        .config_dir
+        .as_ref()
+        .filter(|d| d.is_dir())
+        .or_else(|| env_dir.as_ref().filter(|d| d.is_dir()))
+    {
         let entries = fs::read_dir(dir).map_err(|source| CliError::ReadConfig {
             path: dir.clone(),
             source,
@@ -62,7 +74,13 @@ pub fn resolve_sources(args: &RunArgs) -> Result<Vec<ConfigSource>, CliError> {
 
     if sources.is_empty() {
         if let Ok(cwd) = env::current_dir() {
-            for name in ["config.json", "config.jsonc"] {
+            for name in [
+                "config.json",
+                "config.jsonc",
+                "config.toml",
+                "config.yaml",
+                "config.yml",
+            ] {
                 let candidate = cwd.join(name);
                 if candidate.is_file() {
                     sources.push(ConfigSource::File(candidate));
@@ -73,12 +91,24 @@ pub fn resolve_sources(args: &RunArgs) -> Result<Vec<ConfigSource>, CliError> {
     }
 
     if sources.is_empty() {
+        let location = env::var_os("xray.location.config")
+            .or_else(|| env::var_os("XRAY_LOCATION_CONFIG"))
+            .map(PathBuf::from)
+            .or_else(|| env::current_exe().ok()?.parent().map(Path::to_path_buf));
+        if let Some(candidate) = location
+            .map(|p| p.join("config.json"))
+            .filter(|p| p.is_file())
+        {
+            sources.push(ConfigSource::File(candidate));
+        }
+    }
+
+    if sources.is_empty() {
         if !io::stdin().is_terminal() {
             sources.push(ConfigSource::Stdin);
         } else {
             return Err(CliError::InvalidArguments(
-                "no config files specified and no config.json/config.jsonc found in the working directory"
-                    .to_owned(),
+                "no config files specified and no default configuration found".to_owned(),
             ));
         }
     }
@@ -86,28 +116,110 @@ pub fn resolve_sources(args: &RunArgs) -> Result<Vec<ConfigSource>, CliError> {
 }
 
 fn extension_matches_format(path: &Path, format: &str) -> bool {
-    let extension = path
+    let ext = path
         .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase);
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
     match format.to_ascii_lowercase().as_str() {
-        "auto" => matches!(extension.as_deref(), Some("json" | "jsonc")),
-        "json" | "jsonc" => matches!(extension.as_deref(), Some("json" | "jsonc")),
-        _ => false,
+        "json" => matches!(ext, "json" | "jsonc"),
+        "toml" => ext == "toml",
+        "yaml" | "yml" => matches!(ext, "yaml" | "yml"),
+        _ => matches!(ext, "json" | "jsonc" | "toml" | "yaml" | "yml"),
     }
 }
 
-fn validate_format(format: &str) -> Result<(), CliError> {
-    match format.to_ascii_lowercase().as_str() {
-        "auto" | "json" | "jsonc" => Ok(()),
-        other => Err(CliError::Tool(format!(
-            "unsupported config format `{other}`; xray-rust supports JSON and JSONC configuration input"
-        ))),
+async fn documents(
+    args: &RunArgs,
+    sources: &[ConfigSource],
+) -> Result<Vec<(String, String)>, CliError> {
+    let format = args.format.to_ascii_lowercase();
+    if !args.dump
+        && !matches!(
+            format.as_str(),
+            "auto" | "json" | "jsonc" | "yaml" | "yml" | "toml"
+        )
+    {
+        return Err(CliError::Tool(format!(
+            "unsupported config format {format}"
+        )));
     }
+    let strict = env::var("xray.json.strict")
+        .or_else(|_| env::var("XRAY_JSON_STRICT"))
+        .as_deref()
+        == Ok("true");
+    let mut docs = Vec::with_capacity(sources.len());
+    for source in sources {
+        if args.dump {
+            if let ConfigSource::File(path) = source {
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if !matches!(ext.as_str(), "json" | "jsonc" | "yaml" | "yml" | "toml") {
+                    continue;
+                }
+            }
+        }
+        let (name, raw) = read_source(source).await?;
+        // GetMergedConfig derives the decoder from each file even when
+        // -format was supplied to filter the directory.
+        let kind = if format == "auto" || args.dump {
+            Path::new(&name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("json")
+                .to_ascii_lowercase()
+        } else {
+            format.clone()
+        };
+        let value: Value = match kind.as_str() {
+            "yaml" | "yml" => {
+                let converted = yaml_scalars(&raw);
+                let mut value: serde_yaml_ng::Value =
+                    serde_yaml_ng::from_str(&converted).map_err(|e| {
+                        CliError::Tool(format!("failed to parse YAML config {name}: {e}"))
+                    })?;
+                value.apply_merge().map_err(|e| {
+                    CliError::Tool(format!("failed to merge YAML config {name}: {e}"))
+                })?;
+                serde_json::to_value(value)
+                    .map_err(|e| CliError::Tool(format!("invalid YAML mapping: {e}")))?
+            }
+            "toml" => toml_json(toml::from_str(&raw).map_err(|e| {
+                CliError::Tool(format!(
+                    "failed to parse TOML config {name}: {}",
+                    e.message()
+                ))
+            })?),
+            "pb" | "protobuf" => {
+                return Err(CliError::Tool(
+                    "protobuf configuration is not supported".into(),
+                ))
+            }
+            _ => {
+                if strict {
+                    serde_json::from_str::<serde::de::IgnoredAny>(&raw).map_err(|e| {
+                        CliError::Tool(format!("invalid strict JSON config {name}: {e}"))
+                    })?;
+                }
+                docs.push((name, raw));
+                continue;
+            }
+        };
+        if !value.is_object() {
+            return Err(CliError::Tool(format!(
+                "expected a config object in {name}"
+            )));
+        }
+        docs.push((name, value.to_string()));
+    }
+    Ok(docs)
 }
 
-fn read_source(source: &ConfigSource) -> Result<(String, String), CliError> {
+async fn read_source(source: &ConfigSource) -> Result<(String, String), CliError> {
     match source {
+        ConfigSource::Remote(endpoint) => endpoint.read().await,
         ConfigSource::Stdin => {
             let mut raw = String::new();
             io::stdin().read_to_string(&mut raw).map_err(|source| {
@@ -147,34 +259,46 @@ fn geodata_dirs(sources: &[ConfigSource]) -> Vec<PathBuf> {
     dirs
 }
 
-pub fn load(args: &RunArgs, options: ParseOptions) -> Result<LoadedRunConfig, CliError> {
-    validate_format(&args.format)?;
+pub async fn load(args: &RunArgs, options: ParseOptions) -> Result<LoadedRunConfig, CliError> {
     let sources = resolve_sources(args)?;
-    let docs = sources
-        .iter()
-        .map(read_source)
-        .collect::<Result<Vec<_>, _>>()?;
+    let binary = matches!(args.format.to_ascii_lowercase().as_str(), "pb" | "protobuf")
+        || (args.format.eq_ignore_ascii_case("auto")
+            && args
+                .config_paths
+                .iter()
+                .any(|p| crate::convert::is_binary(p)));
+    let docs = if binary {
+        if sources.len() != 1 || args.config_paths.len() != 1 {
+            return Err(CliError::Tool(
+                "Only one protobuf config file is allowed".into(),
+            ));
+        }
+        let bytes = crate::convert::read(&args.config_paths[0]).await?;
+        vec![("protobuf".into(), crate::config_pb::runtime_json(&bytes)?)]
+    } else {
+        documents(args, &sources).await?
+    };
     let dirs = geodata_dirs(&sources);
 
     let raw = if docs.len() == 1 {
         docs[0].1.clone()
     } else {
-        let mut merged: Option<Value> = None;
-        for (index, (name, text)) in docs.iter().enumerate() {
-            let value = parse_json_document(name, text)?;
-            if index == 0 {
-                merged = Some(value);
-            } else if let Some(base) = merged.as_mut() {
-                merge_document(base, value, name)?;
-            }
-        }
-        let merged = merged.expect("at least one config document");
-        let raw = serde_json::to_string(&merged).map_err(|error| {
-            CliError::Tool(format!("failed to serialize merged config: {error}"))
-        })?;
-        raw
+        let merged = merge_docs(&docs)?;
+        config_text(&merged)?
     };
 
+    let mut grpc = crate::grpc::Settings::parse(
+        &parse_json_document("api", &raw)?,
+        sources.iter().any(|s| matches!(s, ConfigSource::Remote(_))),
+    )?;
+    grpc.dirs = dirs.clone();
+    grpc.options = options;
+    let raw = if args.test {
+        let value = parse_json_document("run -test", &raw)?;
+        crate::config_pb::dns::validation_text(&value, true)?
+    } else {
+        raw
+    };
     let parsed = if options.legacy_config {
         xray_config::parse_xray_json_with_geodata_dirs_and_options(&raw, &dirs, options)
     } else {
@@ -182,41 +306,32 @@ pub fn load(args: &RunArgs, options: ParseOptions) -> Result<LoadedRunConfig, Cl
     }
     .map_err(|error| CliError::ConfigParse(crate::format_diagnostics(&error.diagnostics)))?;
 
+    let mut diagnostics = parsed.diagnostics;
+    diagnostics.retain(|d| !grpc.handles_warning(d.path.as_deref()));
     Ok(LoadedRunConfig {
+        grpc,
         config: parsed.config,
-        diagnostics: parsed.diagnostics,
+        diagnostics,
     })
 }
 
-pub fn dump(args: &RunArgs) -> Result<String, CliError> {
-    validate_format(&args.format)?;
+pub async fn dump(args: &RunArgs) -> Result<String, CliError> {
     let sources = resolve_sources(args)?;
-    let docs = sources
-        .iter()
-        .map(read_source)
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut merged: Option<Value> = None;
-    for (index, (name, text)) in docs.iter().enumerate() {
-        let value = parse_json_document(name, text)?;
-        if index == 0 {
-            merged = Some(value);
-        } else if let Some(base) = merged.as_mut() {
-            merge_document(base, value, name)?;
-        }
-    }
-    let merged = merged.expect("at least one config document");
-    serde_json::to_string_pretty(&merged)
-        .map(|text| format!("{text}\n"))
-        .map_err(|error| CliError::Tool(format!("failed to serialize merged config: {error}")))
+    let docs = documents(args, &sources).await?;
+    crate::dump::merged(&docs)
 }
 
 fn parse_json_document(name: &str, raw: &str) -> Result<Value, CliError> {
     let stripped = xray_config::strip_json_comments(raw);
-    serde_json::from_str(&stripped)
+    xray_config::parse_preserving_h2_params(&stripped)
         .map_err(|error| CliError::Tool(format!("failed to parse config `{name}`: {error}")))
 }
 
-fn merge_document(base: &mut Value, next: Value, file_name: &str) -> Result<(), CliError> {
+pub(super) fn merge_document(
+    base: &mut Value,
+    next: Value,
+    file_name: &str,
+) -> Result<(), CliError> {
     let Some(base_object) = base.as_object_mut() else {
         return Err(CliError::Tool(
             "the first configuration document must be a JSON object".to_owned(),
@@ -232,6 +347,14 @@ fn merge_document(base: &mut Value, next: Value, file_name: &str) -> Result<(), 
             // Go's pointer fields stay nil for an explicit null override, so
             // Xray leaves the earlier value in place.
             continue;
+        }
+        if matches!(key.as_str(), "inbounds" | "outbounds")
+            && value.as_array().is_some_and(Vec::is_empty)
+        {
+            continue;
+        }
+        if base_object.get(key).is_some_and(Value::is_null) {
+            base_object.remove(key);
         }
         match key.as_str() {
             "env" => {
@@ -292,7 +415,7 @@ fn merge_document(base: &mut Value, next: Value, file_name: &str) -> Result<(), 
     Ok(())
 }
 
-/// Updates an entry with the same non-empty `tag`; otherwise appends it or,
+/// Updates an entry with the same `tag`; otherwise appends it or,
 /// for outbounds, returns false so the caller can prepend it as Xray does.
 fn merge_tagged_array_entry(
     base: &mut Vec<Value>,
@@ -300,20 +423,145 @@ fn merge_tagged_array_entry(
     allow_prepend: bool,
     tail: bool,
 ) -> bool {
-    let tag = entry.get("tag").and_then(Value::as_str);
-    if let Some(tag) = tag {
-        if let Some(existing) = base
-            .iter_mut()
-            .find(|candidate| candidate.get("tag").and_then(Value::as_str) == Some(tag))
-        {
-            *existing = entry.clone();
-            return true;
-        }
+    let tag = entry.get("tag").and_then(Value::as_str).unwrap_or_default();
+    if let Some(existing) = base.iter_mut().find(|candidate| {
+        candidate
+            .get("tag")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            == tag
+    }) {
+        *existing = entry.clone();
+        return true;
     }
     if allow_prepend && !tail {
         false
     } else {
         base.push(entry.clone());
         true
+    }
+}
+
+pub async fn conversion_input(paths: &[String]) -> Result<Value, CliError> {
+    // convert consumes only explicit inputs, independently of run discovery.
+    let mut sources = Vec::new();
+    for path in paths {
+        sources.push(if path == "stdin:" || path == "-" {
+            ConfigSource::Stdin
+        } else if let Some(remote) = Endpoint::parse(path)? {
+            ConfigSource::Remote(remote)
+        } else {
+            ConfigSource::File(path.into())
+        });
+    }
+    merge_docs(&documents(&RunArgs::default(), &sources).await?)
+}
+
+fn merge_docs(docs: &[(String, String)]) -> Result<Value, CliError> {
+    let mut iter = docs.iter();
+    let (name, text) = iter
+        .next()
+        .ok_or_else(|| CliError::Tool("no configs".into()))?;
+    let mut base = parse_json_document(name, text)?;
+    for (name, text) in iter {
+        merge_document(&mut base, parse_json_document(name, text)?, name)?;
+    }
+    Ok(base)
+}
+
+// Re-emit the raw JSON captured by xray_config at the merge boundary.
+// RawValue validates it before writing, including for binary config input.
+struct ConfigText<'a>(&'a Value, bool);
+
+impl Serialize for ConfigText<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeMap};
+        match self.0 {
+            Value::Object(obj) => {
+                let mut map = serializer.serialize_map(Some(obj.len()))?;
+                for (key, value) in obj {
+                    if key == "h2Params" || (self.1 && key == "template") {
+                        let raw = value
+                            .as_str()
+                            .ok_or_else(|| S::Error::custom("expected raw JSON setting"))?;
+                        let raw: &serde_json::value::RawValue =
+                            serde_json::from_str(raw).map_err(S::Error::custom)?;
+                        map.serialize_entry(key, raw)?;
+                    } else {
+                        map.serialize_entry(key, &ConfigText(value, key == "xdriveSettings"))?;
+                    }
+                }
+                map.end()
+            }
+            Value::Array(values) => {
+                serializer.collect_seq(values.iter().map(|value| ConfigText(value, false)))
+            }
+            other => other.serialize(serializer),
+        }
+    }
+}
+
+pub(super) fn config_text(value: &Value) -> Result<String, CliError> {
+    serde_json::to_string(&ConfigText(value, false))
+        .map_err(|e| CliError::Tool(format!("invalid config JSON: {e}")))
+}
+
+// Xray's YAML loader resolves YAML 1.1 plain booleans and octal integers.
+// Use token positions so quotes, comments, block scalars and tags stay intact.
+fn yaml_scalars(input: &str) -> String {
+    use yaml_rust2::scanner::{Scanner, TScalarStyle, Token, TokenType};
+    let mut result = String::new();
+    let mut chars = input.char_indices().enumerate().peekable();
+    let mut cursor = 0;
+    let mut tagged = false;
+    for Token(mark, token) in Scanner::new(input.chars()) {
+        if matches!(token, TokenType::Tag(..)) {
+            tagged = true;
+            continue;
+        }
+        if matches!(token, TokenType::Anchor(..)) {
+            continue;
+        }
+        if std::mem::take(&mut tagged) {
+            continue;
+        }
+        let TokenType::Scalar(TScalarStyle::Plain, s) = token else {
+            continue;
+        };
+        let replacement = match s.as_str() {
+            "y" | "Y" | "yes" | "YES" | "Yes" | "on" | "ON" | "On" => "true".to_owned(),
+            "n" | "N" | "no" | "NO" | "No" | "off" | "OFF" | "Off" => "false".to_owned(),
+            n if n.len() > 1 && n.starts_with('0') && n.bytes().all(|c| c.is_ascii_digit()) => {
+                let Ok(v) = u64::from_str_radix(n, 8).or_else(|_| n.parse()) else {
+                    continue;
+                };
+                v.to_string()
+            }
+            _ => continue,
+        };
+        while chars.peek().is_some_and(|(i, _)| *i < mark.index()) {
+            chars.next();
+        }
+        let Some(&(_, (offset, _))) = chars.peek() else {
+            continue;
+        };
+        if offset >= cursor && input[offset..].starts_with(&s) {
+            result.push_str(&input[cursor..offset]);
+            result.push_str(&replacement);
+            cursor = offset + s.len();
+        }
+    }
+    result.push_str(&input[cursor..]);
+    result
+}
+
+fn toml_json(v: toml::Value) -> Value {
+    match v {
+        toml::Value::Datetime(t) => Value::String(t.to_string()),
+        toml::Value::Array(a) => Value::Array(a.into_iter().map(toml_json).collect()),
+        toml::Value::Table(t) => {
+            Value::Object(t.into_iter().map(|(k, v)| (k, toml_json(v))).collect())
+        }
+        other => serde_json::json!(other),
     }
 }

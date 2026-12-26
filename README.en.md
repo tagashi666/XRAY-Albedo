@@ -1,12 +1,12 @@
-# XRAY Albedo 26.11.9
+# XRAY Albedo 0.13.0
 
 [Русский](README.md) · **English**
 
 **A Rust client core with an Xray-compatible JSON configuration and SDKs for
 iOS, tvOS, macOS and Android.**
 
-[![CI](https://github.com/tagashi666/XRAY-Albedo-26.11.9/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tagashi666/XRAY-Albedo-26.11.9/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/tagashi666/XRAY-Albedo-26.11.9?sort=semver)](https://github.com/tagashi666/XRAY-Albedo-26.11.9/releases/latest)
+[![CI](https://github.com/tagashi666/XRAY-Albedo/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tagashi666/XRAY-Albedo/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/tagashi666/XRAY-Albedo?sort=semver)](https://github.com/tagashi666/XRAY-Albedo/releases/latest)
 [![License: MPL 2.0](https://img.shields.io/badge/license-MPL--2.0-blue)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-iOS%20%7C%20tvOS%20%7C%20macOS%20%7C%20Android-lightgrey)
 ![Rust](https://img.shields.io/badge/rust-1.96-orange)
@@ -19,6 +19,14 @@ iOS, tvOS, macOS and Android.**
 > [v26.12.22 migration](docs/xray-core-v26.12.22-migration.md). The fork is distributed under the Mozilla Public
 > License 2.0; upstream copyrights and notices are retained. This fork is not
 > affiliated with XTLS/Xray-core or the author of the original project.
+
+## Live management
+
+The optional Xray gRPC endpoint manages handlers, SOCKS/HTTP accounts,
+routing and statistics on loopback. Changes last for the lifetime of the
+process. Enable this unauthenticated endpoint only on a trusted host.
+
+[Example configuration](examples/albedo-management.json) · [Commands and limits](docs/albedo-management.md)
 
 ## Sponsors
 
@@ -371,6 +379,6 @@ running live tests. Report security issues privately as described in
 
 ## Star history
 
-[![Star History Chart for XRAY Albedo 26.11.9](https://api.star-history.com/svg?repos=tagashi666/XRAY-Albedo-26.11.9&type=Date)](https://star-history.com/#tagashi666/XRAY-Albedo-26.11.9&Date)
+[![Star History Chart for XRAY Albedo 26.11.9](https://api.star-history.com/svg?repos=tagashi666/XRAY-Albedo&type=Date)](https://star-history.com/#tagashi666/XRAY-Albedo&Date)
 
 [Русская версия](README.md)

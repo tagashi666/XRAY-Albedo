@@ -470,16 +470,18 @@ async fn doh_honours_429_retry_after_before_sending_another_query() {
     let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = std::sync::Arc::clone(&requests);
     let acceptor = tls.acceptor.clone();
+    let (responded, first_reply) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
+        let mut responded = Some(responded);
         let (socket, _) = listener.accept().await.unwrap();
         let mut stream = acceptor.accept(socket).await.unwrap();
         while let Some((_head, body)) = read_http_request(&mut stream).await {
             let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if n == 0 {
                 let response = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\n\r\n";
-                if stream.write_all(response).await.is_err() {
-                    break;
-                }
+                stream.write_all(response).await.unwrap();
+                stream.flush().await.unwrap();
+                responded.take().unwrap().send(()).unwrap();
             } else {
                 let answer = message::txt_answer(&body, &message::frame(&[b"after"]));
                 let response = format!(
@@ -498,6 +500,9 @@ async fn doh_honours_429_retry_after_before_sending_another_query() {
     let config = config(vec![doh_resolver(url, &tls, &["h2", "http/1.1"])], 255);
     let client = XdnsClient::connect(&config, None).await.unwrap();
     client.send(b"first").unwrap();
+    // Retry-After starts with the response. TLS setup on a busy runner
+    // must not consume the cooldown before the server has sent the 429.
+    timeout(WAIT, first_reply).await.unwrap().unwrap();
     client.send(b"second").unwrap();
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);

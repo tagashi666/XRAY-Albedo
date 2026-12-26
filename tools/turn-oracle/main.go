@@ -52,8 +52,8 @@ func main() {
 		"turn.example.com:3479",
 		"turn:turn.example.com:3478",
 		"turn://turn.example.com",
-		"turn:1.2.3.4:3478?transport=udp",
-		"turn:1.2.3.4:3478?transport=UDP",
+		"turn:192.0.2.1:3478?transport=udp",
+		"turn:192.0.2.1:3478?transport=UDP",
 		"[::1]:3478",
 		"2001:db8::1",
 		" turn.example.com:3478 ",
@@ -85,7 +85,7 @@ func main() {
 	}
 	rawSettings := []string{
 		`{"servers":[{"server":"turn.example.com","username":"u","password":"p"}]}`,
-		`{"servers":[{"server":"turn:1.2.3.4:3478?transport=udp","username":"u","password":"p"}],"timeout":1500,"lifetime":120,"idle":30,"noChannelBind":true}`,
+		`{"servers":[{"server":"turn:192.0.2.1:3478?transport=udp","username":"u","password":"p"}],"timeout":1500,"lifetime":120,"idle":30,"noChannelBind":true}`,
 		`{"servers":[{"server":"turn.example.com","username":"u","password":"p"},{"server":"[::1]:3478","username":"u2","password":"p2"}],"timeout":-5,"lifetime":0,"idle":0}`,
 		`{"servers":[{"server":"turn.example.com","username":"u","password":""}]}`,
 		`{"servers":[{"server":"turn.example.com","username":"","password":"p"}]}`,

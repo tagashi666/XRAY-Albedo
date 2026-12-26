@@ -1,0 +1,120 @@
+{
+  "routing": {
+    "balancers": [
+      {
+        "tag": "bal0",
+        "selector": [
+          "node"
+        ],
+        "fallbackTag": "direct",
+        "strategy": {
+          "type": "roundRobin"
+        }
+      },
+      {
+        "tag": "bal1",
+        "selector": [
+          "node"
+        ],
+        "fallbackTag": "direct",
+        "strategy": {
+          "type": "random"
+        }
+      },
+      {
+        "tag": "bal2",
+        "selector": [
+          "node"
+        ],
+        "fallbackTag": "direct",
+        "strategy": {
+          "type": "leastPing"
+        }
+      },
+      {
+        "tag": "bal3",
+        "selector": [
+          "node"
+        ],
+        "fallbackTag": "direct",
+        "strategy": {
+          "type": "leastLoad",
+          "settings": {
+            "expected": 2,
+            "maxRTT": "500ms",
+            "tolerance": 0.1,
+            "baselines": [
+              "100ms",
+              "1s"
+            ],
+            "costs": [
+              {
+                "match": "node",
+                "value": 2
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "rules": [
+      {
+        "type": "field",
+        "network": "tcp",
+        "balancerTag": "bal0"
+      }
+    ]
+  },
+  "outbounds": [
+    {
+      "tag": "node1",
+      "protocol": "freedom",
+      "streamSettings": {
+        "sockopt": {
+          "tcpFastOpen": true,
+          "tcpKeepAliveIdle": 20,
+          "domainStrategy": "UseIPv4",
+          "tcpMptcp": true,
+          "happyEyeballs": {
+            "prioritizeIPv6": true,
+            "tryDelayMs": 100
+          },
+          "v6only": true
+        }
+      }
+    },
+    {
+      "tag": "node2",
+      "protocol": "freedom",
+      "streamSettings": {
+        "sockopt": {
+          "tcpFastOpen": false,
+          "tcpNoDelay": true
+        }
+      }
+    },
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ],
+  "observatory": {
+    "subjectSelector": [
+      "node"
+    ],
+    "probeURL": "https://example.org/",
+    "probeInterval": "30s",
+    "enableConcurrency": true
+  },
+  "burstObservatory": {
+    "subjectSelector": [
+      "node"
+    ],
+    "pingConfig": {
+      "destination": "https://example.org/",
+      "interval": "1m",
+      "timeout": "5s",
+      "sampling": 5
+    }
+  }
+}

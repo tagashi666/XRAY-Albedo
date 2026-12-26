@@ -19,6 +19,7 @@ mod yggdrasil;
 
 use crate::BoxedTransportStream;
 use rand::Rng;
+pub use rsa::legacy_config_keys;
 use std::{fmt, io, net::SocketAddr, time::Duration};
 pub use stream::XmcStream;
 

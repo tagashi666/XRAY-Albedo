@@ -177,36 +177,17 @@ impl Drop for XrayServer {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum Form {
-    Flat,
-    Servers,
+/// Bootstrap resolves only the SOCKS server name.
+pub fn outbound_settings(port: u16, account: Option<(&str, &str)>) -> Value {
+    outbound_settings_at("bootstrap.example", port, account)
 }
 
-/// Outbound settings in either Xray form; the server name is resolved by
-/// `Bootstrap`, which rejects every other name.
-pub fn outbound_settings(form: Form, port: u16, account: Option<(&str, &str)>) -> Value {
-    outbound_settings_at(form, "bootstrap.example", port, account)
-}
-
-pub fn outbound_settings_at(
-    form: Form,
-    address: &str,
-    port: u16,
-    account: Option<(&str, &str)>,
-) -> Value {
-    match (form, account) {
-        (Form::Flat, None) => json!({"address": address, "port": port}),
-        (Form::Flat, Some((user, pass))) => {
+pub fn outbound_settings_at(address: &str, port: u16, account: Option<(&str, &str)>) -> Value {
+    match account {
+        None => json!({"address": address, "port": port}),
+        Some((user, pass)) => {
             json!({"address": address, "port": port, "user": user, "pass": pass})
         }
-        (Form::Servers, None) => {
-            json!({"servers": [{"address": address, "port": port}]})
-        }
-        (Form::Servers, Some((user, pass))) => json!({"servers": [{
-            "address": address, "port": port,
-            "users": [{"user": user, "pass": pass}]
-        }]}),
     }
 }
 

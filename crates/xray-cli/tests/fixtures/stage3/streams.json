@@ -1,0 +1,230 @@
+{
+  "outbounds": [
+    {
+      "protocol": "vless",
+      "tag": "tls",
+      "settings": {
+        "address": "example.org",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.org",
+          "alpn": [
+            "h2",
+            "http/1.1"
+          ],
+          "fingerprint": "chrome",
+          "minVersion": "1.2",
+          "maxVersion": "1.3",
+          "enableSessionResumption": true,
+          "verifyPeerCertByName": "example.org,example.net",
+          "pinnedPeerCertSha256": "abababababababababababababababababababababababababababababababab"
+        }
+      }
+    },
+    {
+      "protocol": "vless",
+      "tag": "reality",
+      "settings": {
+        "address": "example.org",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision"
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "reality",
+        "realitySettings": {
+          "serverName": "example.org",
+          "fingerprint": "chrome",
+          "password": "EStOL5Jhxxfczdi6KpXjgY2qfPQO2kRlEoU_4lARG2w",
+          "shortId": "abcd",
+          "spiderX": "/index?p=2-5&c=3"
+        }
+      }
+    },
+    {
+      "protocol": "vless",
+      "tag": "grpc",
+      "settings": {
+        "address": "example.org",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none",
+        "multiplex": {
+          "maxInnerConns": 8,
+          "xudpMaxInnerConns": 4
+        }
+      },
+      "streamSettings": {
+        "network": "grpc",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.org",
+          "alpn": [
+            "h2",
+            "http/1.1"
+          ],
+          "fingerprint": "chrome"
+        },
+        "grpcSettings": {
+          "serviceName": "test"
+        }
+      }
+    },
+    {
+      "protocol": "vless",
+      "tag": "raw",
+      "settings": {
+        "address": "example.org",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none",
+        "multiplex": {
+          "maxInnerConns": 8,
+          "xudpMaxInnerConns": 4
+        }
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.org",
+          "alpn": [
+            "h2",
+            "http/1.1"
+          ],
+          "fingerprint": "chrome"
+        },
+        "rawSettings": {}
+      }
+    },
+    {
+      "protocol": "vless",
+      "tag": "ws",
+      "settings": {
+        "address": "example.org",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none",
+        "multiplex": {
+          "maxInnerConns": 8,
+          "xudpMaxInnerConns": 4
+        }
+      },
+      "streamSettings": {
+        "network": "ws",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.org",
+          "alpn": [
+            "h2",
+            "http/1.1"
+          ],
+          "fingerprint": "chrome"
+        },
+        "wsSettings": {
+          "path": "/test?ed=1024",
+          "headers": {
+            "X-Test": "a",
+            "X-Other": "b"
+          }
+        }
+      }
+    },
+    {
+      "protocol": "vless",
+      "tag": "httpupgrade",
+      "settings": {
+        "address": "example.org",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "network": "httpupgrade",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.org"
+        },
+        "httpupgradeSettings": {
+          "host": "example.org",
+          "path": "/test"
+        }
+      }
+    },
+    {
+      "protocol": "vless",
+      "tag": "xhttp",
+      "settings": {
+        "address": "example.org",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.org"
+        },
+        "xhttpSettings": {
+          "host": "example.org",
+          "path": "/test",
+          "mode": "packet-up",
+          "xPaddingBytes": "100-300",
+          "xmux": {
+            "maxConcurrency": "4-8"
+          },
+          "h2Params": {
+            "fixture": 1
+          },
+          "downloadSettings": {
+            "network": "xhttp",
+            "address": "download.example.org",
+            "port": 443,
+            "security": "tls",
+            "tlsSettings": {
+              "serverName": "download.example.org"
+            },
+            "xhttpSettings": {
+              "path": "/download",
+              "mode": "stream-one"
+            }
+          }
+        }
+      }
+    },
+    {
+      "protocol": "vless",
+      "tag": "encrypted",
+      "settings": {
+        "address": "example.org",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "encryption": "mlkem768x25519plus.xorpub.0rtt.EStOL5Jhxxfczdi6KpXjgY2qfPQO2kRlEoU_4lARG2w"
+      }
+    },
+    {
+      "protocol": "vmess",
+      "tag": "vmess-mux",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "security": "auto",
+        "multiplex": {
+          "maxInnerConns": 3,
+          "maxReuseTimes": 25,
+          "xudpProxyUDP443": "allow"
+        }
+      }
+    }
+  ]
+}

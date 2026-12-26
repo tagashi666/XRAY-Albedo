@@ -432,6 +432,38 @@ impl Parser<'_> {
         }
 
         self.reject_unknown_fields(dns, dns_path, &surface::DNS);
+        if self
+            .nullable_string_at(dns, "script", "$.dns.script".into())
+            .is_some_and(|s| !s.is_empty())
+        {
+            self.error(
+                "$.dns.script",
+                "DNS Lua scripts support conversion and syntax checking only",
+            );
+        }
+        if let Some(servers) = dns["servers"].as_array() {
+            for (i, server) in servers.iter().enumerate() {
+                for (key, default) in [
+                    ("disableCache", Value::Bool(false)),
+                    ("serveStale", Value::Bool(false)),
+                    ("serveExpiredTTL", Value::from(0)),
+                ] {
+                    if let Some(v) = server.get(key).filter(|v| !v.is_null()) {
+                        if v != dns.get(key).unwrap_or(&default) {
+                            let path = format!("$.dns.servers[{i}].{key}");
+                            if self.legacy_config {
+                                self.warning(
+                                    &path,
+                                    "legacy mode ignores per-server cache overrides",
+                                );
+                            } else {
+                                self.error(path,"per-server cache overrides require a resolver with independent caches");
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let (query_strategy, check_system_routes) = self.parse_dns_query_strategy(dns);
         let disable_cache = self
             .optional_bool_at(dns, "disableCache", "$.dns.disableCache".to_owned())
@@ -884,6 +916,7 @@ impl Parser<'_> {
                     .is_some_and(|address| address.eq_ignore_ascii_case("fakedns")) =>
             {
                 self.reject_unknown_fields(server, path, &surface::DNS_SERVER);
+                self.nullable_string_at(server, "id", format!("{path}.id"));
                 let domains = self.parse_dns_server_domains(server, path, false);
                 let filters = self.parse_dns_server_ip_filters(server, path);
                 let strategy_path = format!("{path}.queryStrategy");
@@ -1006,6 +1039,7 @@ impl Parser<'_> {
         global_query_strategy: DnsQueryStrategy,
     ) -> Option<DnsServerConfig> {
         self.reject_unknown_fields(server, path, &surface::DNS_SERVER);
+        self.nullable_string_at(server, "id", format!("{path}.id"));
 
         let address_path = format!("{path}.address");
         let Some(address) = self.optional_string_at(server, "address", address_path.clone()) else {
@@ -1415,15 +1449,33 @@ impl Parser<'_> {
 
     pub(super) fn parse_dns_hosts(&mut self, dns: &Value) -> DomainHostIndex<DnsHostTarget> {
         let mut index = DomainHostIndex::new();
-        let Some(raw_hosts) = dns.get("hosts") else {
-            return index;
-        };
-        let Some(hosts) = raw_hosts.as_object() else {
+        let mut imported = serde_json::Map::new();
+        if self
+            .optional_bool_at(dns, "useSystemHosts", "$.dns.useSystemHosts".into())
+            .unwrap_or(false)
+        {
+            match crate::read_system_hosts() {
+                Ok(hosts) => {
+                    for (name, ips) in hosts {
+                        imported.insert(name, serde_json::json!(ips));
+                    }
+                }
+                Err(error) => self.error(
+                    "$.dns.useSystemHosts",
+                    format!("failed to read system hosts: {error}"),
+                ),
+            }
+        }
+        let explicit = dns.get("hosts").filter(|h| !h.is_null());
+        if explicit.is_some_and(|h| !h.is_object()) {
             self.error("$.dns.hosts", "field `hosts` must be an object");
-            return index;
-        };
-
-        for (host, target) in hosts {
+        }
+        for (host, target) in explicit
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .chain(&imported)
+        {
             let path = format!("$.dns.hosts.{host}");
             let Some(target) = self.parse_dns_host_target(target, &path) else {
                 continue;
@@ -1440,11 +1492,9 @@ impl Parser<'_> {
                 self.domain_matcher_budget_error(&path);
                 continue;
             }
-            index.extend(
-                matchers
-                    .into_iter()
-                    .map(|matcher| (matcher, target.clone())),
-            );
+            for matcher in matchers {
+                index.insert_dns_target(matcher, target.clone());
+            }
         }
 
         index

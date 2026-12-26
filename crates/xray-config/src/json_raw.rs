@@ -1,4 +1,4 @@
-//! JSON decoding that keeps the exact raw text of every `h2Params` value.
+//! JSON decoding that keeps the exact raw text of `h2Params` and XDrive templates.
 //!
 //! Go's `SplitHTTPConfig.H2Params` is a `json.RawMessage`: the outer config
 //! decode keeps its complete bytes, including duplicate object keys, and only
@@ -15,7 +15,16 @@ use serde_json::{Map, Number, Value};
 
 struct Preserved(Value);
 
-struct PreservedVisitor;
+struct PreservedVisitor {
+    xdrive: bool,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for PreservedVisitor {
+    type Value = Preserved;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Preserved, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
 
 impl<'de> Visitor<'de> for PreservedVisitor {
     type Value = Preserved;
@@ -77,11 +86,13 @@ impl<'de> Visitor<'de> for PreservedVisitor {
     {
         let mut map = Map::new();
         while let Some(key) = object.next_key::<String>()? {
-            if key == "h2Params" {
+            if key == "h2Params" || (self.xdrive && key == "template") {
                 let raw: Box<RawValue> = object.next_value()?;
                 map.insert(key, Value::String(raw.get().to_owned()));
             } else {
-                let value: Preserved = object.next_value()?;
+                let value = object.next_value_seed(PreservedVisitor {
+                    xdrive: key == "xdriveSettings",
+                })?;
                 map.insert(key, value.0);
             }
         }
@@ -94,10 +105,11 @@ impl<'de> Deserialize<'de> for Preserved {
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(PreservedVisitor)
+        deserializer.deserialize_any(PreservedVisitor { xdrive: false })
     }
 }
 
-pub(crate) fn parse_json(raw: &str) -> Result<Value, serde_json::Error> {
+/// Decode a JSON document with each h2Params value and XDrive template stored as its raw text.
+pub fn parse_json(raw: &str) -> Result<Value, serde_json::Error> {
     serde_json::from_str::<Preserved>(raw).map(|preserved| preserved.0)
 }

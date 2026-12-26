@@ -1,0 +1,8 @@
+{
+  "dns": {
+    "useSystemHosts": true,
+    "hosts": {"localhost": "192.0.2.42", "full:custom.example": "2001:db8::1"},
+    "servers": [{"address": "1.1.1.1", "domains": "full:test.example,domain:example.org"}]
+  },
+  "outbounds": [{"protocol": "freedom", "tag": "direct"}]
+}

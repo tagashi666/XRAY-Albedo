@@ -15,6 +15,498 @@ are folded into this file when a release is prepared. This command prints
 this section as it will read at release, those files first, newest first,
 then the entries below: `python3 scripts/changelog.py unreleased`.
 
+## 0.13.0 - 2026-12-27
+
+- Added loopback gRPC handler and routing management, account updates for
+  SOCKS and HTTP, and live selector overrides. Added tests for occupied ports,
+  rejected changes, concurrent updates, revocation and tunnel continuity.
+- Added Linux loopback load comparisons and a Windows CLI and FFI smoke test.
+  Fixed the Windows GotaTun build without enabling the optional Wintun device.
+- Idle SOCKS5 UDP associations now wait briefly for a free open permit
+  during bursts. The number of waiters and concurrent opens are bounded.
+- A burst of DNS queries that routing sends to a `dns` outbound now waits for a
+  place instead of getting SERVFAIL for the part past the 8 to 64 the profile
+  runs at once. A system resolver keeps a SERVFAIL for the name, so sites did
+  not open right after the tunnel started or the network changed: of 24 names
+  asked for at once on `Mobile`, 8 failed. The wait is part of the query's
+  five-second limit, up to eight queries wait for every one that runs, and TUN,
+  SOCKS and HTTP clients share the queue. Direct queries and `dns.servers`
+  exchanges through freedom also wait for one of the UDP sockets they share.
+  Answers from the fake IP pool no longer take a place.
+- The CLI now supports local YAML and TOML files, mixed configuration
+  directories and Xray configuration location variables. Nested help and
+  flag diagnostics follow the pinned Xray-core v26.12.22 command catalog.
+  Use `help local` for Albedo's Unix socket commands.
+  HTTP(S) and Unix
+  socket config loading, TypedMessage inspection and protobuf conversion for
+  authenticated HTTP/SOCKS inbounds, Blackhole, DNS and selected flat outbound protocols
+  including Shadowsocks AEAD and Shadowsocks 2022,
+  client TLS and REALITY streams, VLESS and VMess multiplexing,
+  outbound socket options, log, stats configuration, policy, DNS host overrides and filters,
+  GeoIP and GeoSite references,
+  routing field rules, balancers and both observatory modes are available.
+- Protocol protobuf adapters now cover extended Freedom (redirect,
+  firewall/finalRules, fragment, noises, proxy protocol), WireGuard,
+  Hysteria 2, loopback, MASQUE (host/path/headers/auth/xmux/WARP), HTTP
+  headers, sniffing, and `mixed`, `dokodemo-door`/`tunnel` and `tun`
+  inbounds. Conditional freedom firewall rules round-trip without being
+  reduced to Blackhole.
+- Stream adapters add mKCP, XDrive, XHTTP session ID tables,
+  raw TCP headers, QUIC parameters and ordered FinalMask chains. The new
+  streams-extended fixture checks binary exchange with Xray 26.12.22.
+- DNS conversion now snapshots system hosts and preserves server
+  IDs, per-server cache settings and Lua script paths. The CLI compiles DNS
+  scripts during configuration checks. Live DNS script execution is pending.
+- The merged dump now uses Xray's configuration field names and defaults,
+  preserves raw JSON fields and handles YAML merge keys and TOML timestamps.
+- The CLI now supports a loopback Xray gRPC monitoring listener and client,
+  traffic and online-user queries, independent resets, runtime log rotation
+  and outbound health snapshots. The Unix control socket can run alongside it.
+- XHTTP over HTTP/2 on mobile profiles: downloads that an application stops
+  reading, such as paused videos, no longer freeze all other XHTTP traffic
+  for up to five seconds, and are no longer reset for it. This regression came
+  with the shared read limit in 0.12.0: each fast download's window grew to
+  4 MiB, so two paused ones filled the 8 MiB limit. Windows now grow only into
+  the room that all downloads leave under the limit. Stalled downloads are
+  reset only when they leave the others less than an eighth of it, those that
+  stopped first going first, or when reads have been paused for five seconds.
+  A few parallel downloads on a fast, distant path get smaller windows than
+  in 0.12.0: about 2 MiB each for three.
+- Added Xray-compatible local CLI utilities: `version`, `help`, `uuid`,
+  `x25519`, `wg`, `mldsa65`, `mlkem768`, `vlessenc`, `base64`, and
+  `tls cert/hash/ping/ech`, with deterministic key/hash/ECH formats and
+  Xray-compatible certificate hashes.
+- Extended `run` with repeatable `-c/-config`, `-confdir`, `-format`, `-test`,
+  `-dump`, default command/flag-first handling and exit code 23 on startup
+  failures; multiple JSON/JSONC configs merge with Xray's override semantics.
+- Added a host-owned local control plane over a mode-0600 Unix socket
+  (`--control-socket` / `XRAY_CONTROL_SOCKET`) and `api` client commands for
+  status, stats, inbound/outbound inventory, selector/health snapshots and
+  overrides, connections/close, routing, network-changed, rebind and probe.
+- The diagnostic `tls ping` command uses stock rustls.
+- The Hysteria TCP stream limit that a host sets before config load now goes up
+  to 1024 instead of 256, in `xray_core_set_hysteria_stream_limits`, Kotlin and
+  Swift. The default stays 64 streams, and the UDP range is unchanged. A phone
+  whose whole traffic runs through one Hysteria outbound can hold more than 256
+  connections at once.
+- Accept `tlsSettings.fingerprint: "hellogolang"` for plain TLS as the same
+  unshaped handshake as `unsafe`, matching Xray-core's accepted name set;
+  REALITY still rejects it like Xray.
+- DNS over HTTPS resolvers follow redirects with Go `http.Client` semantics:
+  up to ten requests, 301/302/303 changing POST to GET without the body,
+  307/308 replaying POST, with Go's cross-host header stripping.
+- Realm `portMapping` renewal on QUIC carriers is owned by the endpoint's
+  socket wrapper, so closing the QUIC connection removes the mapping instead
+  of leaving a detached renewal task.
+- Documentation: TURN socket options are applied to the allocation socket;
+  the stale DoH redirect and detached port-mapping notes are removed, and
+  the uTLS cipher-suite note no longer lists `hellogolang` as a divergence.
+- TLS 1.2 client handshakes now negotiate every legacy cipher suite Go's
+  `crypto/tls` implements (CBC, static RSA, AES-GCM, 3DES, RC4), including
+  the three `360` fingerprint profiles. Static RSA key exchange is provided
+  by `vendor/shaped-rustls/XRAY-PATCH.diff`; CBC/3DES/RC4 record protection
+  is in `crates/xray-transport/src/tls12_legacy.rs`.
+- CBC record decryption checks padding without early exit before running the
+  MAC, and CBC/RC4 enforce the 2^14-byte TLSPlaintext limit; 3DES key setup
+  failures become TLS errors instead of panics.
+- A burst of DNS lookups through the TUN no longer gets SERVFAIL for the part
+  past the 64th query (the 32nd on `LowMemory`): the limit is now half the
+  profile's UDP flows, at most 256, and the queue behind the managed exchanges
+  has sixteen places for each of them instead of four. With 0.12.0 on a phone,
+  sixty names asked for at once, each for A and AAAA, left 18 to 26 of them
+  without an address.
+- **Fixed: the first VLESS connection after the phone slept could fail** with
+  0-RTT `encryption`. The ticket's lifetime ran on a clock that stops during
+  sleep, so the client offered a ticket the server had already dropped. It now
+  runs on the wall clock too, as in Xray-core v26.12.22.
+- **Fixed: a continuous upload under `xtls-rprx-vision` could stay padded and
+  encrypted twice to its end**, when none of its writes ended exactly on an
+  inner TLS record boundary. Records are now followed across writes, as in
+  Xray-core v26.12.22, and the switch to direct mode comes at the last boundary
+  in a write.
+- **Changed: `fingerprint: "random"` and `"randomized"` draw from five
+  browsers** on plain TLS, as REALITY already did: Firefox 148, Chrome 131, 133
+  and 155, and Safari 26.3. The seven older ones Xray-core v26.12.22 took out
+  still work by name.
+- WebSocket, HTTPUpgrade and RAW with `alpn` `["http/1.1"]` no longer send
+  Chrome's `application_settings` extension, which Chrome leaves out of
+  HTTP/1.1 connections.
+- ## Stage 2: loopback outbound `sniffing`
+- Loopback outbound `settings.sniffing` is parsed as an inbound's and applied
+  before the connection is routed again: `destOverride`, `domainsExcluded`/
+  `ipsExcluded`, `metadataOnly` and `routeOnly` follow inbound sniffing rules,
+  with sniffed protocol/domain/attributes used for the next routing hop.
+- TCP sniffing covers SOCKS/HTTP `CONNECT`, HTTP plain forwarding, TUN TCP and
+  reverse-bridge sessions; bytes read for sniffing are preserved and sent to
+  the final outbound. UDP sniffing covers SOCKS and TUN flows with QUIC SNI
+  reassembly and replayable datagrams.
+- Loopback hops still do no DNS lookups and retain the 8-hop limit; a loopback
+  without sniffing behaves as before.
+- Added parser/model coverage and runtime tests for SOCKS/TUN TCP/UDP loopback
+  sniffing, updated config-tooling fixtures and contract, and refreshed
+  compatibility/status/parity/audit documentation.
+- ## Stage 2: SOCKS inbound absent `udp` now defaults to false
+- `SocksInboundSettings` now follows Xray-core's Go boolean default: an absent
+  or `null` `settings.udp` reads as `false` instead of `true`.
+- `UDP ASSOCIATE` is accepted only with explicit `"udp": true`; false,
+  absent, and `null` all receive `REP = 0x07` with the zero IPv4 bind and close
+  without a relay socket or dial. `CONNECT` and password login behavior are
+  unchanged.
+- Updated parser/model tests and the SOCKS UDP runtime suite, made SOCKS
+  configurations that exercise UDP state `udp: true` explicitly, refreshed the
+  Stage 2 audit/parity/compatibility/difference docs, and regenerated
+  `docs/config-contract.json`.
+- This closes the open SOCKS inbound `udp` compatibility question in
+  `docs/xray-core-differences.md`; profiles that rely on UDP must set
+  `"udp": true` explicitly.
+- ## Stage 2 start: HTTP inbound `allowTransparent`
+- Started Stage 2 with a client data-plane gap audit
+  (`docs/stage2-client-data-plane-gap-audit.md`) covering inbounds, outbounds,
+  transports and cross-cutting routing/DNS/sniffing/UDP/TUN boundaries.
+- `http` inbound `settings.allowTransparent` is supported: Go boolean parsing
+  (absent or `null` reads false), model/runtime plumbing, and forwarding of
+  plain origin-form requests through their `Host` header when enabled.
+  Absolute request targets keep precedence over `Host`; with the flag off,
+  origin-form requests without a host still receive Xray's 400. With it on,
+  an absent or empty `Host` routes an empty domain authority as Go does
+  (freedom 503, blackhole 403), and a malformed authority closes the
+  connection.
+- Added parser, HTTP message and runtime coverage; updated config fixture,
+  generated configuration contract and compatibility/status/parity docs.
+- Remaining Stage 2 items (loopback outbound sniffing, SOCKS inbound absent
+  `udp` default decision, broader differential corpus) are tracked in the gap
+  audit.
+- # Stage 1 close-out: XDNS resolver names and DoH, realm port mapping
+- XDNS resolvers accept named `udp`/`tcp` addresses (resolved at dial) and
+  `https://` DNS-over-HTTPS URLs with `tlsConfig`, `quicConfig` and `worker`
+  (default 32). DoH sends `application/dns-message` POSTs over Chromium
+  HTTP/2, HTTP/1.1 when ALPN selects it, or HTTP/3 for exact `alpn: ["h3"]`,
+  with worker queues, 429 `Retry-After` cooldown and 4096-byte responses.
+- Realm `portMapping` is applied through UPnP IGD (SSDP + SOAP) and NAT-PMP:
+  discovery, mapping creation, external-address lookup and insertion into the
+  STUN local set, half-lifetime renewal and removal on close.
+- Config contract, tooling fixture and docs updated for resolver names, DoH
+  and portMapping; documentation also drops the stale XMC tick and H2 refund
+  follow-up notes.
+- # Chromium TLS/QUIC and uTLS profile verification against v26.12.22
+- Added `every_profile_plain_client_hello_matches_pinned_v26_12_22_oracle`
+  (requires Go uTLS oracle) comparing every `XRAY_UTLS_FINGERPRINTS` entry's
+  plain-TLS ClientHello shape with pinned Xray-core v26.12.22's uTLS oracle
+  (`a13c59ffe98b`, same module in workspace and pinned checkout). Per-process
+  `random`/`randomized` shapes must match a pinned modern fingerprint; the
+  three 360 profiles remain explicitly refused with their oracle hellos
+  readable; TLS 1.2-era profiles compare with the documented appended
+  supported_versions exception.
+- Added `quic_defaults_and_chrome_parrot_match_pinned_v26_12_22` pinning
+  H3QuicConfig defaults (2/3 MiB initial, 6/15 MiB maxima, 300 s idle) and
+  ChromeParrot populated defaults (30 s idle, 6/15 MiB windows, 100
+  bidirectional/103 unidirectional streams, 1250-byte initial packets).
+- Re-ran `scripts/check-chrome-parrot-interop.sh` against pinned v26.12.22:
+  35 config verdicts match, oracle first-flight/transport parameters and live
+  Hysteria/XHTTP H3 interop pass.
+- Updated parity matrix and v26.12.22 migration notes.
+- # Stage 1 follow-up pass: XMC ticks, TURN sockopt, template singleflight
+- XMC: added a 50 ms tick batching path (4 MiB queued bound, 24 KiB
+  data frames, 1-byte padding frame per tick, Flush immediate) with tests for
+  coalescing/idle padding; immediate flush is retained when no reader polls
+  the stream, so a standalone background tick task remains a follow-up.
+- TURN: TurnConfig now accepts optional SocketOptions, applies them to the
+  allocation UDP socket and receives them from carrier sockopt compilation.
+- XDRIVE template: added shared token refresh singleflight with permanent
+  error propagation (4xx except 408/429, malformed token, response cap) via
+  StorageError::Permanent.
+- Still open from the requested list: XHTTP H2 refundOnArrival, XDRIVE
+  metadata/priority/media lane pacing and server-date/Retry-After retry, TURN
+  allocation rebind on network change, and unknown-field parity with Go.
+- # Stage 1 follow-ups: XMC background tick, H2 refund, Drive pacing, TURN rebind
+- XMC: moved the 50 ms tick and wire writer to a background task. Writes
+  without Flush/reader stay queued and leave on the tick in <=24 KiB data
+  frames; idle ticks send a one-byte padding frame; Flush/answers drain
+  immediately. Added a paused-time test for two writes, no Flush/reader,
+  no data at 49 ms and one data packet plus padding at 50 ms.
+- XHTTP H2: vendored h2 now implements Chromium `refundOnArrival`
+  (`Builder::refund_on_arrival(hold)`), returning connection credit on DATA
+  arrival and holding WINDOW_UPDATE at `window/2 - window/64`; stream credit
+  is still returned on consumption and not double-refunded. Explicit
+  `MaxReceiveBufferPerConnection >= 65535` disables it. `XRAY-PATCH.diff`
+  was regenerated and verified with zero fuzz against the crates.io h2 0.4.20
+  archive; vendor h2 tests pass (skipping missing upstream HPACK fixtures).
+- XDRIVE Drive: added metadata/priority/media lanes (48/8/16 permits), moved
+  slot media reads/writes to the media lane, honored Retry-After (seconds or
+  HTTP date, preferring server Date) with growing 2 s..30 s cooldown and
+  token-endpoint throttle cooldown; template lifetime cap matches pinned Go.
+- TURN: network-change signal added to TurnConfig; a change opens a fresh
+  protected socket, re-Allocates on the same server, clears stale relay/auth
+  state, recreates permissions and channel bindings for active peers, and
+  closes the allocation on failure (fail-closed). Tested with FakeTurn.
+- Unknown fields: removed unknown-key rejection from VLESS/VMess/SOCKS/HTTP
+  user objects, matching Go JSON decoding; other unknown-field surfaces remain
+  strict and documented as the remaining parity gap.
+- # Stage 1 follow-ups: TURN network-change wiring
+- Core now threads its `TransportDialer::network_changes()` signal through
+  `OutboundGraph`/`OutboundFactory` into every compiled client outbound and
+  all TURN config builders: stream carriers (VLESS/VMess/Trojan/SOCKS/HTTP/
+  Shadowsocks, XHTTP H3, XDRIVE H3, mKCP), Hysteria, MASQUE, WireGuard and
+  freedom/WireGuard direct UDP masks, including XHTTP download legs.
+- Added unit tests proving the factory passes the same signal to TURN on
+  stream carriers and direct masks, and that `Core` passes its dialer's
+  signal to the outbound factory.
+- Unknown-field audit against pinned Xray-core v26.12.22: Go's
+  `infra/conf` decodes with standard `encoding/json` (and one wrapper per
+  primitive/custom type) and ignores unknown object keys across root,
+  outbound, settings, stream, TLS, xhttp, finalmask, routing, DNS and
+  observatory. The xray-config strict contract keeps rejecting unknown keys
+  as documented acceptance criteria except for VLESS/VMess/SOCKS/HTTP user
+  objects; full unknown-field relaxation would require revising the
+  config-contract/tooling fixtures and is left as the remaining gap.
+- # Stage 1 follow-ups: default Go unknown-key parity, XDRIVE pacing, Hysteria TURN rebind
+- xray-config default strict mode now follows Go's `encoding/json` and ignores
+  unknown object keys across root, outbound/inbound settings, stream/TLS/xhttp,
+  finalmask, routing, DNS, observatory and related objects; explicit removed
+  legacy forms, wrong types and missing required fields still fail. Explicit
+  `ParseOptions::legacy()` keeps the published strict surface contract used by
+  the legacy differential/tooling corpus.
+- Updated config verdict fixtures and tests where unknown keys were previously
+  a documented Rust-only rejection (MASQUE, XDRIVE, VLESS reverse, XHTTP
+  download tooling, blackhole, freedom, HTTP inbound, loopback, Shadowsocks,
+  Trojan URI and WireGuard).
+- XDRIVE: GET requests share a 1/80 s pacing clock; timed-out/failed requests
+  rotate to the next metadata/priority/media lane before retry; Retry-After
+  seconds/HTTP-date tests cover server Date precedence.
+- Hysteria with `carrier.turn` now keeps its carrier socket on network change
+  when the TURN config follows `NetworkChanges` (the TURN allocation rebinds
+  its own socket); without that signal it still fails closed.
+- Converted CRLF to LF in `crates/xray-ffi/include/xray_ffi.h` and the Android
+  reference `XrayVpnService.kt` so FFI header/Android artifact tests run on WSL.
+- # Stage 1 follow-ups: Go single-GET slot streaming and automatic H2/H3 resume
+- XDRIVE `slotStream` reads now follow Go `readFrameStream`: one whole-body GET
+  (no `Range`, no forced `Accept-Encoding: identity`) streams 4 KiB first and
+  32 KiB payload chunks as they arrive, validates tag/status/`Content-Range`/
+  `Content-Length` and exact EOF, and after an interruption resumes only the
+  tagged block containing the next undelivered byte (accepting a 200 whole-file
+  answer and skipping already delivered chunks). No per-256-KiB-block GETs.
+- `DriveStorage::stream_slot_body_lane` reports the response head before body
+  chunks, retries token/429/5xx/network failures with the usual lane rotation
+  and backoff, and does not set `Range`/identity encoding on the first GET.
+- `read_slot_body_lane` automatically resumes over real HTTP/2 stream resets
+  and HTTP/3 QUIC connection closes (new integration tests perform the first
+  request, reset/close and rebuilt remainder without a manual second request).
+- HTTP/2 CONNECT tunnels keep x/net/http2's Go SETTINGS (no header-table
+  entry, 1 MiB max frame, 10 MiB max header list), while XHTTP keeps the
+  pinned Chromium v26.12.22 SETTINGS.
+- # Stage 1 follow-ups: Vision 8 KiB reshape and XDRIVE Chromium HTTP/2
+- Vision: ported `ReshapeMultiBuffer`-equivalent 8 KiB chunking (split >=8171
+  at the last TLS application-data start in 21..=8171 or 4096) and
+  `XtlsPadding` padding clamp (`buf.Size - 21 - contentLen`) alongside the
+  previously ported record-boundary state machine.
+- XDRIVE: switched HTTP/2 opening settings to pinned Chromium v26.12.22
+  defaults (HEADER_TABLE_SIZE 64 KiB, ENABLE_PUSH off, stream window 6 MiB,
+  encoder table 4 KiB, header list 256 KiB, connection window 15 MiB, no
+  default MAX_FRAME_SIZE) and updated the Go oracle fixture.
+- Remaining follow-ups in the same Stage 1 pass: XMC 50 ms tick
+  coalescing/idle padding, XHTTP H2 `refundOnArrival`, XDRIVE Drive retry/lane
+  pacing and template singleflight/error classification, TURN non-protector
+  socket options/rebind, unknown-field parity, and the remaining Chromium
+  TLS/QUIC/uTLS audit.
+- # TURN finalmask client parity with Xray-core v26.12.22
+- Added `turn` to the stream configuration model and parser: `servers`
+  (`server` normalized by `ParseServer`, required `username`/`password`),
+  `timeout`, `lifetime`, `idle`, `noChannelBind`, ordering as the last UDP
+  mask, carrier checks and incompatibility checks.
+- Implemented the client-only TURN UDP runtime: STUN framing, long-term
+  MD5/HMAC-SHA1 MESSAGE-INTEGRITY, FINGERPRINT, XOR addresses, 401/438
+  challenge and stale-nonce retry, allocation with server failover, shared
+  allocations per config with refcounts and idle deallocation, permission
+  renewal, channel binding after four sends, Send/Data Indication and
+  ChannelData, 2 s refresh loop with failure stop, and timeout/lifetime/idle
+  clamping.
+- Integrated TURN with Hysteria, mKCP, XHTTP H3, MASQUE H3, XDRIVE H3,
+  freedom and WireGuard, keeping `noise`, `header-custom`, `salamander`,
+  `sudoku` and `mkcp-legacy` masks outside the relayed payload.
+- Added parser vectors from `tools/turn-oracle`, pinned config verdicts,
+  scripted TURN tests and live Pion TURN interop through
+  `scripts/check-turn-interop.sh` (masked freedom-style UDP and masked mKCP).
+  Xray-core has no TURN server mask, so wire tests use an independent Pion
+  TURN server; this boundary is documented.
+- Added a non-ignored masked-mKCP-over-TURN test over the in-process scripted
+  TURN server and, for the live Pion test, an event-by-event normalized
+  STUN/TURN wire-trace comparison (`tools/turn-trace`,
+  `tests/fixtures/turn/wire-trace.jsonl`) between pinned Xray-core
+  v26.12.22's own `finalmask/turn` client and xray-rust's client.
+- # Vision record boundaries parity with Xray-core v26.12.22
+- Ported `tlsRecordEnd` and Vision writer record tracking
+  (`recordRemaining`/`recordType`) into `crates/xray-proxy/src/vless/vision_stream.rs`.
+  Writes record the exact inner TLS record state across calls, handle
+  handshake/non-TLS/partial-header/partial-record cases like Go's
+  `tlsRecordEnd`, and split writes at the last complete application-data
+  record boundary.
+- Padded prefixes now end with `Direct` (XTLS enabled) or `End`, with trailing
+  bytes after the boundary forwarded unpadded; when XTLS is enabled the padded
+  prefix is flushed and the trailing bytes use direct writes. Existing
+  read/unpadding, direct-mode and splice behavior are preserved.
+- Added unit tests for all pinned `TestTlsRecordEnd` cases and all five
+  `TestVisionWriterSwitchesOnBackToBackRecords` batch scenarios, plus a public
+  `VisionStream` test covering a record spanning writes and an in-write
+  boundary with a trailing partial record sent raw.
+- Documented the ported behavior and the remaining Rust streaming-frame-sizing
+  difference (no Go 8 KiB `ReshapeMultiBuffer` buffer pooling).
+- # XHTTP h2Params runtime parity with Xray-core v26.12.22
+- Preserve `xhttpSettings.h2Params` (and `splithttpSettings`/`extra`
+  replacement/independent `downloadSettings`) as raw JSON text at config
+  check, including duplicate keys inside the raw value, without rejecting
+  invalid field shapes there. The H2 dial decoder processes duplicate object
+  keys in Go order (for example `CountError:false` followed by a null still
+  fails before dialing).
+- Added a Go-compatible `http.HTTP2Config` decoder run at H2/auto dial:
+  case-insensitive Go field names, unknown-field ignore, scalar null as zero,
+  int/int32/uint32 wrapping and overflow errors, `time.Duration` nanoseconds,
+  `CountError` null-only func handling, Chromium defaults, and dial-time
+  `failed to parse HTTP2Config` errors; H1 and H3 ignore `h2Params`.
+- Applied Chromium v26.12.22 HTTP/2 client defaults and overrides: opening
+  SETTINGS (header table 64 KiB, push off, stream window 6 MiB, max frame
+  omitted at 16 KiB, header list 256 KiB), 15 MiB connection window, decoder/
+  encoder header table limits, max frame size clipping, stream/connection
+  windows, ping timeouts, write byte timeout, and strict max-concurrent-request
+  waiting across an existing connection.
+- Kept the Rust-only `h2StreamReceiveWindow` extension and constrained-host
+  adaptive read gate; explicit overrides take precedence. Documented the
+  remaining Chromium arrival-time connection-credit hold/refund nuance.
+- Added parser, decoder, wire SETTINGS/WINDOW_UPDATE, dial-error, H1/H3 ignore
+  and strict-concurrency tests and updated the published config contract/docs.
+- # XMC client parity with Xray-core v26.12.22
+- Added the 1.21.1 through 26.3 protocol table (767..=777), the cached
+  Minecraft status probe used when `protocolVersion` is unset, fallback to the
+  newest row, and probe-cache invalidation on protocol-rejection disconnects.
+- Reworked the client login into the protocol loop: Encryption Request,
+  optional Set Compression framing, login custom query and cookie answers,
+  disconnect diagnostics, Login Finished property parsing and the 26.2+
+  connection session id. The stream uses the compressed framing when
+  negotiated and answers configuration keep-alives, pings and cookies and
+  reports disconnect reasons.
+- Implemented `dataChannel`, `paddingChannel` and `paddings` runtime behavior:
+  framed startup padding as configuration-state custom payload packets, the
+  built-in preset and configured schedules with bounded turns, delays and
+  totals; channels are validated as resource locations.
+- Implemented Yggdrasil authentication: authenticate/refresh/join, token cache
+  and forbidden retry, metadata public-key retrieval, RSA-SHA1 texture
+  verification, and session join using the handshake digest.
+- Added regression tests for protocol rows/probe/fallback, compression across
+  both directions, custom channels, padding frame sizing/bounds, query/cookie/
+  ping/disconnect handling, Yggdrasil HTTP and login, and extended the pinned
+  v26.12.22 live interop checks with custom channels, configured and default
+  padding and status probing.
+- Remaining follow-up: client write-side 50 ms tick coalescing/idle padding
+  frame timing; frames remain format-compatible with the upstream server.
+- Strict configuration validation is now the default against the frozen
+  Xray-core v26.12.22 reference: removed VLESS/VMess `settings.vnext`,
+  Trojan/HTTP/SOCKS `settings.servers`, and outbound `proxySettings` fail with
+  the reference removed-feature diagnostics. Existing profiles can opt in
+  explicitly with `ParseOptions::legacy()` or CLI `--legacy-config`;
+  Shadowsocks `settings.servers` remains rejected in every mode. Canonical
+  examples, VLESS profile import, and config fixtures now emit flat settings.
+  A differential strict-contract fixture and CI gate
+  (`scripts/check-strict-config-parity.sh`) recheck verdicts against the
+  pinned Xray-core v26.12.22 binary.
+- XDRIVE now matches the frozen Xray-core v26.12.22 client wire protocol:
+  `XDRVSL07/08` selective-credit frames, lazy slot rings allocated through
+  Drive `generateIds`, ordered tagged media bodies, and a Google Drive
+  backend compatible with HTTP/2 and HTTP/3 slot servers. The live Google
+  Drive tests are re-enabled in `scripts/check-xdrive-interop.sh`.
+- XDRIVE's S3 session cleanup deletes children before the parent key and
+  template lists support `nextPagePath` pagination with `{pageToken}`,
+  response limits and flattened descendant deletion. XDRIVE HTTP/3 storages
+  use the stock QUIC first flight (ChromeParrot disabled, as in v26.12.22).
+- Synced the compatibility target with Xray-core v26.12.22 (`cb0b20ee`).
+  VLESS/VMess `settings.multiplex` now carries exact pool sizes and reuse
+  limits; freedom `firewall` supersedes `finalRules` and supports block
+  `reply` bytes; `proxy-protocol`, XMC padding/channel/protocol/Yggdrasil and
+  XDNS alphabet settings are parsed and validated; active CI/oracle pins were
+  moved to `v26.12.22`. See `docs/xray-core-v26.12.22-migration.md` for the
+  remaining runtime gaps and oracle regeneration work.
+- Shadowsocks outbound `settings.servers` now fails closed with Xray-core
+  v26.12.22's removed-feature error for every spelling (including mixed
+  `address` + `servers`, null and empty arrays); a recorded six-case verdict
+  corpus and parser comparison test cover it.
+- v26.12.22 follow-up: decimal bandwidth units, XHTTP `scMaxEachPostBytes`
+  validation, TUN `guid` validation, runtime XDNS custom alphabet and generic
+  TCP `proxy-protocol` header emission are implemented and covered by tests.
+- Top-level outbound `mux` now matches Xray-core v26.12.22: any JSON value is
+  accepted, warned about and ignored; VLESS/VMess use `settings.multiplex`
+  only, XDRIVE defaults to a 128-child pool, and MASQUE accepts absent/null/
+  empty `address` as AnyIP.
+- Refreshed the pinned Xray-core v26.12.22 oracle fixtures: all 55 Go-oracle
+  fixtures reproduce; masquerade headers/version distribution now match the
+  new Chrome/Firefox two-week release model and Edge User-Agent spacing, and
+  active Rust test constants/version expectations match `cb0b20ee`.
+- ABI 1.20: `xray_core_network_changed(handle, wireguard_accepted,
+  quic_accepted, error)` and capability bit 32, `NETWORK_CHANGE`: one call by
+  which the host reports that the OS network changed, Wi-Fi to cellular or
+  back. It makes the WireGuard and Hysteria/QUIC rebind requests and returns
+  their counts, and it retires what the core kept of the old network and
+  cannot move, which until now was handed to the next flow and failed there
+  after a timeout: the pooled connections of Mux.Cool and XUDP, gRPC, XHTTP
+  over HTTP/1.1 and HTTP/2, an HTTP outbound's HTTP/2 connection, MASQUE
+  tunnels over HTTP/2 and XDRIVE storages over HTTP/1.1 and HTTP/2, the VLESS
+  `testpre` connections, the cached DNS answers (name errors and `serveStale`
+  answers included) and the persistent DNS connections over TCP, TLS, HTTPS
+  and QUIC. An idle connection closes; one that carries flows takes no new
+  flow and closes with its last one. No flow is closed, nothing is dialed or
+  warmed up, and FakeDNS mappings stay. The call is nonblocking, safe to
+  repeat for every path update, and returns zero counts without a loaded
+  configuration, before start and after stop. Swift and Kotlin
+  `XrayCore.networkChanged()` return `XrayNetworkChangeResult`; the Apple
+  packet-tunnel provider and Android's `XrayNetworkChangeCoordinator` make
+  this one call when the library has it and the two rebind calls otherwise.
+  `xray_core_rebind_wireguard` and `xray_core_rebind_hysteria` are unchanged.
+- XHTTP `downloadSettings.sockopt.dialerProxy` now gives the download leg a
+  chain of its own, separate from the upload's, for TCP and UDP. Upload
+  `sockopt.penetrate` still replaces the download leg's whole `sockopt`, as in
+  Xray-core. A `domainStrategy` or `addressPortStrategy` next to it is still
+  refused.
+- `random`, `roundRobin` and `leastPing` balancers accept an object or `null`
+  in `strategy.settings` and ignore its contents as Xray-core's empty strategy
+  config does. Other JSON types are refused with the settings path; `leastLoad`
+  continues to interpret its settings.
+- XHTTP `downloadSettings` outbounds of every protocol can now be used in
+  transport-layer chains, as the entry or as a `dialerProxy` target. The upload
+  leg uses the outbound's chain; the download leg uses it under
+  `sockopt.penetrate` and otherwise dials with its own `sockopt`, as in
+  Xray-core. Nested downloads and HTTP/3 on a leg that dials through a chain
+  are still refused.
+- `leastLoad` balancers accept `regexp: true` tag costs, matched with the
+  bounded `regex` engine as Go's `regexp.FindString` finds the first match, and
+  Xray's automatic cost from the first decimal number in the matched text when
+  `value` is absent, null or non-positive. Invalid regexes fail configuration
+  parsing; explicit values remain bounded at 1000.
+- Keep fresh HTTPS, h2c and DoQ queries running when a stalled connection
+  returns a malformed or truncated DNS reply, a server error or a stream
+  failure. A fresh reply still returns without waiting for the stalled connection.
+- Select the TUN outbound once per TCP or UDP flow after sniffing. Domain and
+  protocol rules can now take precedence over a DNS route, and subsequent UDP
+  datagrams keep the same balancer selection.
+  Routed UDP DNS queries use per-query permits and a separate, bounded cache
+  of route choices. DNS bursts can no longer evict ordinary UDP relays.
+  Each UDP query that the TUN routes to a `dns` outbound is now a connection
+  in the registry for as long as it is in flight: the outbound's accounting
+  counts it and its bytes, and closing it cancels the query.
+- With a plain `fakedns` first in `dns.servers`, TUN and DNS outbounds now
+  honor later domain matches that restrict IPv4 answers. Rejected answers
+  leave the fake address pool unchanged.
+- A TUN TCP flow no longer drops the rest of an upload when the server
+  finishes its response. The last downloaded bytes and the server FIN still
+  reach the application, and the upload continues until the application
+  finishes it, the flow is cancelled, or `uplinkOnly` elapses. A failed
+  read of the server still ends the flow instead of half-closing it.
+  `tcp_remote_closed_events` still counts each clean server EOF, which no
+  longer means that the flow ended with it. Until the upload ends, such a
+  flow keeps its relay and outbound connection, about 4 KiB more than before.
+- When a WireGuard or MASQUE UDP socket's send queue fills, TUN now counts
+  each dropped datagram in `udp_remote_write_errors` and excludes its bytes
+  from `udp_remote_written_bytes`. TUN and SOCKS exclude these drops from
+  outbound uplink totals. The UDP flow stays open as before.
+- Report XICMP send backpressure and retry QUIC and masked UDP writes when an
+  ICMP socket can send again.
+
 ## 0.12.0 - 2026-12-16
 
 - Dropping a core after a startup probe now releases the DNS transport and

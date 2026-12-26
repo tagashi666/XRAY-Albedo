@@ -90,7 +90,7 @@ path discards such a datagram and keeps receiving. Only
 
 ## TAI64N base patch
 
-Apply [gotatun-tai64n-base.patch](gotatun-tai64n-base.patch) last. GotaTun kept
+Apply [gotatun-tai64n-base.patch](gotatun-tai64n-base.patch) next. GotaTun kept
 boringtun's TAI64 label of the Unix epoch, 2^62 + 37, for the timestamp in a
 handshake initiation. wireguard-go (`tai64n.base = 0x400000000000000a`, module
 `golang.zx2c4.com/wireguard` v0.0.0-20250521234502-f333402bd9cb, the one
@@ -104,3 +104,7 @@ nanoseconds ("whitening"); GotaTun does not, and the patch leaves that: the
 seconds decide every comparison more than 16.7 ms apart, and a responder
 throttles initiations from one peer to one per 20 ms in any case. Only
 `src/noise/handshake.rs` changes.
+
+Apply [gotatun-windows-tun-feature.patch](gotatun-windows-tun-feature.patch)
+last. Windows builds without the optional `tun` feature do not link Wintun,
+so only builds with that feature can inspect errors wrapped by Wintun.

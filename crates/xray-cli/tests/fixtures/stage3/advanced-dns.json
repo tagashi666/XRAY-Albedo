@@ -1,0 +1,56 @@
+{
+  "dns": {
+    "hosts": {
+      "example.org": [
+        "192.0.2.1",
+        "2001:db8::1"
+      ],
+      "domain:alias.test": "example.org"
+    },
+    "clientIp": "192.0.2.8",
+    "servers": [
+      {
+        "address": "1.1.1.1",
+        "domains": [
+          "full:test.example",
+          "domain:example.org"
+        ],
+        "expectedIPs": [
+          "192.0.2.0/24",
+          "*"
+        ],
+        "unexpectedIPs": [
+          "2001:db8::/32"
+        ],
+        "clientIp": "2001:db8::2"
+      },
+      {
+        "address": "9.9.9.9",
+        "domains": [
+          "domain:example.org",
+          "full:test.example"
+        ],
+        "expectedIPs": [
+          "192.0.2.0/24",
+          "*"
+        ],
+        "unexpectedIPs": [
+          "2001:db8::/32"
+        ],
+        "clientIp": "2001:db8::2"
+      },
+      {
+        "address": "8.8.8.8",
+        "expectIPs": [
+          "198.51.100.0/24"
+        ]
+      }
+    ]
+  },
+  "outbounds": [
+    {
+      "protocol": "freedom",
+      "tag": "direct"
+    }
+  ]
+}

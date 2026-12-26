@@ -4,15 +4,17 @@
 //! created by `xray-rust run --control-socket <path>` (or the
 //! `XRAY_CONTROL_SOCKET` environment variable). The socket is local-only:
 //! it is never a TCP listener and is removed on graceful shutdown. This is a
-//! client-control subset of the Xray `api` surface; the gRPC API server and
-//! mutable handler/user/routing management remain outside client scope.
+//! client-control subset of the Xray `api` surface. The optional gRPC
+//! monitoring server is independent of this Unix listener.
 
+#[cfg(unix)]
+use std::sync::Arc;
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
 
+#[cfg(unix)]
 use serde::Deserialize;
 use serde_json::{json, Value};
 #[cfg(unix)]
@@ -23,15 +25,19 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
+#[cfg(unix)]
 use xray_core_rs::{
     ConnectionId, Core, CoreState, OutboundHealthFailure, OutboundHealthState, OutboundNodeKind,
     OutboundProbeError, OutboundProbeOutcome, StartupProbeOptions,
 };
+#[cfg(unix)]
 use xray_routing::{Network, TargetAddr};
 
 use crate::CliError;
 
+#[cfg(unix)]
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
+#[cfg(unix)]
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +87,7 @@ pub fn default_control_socket() -> Option<PathBuf> {
     std::env::var_os("XRAY_CONTROL_SOCKET").map(PathBuf::from)
 }
 
+#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 #[serde(tag = "command", rename_all = "kebab-case")]
 enum ControlRequest {
@@ -126,6 +133,7 @@ enum ControlRequest {
     },
 }
 
+#[cfg(unix)]
 fn default_probe_timeout_ms() -> u64 {
     5_000
 }
@@ -252,6 +260,7 @@ async fn send_request(
     }
 }
 
+#[cfg(unix)]
 fn request_timeout_extra(request: &Value) -> Duration {
     if request.get("command").and_then(Value::as_str) == Some("probe") {
         let ms = request
@@ -264,12 +273,14 @@ fn request_timeout_extra(request: &Value) -> Duration {
     }
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone)]
 pub struct ControlMetadata {
     pub inbounds: Vec<Value>,
     pub pid: u32,
 }
 
+#[cfg(unix)]
 impl ControlMetadata {
     pub fn new(config: &xray_config::CoreConfig) -> Self {
         let inbounds = config
@@ -291,6 +302,7 @@ impl ControlMetadata {
     }
 }
 
+#[cfg(unix)]
 fn inbound_protocol_name(protocol: &xray_config::InboundProtocol) -> &'static str {
     match protocol {
         xray_config::InboundProtocol::Tproxy(_) => "tproxy",
@@ -301,6 +313,7 @@ fn inbound_protocol_name(protocol: &xray_config::InboundProtocol) -> &'static st
     }
 }
 
+#[cfg(unix)]
 struct ControlContext {
     core: Arc<Core>,
     metadata: ControlMetadata,
@@ -458,14 +471,17 @@ async fn handle_client(stream: UnixStream, context: Arc<ControlContext>) {
     }
 }
 
+#[cfg(unix)]
 fn ok(result: Value) -> Value {
     json!({"ok": true, "result": result})
 }
 
+#[cfg(unix)]
 fn err(message: impl Into<String>) -> Value {
     json!({"ok": false, "error": message.into()})
 }
 
+#[cfg(unix)]
 async fn process_request(context: &ControlContext, request: ControlRequest) -> Value {
     let core = &context.core;
     match request {
@@ -497,13 +513,18 @@ async fn process_request(context: &ControlContext, request: ControlRequest) -> V
         }
         ControlRequest::Statssys => ok(system_stats(core).await),
         ControlRequest::Lsi { only_tags } => {
-            let mut inbounds = context.metadata.inbounds.clone();
+            let mut inbounds = ControlMetadata::new(&core.live_config()).inbounds;
+            let bound = core.live_bound_inbounds();
             for inbound in &mut inbounds {
                 let tag = inbound
                     .get("tag")
                     .and_then(Value::as_str)
                     .filter(|tag| !tag.is_empty());
-                if let Some(address) = core.inbound_addr(tag) {
+                if let Some(address) = bound
+                    .iter()
+                    .find(|b| b.tag.as_deref() == tag)
+                    .map(|b| b.addr)
+                {
                     inbound["address"] = Value::String(address.to_string());
                 }
                 if only_tags {
@@ -516,7 +537,7 @@ async fn process_request(context: &ControlContext, request: ControlRequest) -> V
         }
         ControlRequest::Lso => {
             let outbounds = core
-                .outbound_graph()
+                .live_outbound_graph()
                 .nodes()
                 .iter()
                 .map(|node| {
@@ -638,6 +659,7 @@ async fn process_request(context: &ControlContext, request: ControlRequest) -> V
     }
 }
 
+#[cfg(unix)]
 async fn combined_stats(core: &Core) -> Value {
     let accounting = accounting_snapshot_json(core);
     let tun = tun_stats_json(&core.tun().stats().await);
@@ -653,6 +675,7 @@ async fn combined_stats(core: &Core) -> Value {
     value
 }
 
+#[cfg(unix)]
 async fn system_stats(core: &Core) -> Value {
     let tun = tun_stats_json(&core.tun().stats().await);
     json!({
@@ -667,6 +690,7 @@ async fn system_stats(core: &Core) -> Value {
     })
 }
 
+#[cfg(unix)]
 fn named_stat(core: &Core, name: &str) -> Result<u64, String> {
     let parts = name.split(">>>").collect::<Vec<_>>();
     if parts.len() < 4 || parts[0] != "outbound" {
@@ -679,7 +703,7 @@ fn named_stat(core: &Core, name: &str) -> Result<u64, String> {
         .into_iter()
         .find(|item| item.outbound_tag.as_deref() == Some(tag))
     else {
-        if core.outbound_graph().node_for_tag(tag).is_some() {
+        if core.live_outbound_graph().node_for_tag(tag).is_some() {
             return Ok(0);
         }
         return Err(format!("unknown outbound statistics tag `{tag}`"));
@@ -698,6 +722,7 @@ fn named_stat(core: &Core, name: &str) -> Result<u64, String> {
     }
 }
 
+#[cfg(unix)]
 fn balancer_info(core: &Core, tags: &[String]) -> Result<Value, String> {
     let selection = core.outbound_selection_snapshot();
     let groups = selection
@@ -753,6 +778,7 @@ fn balancer_info(core: &Core, tags: &[String]) -> Result<Value, String> {
     }))
 }
 
+#[cfg(unix)]
 fn health_failure_json(failure: OutboundHealthFailure) -> Value {
     match failure {
         OutboundHealthFailure::Timeout => json!({"kind": "timeout"}),
@@ -766,6 +792,7 @@ fn health_failure_json(failure: OutboundHealthFailure) -> Value {
     }
 }
 
+#[cfg(unix)]
 pub fn accounting_snapshot_json(core: &Core) -> Value {
     let snapshot = core.outbound_accounting_snapshot();
     let outbounds = snapshot
@@ -791,6 +818,7 @@ pub fn accounting_snapshot_json(core: &Core) -> Value {
     })
 }
 
+#[cfg(unix)]
 pub fn connection_snapshot_json(core: &Core) -> Value {
     let snapshot = core.connection_snapshot();
     let connections = snapshot
@@ -829,6 +857,7 @@ pub fn connection_snapshot_json(core: &Core) -> Value {
     })
 }
 
+#[cfg(unix)]
 pub fn routing_snapshot_json(core: &Core) -> Value {
     let snapshot = core.routing_policy_snapshot();
     let domain_strategy = match snapshot.domain_strategy {
@@ -844,6 +873,7 @@ pub fn routing_snapshot_json(core: &Core) -> Value {
     })
 }
 
+#[cfg(unix)]
 fn outbound_kind_name(kind: OutboundNodeKind) -> &'static str {
     match kind {
         OutboundNodeKind::Hysteria => "hysteria",
@@ -863,6 +893,7 @@ fn outbound_kind_name(kind: OutboundNodeKind) -> &'static str {
     }
 }
 
+#[cfg(unix)]
 pub fn tun_stats_json(stats: &xray_tun::TunStats) -> Value {
     json!({
         "inboundPackets": stats.inbound_packets,

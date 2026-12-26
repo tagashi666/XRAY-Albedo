@@ -4,6 +4,16 @@
 локального репозитория и публичного GitHub-репозитория; секреты и живые
 профили здесь не хранятся.
 
+## Обновление от 27 декабря 2026 года
+
+Эталон CLI и Protobuf — Xray-core 26.12.22, `cb0b20ee`. Проверки
+динамических обработчиков и gRPC описаны в
+[albedo-management.md](docs/albedo-management.md). Сводка проверок кандидата
+и ограничения платформ — в [albedo-release-candidate.md](docs/albedo-release-candidate.md)
+и [albedo-platform-verification.md](docs/albedo-platform-verification.md).
+Используйте фактический `git status` для состояния ветки. Сведения о первом
+чекауте и версии 26.11.9 ниже сохранены для истории.
+
 ## Репозиторий и состояние
 
 - Локальная папка: `C:/AlbedoXray/XRAY-Albedo-26.11.9`

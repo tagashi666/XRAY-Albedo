@@ -4869,8 +4869,11 @@ Top-level `disableFallback`, `disableFallbackIfMatch`, `disableCache`,
 requires caching plus an explicit `serveExpiredTTL` from 1 through 86400
 seconds. Xray treats zero as an unbounded stale lifetime; this mobile-oriented
 core rejects that value rather than silently retaining records forever.
-Per-server cache/stale overrides remain unsupported because the current cache
-is owned once per Core rather than once per upstream. Routed DoQ is
+The binary adapter preserves per-server cache and stale settings. The live
+core shares one cache. Strict startup rejects differing settings and
+legacy mode warns before using the global settings. System hosts are
+imported when requested. Lua DNS scripts support conversion and syntax
+checking only. See [config tooling](config-tooling.md). Routed DoQ is
 rejected until its runtime semantics exist; it is not silently approximated
 as classic UDP.
 

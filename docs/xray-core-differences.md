@@ -2467,13 +2467,14 @@ The client-first CLI implements Xray-core v26.12.22's local utility commands
 and `run` flags, with the following deliberate boundaries (see
 [the Stage 3 audit](stage3-cli-control-plane-audit.md)):
 
-- `convert pb/json` and YAML/TOML/protobuf configuration input are not
-  supported; JSON/JSONC configs are consumed directly. `run -dump` prints the
-  merged JSON value rather than Xray's proto-reflect JSON with defaults.
-- The `xray api` subset is a local Unix-socket JSON-lines protocol exposing
-  the typed Rust control APIs, not Xray-core's gRPC wire API. Server-management
-  commands (add/remove inbounds/outbounds/users/routing rules, source-IP block,
-  online-user/statistics services, logger restart) are outside client scope.
+- `convert json` and binary debug output use the pinned registry. Text-to-protobuf and binary runtime loading cover HTTP/SOCKS and `dokodemo-door`/`tunnel`/`tun` listeners with sniffing, extended Freedom, WireGuard, Hysteria 2, loopback, MASQUE and flat HTTP/SOCKS/Trojan/Shadowsocks/VLESS/VMess endpoints, client TLS/REALITY, stream transports including mKCP and XDrive, ordered FinalMask chains, QUIC parameters, multiplexing, log, stats configuration, policy, basic DNS and field rules. See [config tooling](config-tooling.md). `run -dump` follows
+  Xray's typed configuration output, including defaults and raw JSON
+  sections. Parser errors and uncommon YAML or TOML inputs can differ.
+- The CLI supports loopback gRPC StatsService, LoggerService and
+  ObservatoryService alongside the Unix control plane. Online lists reflect
+  active authenticated sessions. Go can defer splice accounting until
+  close. See [monitoring limits](config-tooling.md#xray-grpc-monitoring).
+  See [live management](albedo-management.md) for supported mutations and listener limits.
 - `tls ping` uses stock rustls as a diagnostic helper rather than uTLS Chrome
   shaping, so its handshake metadata reporting is not byte-identical to
   Xray-core.

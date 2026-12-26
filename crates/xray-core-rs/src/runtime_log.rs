@@ -18,6 +18,12 @@ pub struct RuntimeLogConfig {
 }
 
 impl RuntimeLogConfig {
+    pub fn paths(access_path: PathBuf, error_path: PathBuf) -> Self {
+        Self {
+            access_path,
+            error_path,
+        }
+    }
     pub fn directory(dir: impl AsRef<Path>) -> Self {
         let dir = dir.as_ref();
         Self {
@@ -50,12 +56,12 @@ impl RuntimeLogger {
     }
 
     fn with_queue_capacity(config: RuntimeLogConfig, queue_capacity: usize) -> io::Result<Self> {
-        let access = open_log_file(config.access_path())?;
-        let error = open_log_file(config.error_path())?;
+        let access = log_sink(config.access_path())?;
+        let error = log_sink(config.error_path())?;
         let (sender, receiver) = mpsc::sync_channel(queue_capacity);
         let worker = thread::Builder::new()
             .name("xray-runtime-log".to_owned())
-            .spawn(move || writer_loop(receiver, access, error))?;
+            .spawn(move || writer_loop(receiver, access, error, config))?;
 
         Ok(Self {
             inner: Some(Arc::new(RuntimeLoggerInner {
@@ -64,6 +70,21 @@ impl RuntimeLogger {
                 worker: Some(worker),
             })),
         })
+    }
+
+    /// Reopen both files on the writer thread without disturbing active relays.
+    pub fn restart(&self) -> io::Result<()> {
+        let Some(inner) = &self.inner else {
+            return Ok(());
+        };
+        let (tx, rx) = mpsc::channel();
+        inner.enqueue(LogRecord {
+            destination: LogDestination::Reopen(tx),
+            level: "",
+            message: String::new(),
+        });
+        rx.recv_timeout(Duration::from_secs(3))
+            .map_err(|_| io::Error::other("log writer unavailable"))?
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -193,8 +214,9 @@ impl Drop for RuntimeLoggerInner {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum LogDestination {
+    Reopen(mpsc::Sender<io::Result<()>>),
     Access,
     Error,
 }
@@ -219,23 +241,33 @@ fn enqueue_nonblocking(
     }
 }
 
+type LogSink = Box<dyn Write + Send>;
+fn log_sink(path: &Path) -> io::Result<LogSink> {
+    if path.as_os_str().is_empty() {
+        Ok(Box::new(io::sink()))
+    } else {
+        Ok(Box::new(open_log_file(path)?))
+    }
+}
+
 fn writer_loop(
     receiver: Receiver<LogRecord>,
-    mut access: BufWriter<File>,
-    mut error: BufWriter<File>,
+    mut access: LogSink,
+    mut error: LogSink,
+    config: RuntimeLogConfig,
 ) {
     let mut pending_since_flush = 0usize;
 
     loop {
         match receiver.recv_timeout(LOG_FLUSH_INTERVAL) {
             Ok(record) => {
-                write_record(&mut access, &mut error, record);
+                write_record(&mut access, &mut error, record, &config);
                 pending_since_flush += 1;
 
                 while pending_since_flush < LOG_FLUSH_BATCH_SIZE {
                     match receiver.try_recv() {
                         Ok(record) => {
-                            write_record(&mut access, &mut error, record);
+                            write_record(&mut access, &mut error, record, &config);
                             pending_since_flush += 1;
                         }
                         Err(TryRecvError::Empty) => break,
@@ -265,8 +297,26 @@ fn writer_loop(
     }
 }
 
-fn write_record(access: &mut BufWriter<File>, error: &mut BufWriter<File>, record: LogRecord) {
+fn write_record(
+    access: &mut LogSink,
+    error: &mut LogSink,
+    record: LogRecord,
+    config: &RuntimeLogConfig,
+) {
     let writer = match record.destination {
+        LogDestination::Reopen(tx) => {
+            let result = (|| {
+                let next_access = log_sink(config.access_path())?;
+                let next_error = log_sink(config.error_path())?;
+                access.flush()?;
+                error.flush()?;
+                *access = next_access;
+                *error = next_error;
+                Ok(())
+            })();
+            let _ = tx.send(result);
+            return;
+        }
         LogDestination::Access => access,
         LogDestination::Error => error,
     };
@@ -296,7 +346,7 @@ fn single_line_message(message: &str) -> String {
     sanitized
 }
 
-fn flush_logs(access: &mut BufWriter<File>, error: &mut BufWriter<File>) {
+fn flush_logs(access: &mut LogSink, error: &mut LogSink) {
     let _ = access.flush();
     let _ = error.flush();
 }

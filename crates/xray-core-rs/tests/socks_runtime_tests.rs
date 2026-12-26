@@ -173,33 +173,31 @@ async fn tcp_matrix(carrier: IpAddr, tls: bool) {
         } else {
             "::1"
         };
-        for form in [Form::Flat, Form::Servers] {
-            eprintln!("SOCKS TCP {form:?}, carrier={carrier}, TLS={tls}");
-            let account = Some((USER, PASS));
-            assert_tunnels(
-                &server,
-                outbound_settings_at(form, address, server.password, account),
-                &destinations,
-                carrier.is_ipv4(),
-            )
-            .await;
-            eprintln!("password passed");
-            assert_tunnels(
-                &server,
-                outbound_settings_at(form, address, server.noauth, None),
-                &destinations,
-                carrier.is_ipv4(),
-            )
-            .await;
-            eprintln!("noauth passed");
-            let wrong = Some((USER, "synthetic-wrong-pass"));
-            let settings = outbound_settings_at(form, address, server.password, wrong);
-            assert_refused(&server, settings, echo, "invalid username or password").await;
-            eprintln!("wrong password refused");
-            let settings = outbound_settings_at(form, address, server.password, None);
-            assert_refused(&server, settings, echo, "no matching auth method").await;
-            eprintln!("missing credentials refused");
-        }
+        eprintln!("SOCKS TCP, carrier={carrier}, TLS={tls}");
+        let account = Some((USER, PASS));
+        assert_tunnels(
+            &server,
+            outbound_settings_at(address, server.password, account),
+            &destinations,
+            carrier.is_ipv4(),
+        )
+        .await;
+        eprintln!("password passed");
+        assert_tunnels(
+            &server,
+            outbound_settings_at(address, server.noauth, None),
+            &destinations,
+            carrier.is_ipv4(),
+        )
+        .await;
+        eprintln!("noauth passed");
+        let wrong = Some((USER, "synthetic-wrong-pass"));
+        let settings = outbound_settings_at(address, server.password, wrong);
+        assert_refused(&server, settings, echo, "invalid username or password").await;
+        eprintln!("wrong password refused");
+        let settings = outbound_settings_at(address, server.password, None);
+        assert_refused(&server, settings, echo, "no matching auth method").await;
+        eprintln!("missing credentials refused");
     })
     .await
     .unwrap();
@@ -309,79 +307,71 @@ async fn socks_runtime_udp_password_noauth_and_tls_against_pinned_xray() {
             } else {
                 XrayServer::start().await
             };
-            for form in [Form::Flat, Form::Servers] {
-                for (port, account) in
-                    [(server.password, Some((USER, PASS))), (server.noauth, None)]
-                {
-                    let (mut core, protector, bootstrap) = core_with_tls(
-                        outbound_settings(form, port, account),
-                        server.connector.clone(),
-                    );
-                    core.start().await.unwrap();
-                    let (control, socket, relay) =
-                        associate(core.inbound_addr(Some("socks-in")).unwrap()).await;
-                    for (address, endpoint) in [
-                        (TargetAddr::Ip(echo.ip()), echo),
-                        (TargetAddr::Ip(echo6.ip()), echo6),
-                        (TargetAddr::Domain(REMOTE_DOMAIN.into()), echo),
-                    ] {
-                        let target = Target::new(address, endpoint.port(), Network::Udp);
-                        let header_len = encode_socks5_udp_datagram(&target, &[]).unwrap().len();
-                        for size in [1, 1200, 8192 - header_len] {
-                            let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
-                            let datagram = encode_socks5_udp_datagram(&target, &payload).unwrap();
-                            socket.send_to(&datagram, relay).await.unwrap();
-                            let mut buffer = [0; 9000];
-                            let (len, source) = timeout(DEADLINE, socket.recv_from(&mut buffer))
-                                .await
-                                .unwrap()
-                                .unwrap();
-                            assert_eq!(source, relay);
-                            let reply = parse_socks5_udp_datagram(&buffer[..len]).unwrap();
-                            assert_eq!(reply.payload.as_ref(), payload);
-                            // Xray retains a domain target in the reply; the
-                            // hostname must not be resolved by the Rust client.
-                            assert_eq!(reply.target, target);
-                        }
+            for (port, account) in [(server.password, Some((USER, PASS))), (server.noauth, None)] {
+                let (mut core, protector, bootstrap) =
+                    core_with_tls(outbound_settings(port, account), server.connector.clone());
+                core.start().await.unwrap();
+                let (control, socket, relay) =
+                    associate(core.inbound_addr(Some("socks-in")).unwrap()).await;
+                for (address, endpoint) in [
+                    (TargetAddr::Ip(echo.ip()), echo),
+                    (TargetAddr::Ip(echo6.ip()), echo6),
+                    (TargetAddr::Domain(REMOTE_DOMAIN.into()), echo),
+                ] {
+                    let target = Target::new(address, endpoint.port(), Network::Udp);
+                    let header_len = encode_socks5_udp_datagram(&target, &[]).unwrap().len();
+                    for size in [1, 1200, 8192 - header_len] {
+                        let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+                        let datagram = encode_socks5_udp_datagram(&target, &payload).unwrap();
+                        socket.send_to(&datagram, relay).await.unwrap();
+                        let mut buffer = [0; 9000];
+                        let (len, source) = timeout(DEADLINE, socket.recv_from(&mut buffer))
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(source, relay);
+                        let reply = parse_socks5_udp_datagram(&buffer[..len]).unwrap();
+                        assert_eq!(reply.payload.as_ref(), payload);
+                        // Xray retains a domain target in the reply; the
+                        // hostname must not be resolved by the Rust client.
+                        assert_eq!(reply.target, target);
                     }
-                    assert!(
-                        protector.0.load(Ordering::SeqCst) >= 6,
-                        "protect TCP and UDP for every flow"
-                    );
-                    assert!(bootstrap.0.load(Ordering::SeqCst) >= 3);
-                    let snapshot = core.connection_snapshot();
-                    assert_eq!(snapshot.connections.len(), 3);
-                    assert!(snapshot
-                        .connections
-                        .iter()
-                        .all(|c| c.network == Network::Udp
-                            && c.outbound_tag.as_deref() == Some("proxy")));
-                    for connection in snapshot.connections {
-                        core.close_connection(connection.id).unwrap();
-                    }
-                    drop((control, socket));
-                    core.stop().await.unwrap();
-                    assert!(core.connection_snapshot().connections.is_empty());
-                    eprintln!(
-                        "SOCKS UDP {form:?}, TLS={tls}, password={}: IPv4/IPv6/domain passed",
-                        account.is_some()
-                    );
                 }
-                assert_udp_refused(
-                    &server,
-                    outbound_settings(form, server.password, Some((USER, "synthetic-wrong-pass"))),
-                    echo,
-                    "invalid username or password",
-                )
-                .await;
-                assert_udp_refused(
-                    &server,
-                    outbound_settings(form, server.password, None),
-                    echo,
-                    "no matching auth method",
-                )
-                .await;
+                assert!(
+                    protector.0.load(Ordering::SeqCst) >= 6,
+                    "protect TCP and UDP for every flow"
+                );
+                assert!(bootstrap.0.load(Ordering::SeqCst) >= 3);
+                let snapshot = core.connection_snapshot();
+                assert_eq!(snapshot.connections.len(), 3);
+                assert!(snapshot.connections.iter().all(
+                    |c| c.network == Network::Udp && c.outbound_tag.as_deref() == Some("proxy")
+                ));
+                for connection in snapshot.connections {
+                    core.close_connection(connection.id).unwrap();
+                }
+                drop((control, socket));
+                core.stop().await.unwrap();
+                assert!(core.connection_snapshot().connections.is_empty());
+                eprintln!(
+                    "SOCKS UDP, TLS={tls}, password={}: IPv4/IPv6/domain passed",
+                    account.is_some()
+                );
             }
+            assert_udp_refused(
+                &server,
+                outbound_settings(server.password, Some((USER, "synthetic-wrong-pass"))),
+                echo,
+                "invalid username or password",
+            )
+            .await;
+            assert_udp_refused(
+                &server,
+                outbound_settings(server.password, None),
+                echo,
+                "no matching auth method",
+            )
+            .await;
         }
     })
     .await

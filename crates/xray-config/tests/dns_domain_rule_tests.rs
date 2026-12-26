@@ -324,3 +324,33 @@ fn a_dns_pattern_ending_in_a_dot_matches_the_name_without_it() {
         DnsOutboundRuleAction::Drop
     );
 }
+
+#[test]
+fn explicit_and_snapshot_full_hosts_keep_both_address_lists() {
+    let index =
+        hosts(json!({"example.test":["192.0.2.1","192.0.2.2"],"full:example.test":["::1"]}));
+    let ips = ["192.0.2.1", "192.0.2.2", "::1"].map(|s| s.parse::<IpAddr>().unwrap());
+    assert_eq!(
+        index.lookup("example.test"),
+        Some(&DnsHostTarget::Ips(ips.to_vec()))
+    );
+}
+
+#[test]
+fn runtime_rejects_unimplemented_dns_policies() {
+    let scripted = dns_config(json!({"script":"resolver.lua","servers":["192.0.2.53"]}));
+    assert_eq!(first_error_path(&scripted), "$.dns.script");
+    let override_config =
+        dns_config(json!({"servers":[{"address":"192.0.2.53","disableCache":true}]}));
+    assert!(xray_config::parse_xray_json(&override_config).is_err());
+    let legacy = parse_xray_json_legacy(&override_config).unwrap();
+    assert!(legacy
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == DiagnosticSeverity::Warning
+            && d.path.as_deref() == Some("$.dns.servers[0].disableCache")));
+    let inherited = dns_config(
+        json!({"disableCache":true,"servers":[{"address":"192.0.2.53","disableCache":true}]}),
+    );
+    assert!(xray_config::parse_xray_json(&inherited).is_ok());
+}

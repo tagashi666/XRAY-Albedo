@@ -1435,7 +1435,7 @@
 -name = "h2"
 -version = "0.4.20"
 +name = "xray-h2"
-+version = "0.4.2001"
++version = "0.4.2002"
  authors = [
      "Carl Lerche <me@carllerche.com>",
      "Sean McArthur <sean@seanmonstar.com>",
@@ -1507,7 +1507,7 @@
  
  [[package]]
 +name = "xray-h2"
-+version = "0.4.2001"
++version = "0.4.2002"
 +dependencies = [
 + "atomic-waker",
 + "bytes",
@@ -1548,11 +1548,11 @@
 +The library is still named `h2`:
 +
 +```toml
-+h2 = { package = "xray-h2", version = "0.4.2001" }
++h2 = { package = "xray-h2", version = "0.4.2002" }
 +```
 +
 +The patch number of a version is h2's patch release times 100 plus the
-+fork's release: `0.4.2001` is h2 0.4.20, fork release 1.
++fork's release: `0.4.2002` is h2 0.4.20, fork release 2.
 +`XRAY-PATCH.md` in this package describes every change, and `XRAY-PATCH.diff`
 +is the whole difference from the crates.io archive of h2 0.4.20.
 +

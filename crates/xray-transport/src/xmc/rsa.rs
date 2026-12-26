@@ -56,6 +56,25 @@ fn primes(password: &str) -> (BigUint, BigUint) {
     (p, q)
 }
 
+/// Serialize the legacy XMC configuration keys as PKCS#1 and SPKI,
+/// matching the two DER fields required by Xray's binary config.
+pub fn legacy_config_keys(password: &str) -> io::Result<(zeroize::Zeroizing<Vec<u8>>, Vec<u8>)> {
+    let (p, q) = primes(password);
+    let n = &p * &q;
+    let e = BigUint::from(65537u32);
+    let pm = &p - 1u32;
+    let qm = &q - 1u32;
+    let d = e
+        .modinv(&(&pm * &qm))
+        .ok_or_else(|| invalid_key("invalid XMC key"))?;
+    let coefficient = q.modinv(&p).ok_or_else(|| invalid_key("invalid XMC key"))?;
+    let mut body = zeroize::Zeroizing::new(vec![2, 1, 0]);
+    for value in [&n, &e, &d, &p, &q, &(&d % &pm), &(&d % &qm), &coefficient] {
+        body.extend(der_integer(value));
+    }
+    Ok((zeroize::Zeroizing::new(der(0x30, &body)), pkix(&n, &e)))
+}
+
 /// The server's half, for tests that play Xray's server.
 #[cfg(test)]
 pub(crate) struct PrivateKey {

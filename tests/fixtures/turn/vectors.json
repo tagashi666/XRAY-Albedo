@@ -17,12 +17,12 @@
       "normalized": "turn.example.com:3478"
     },
     {
-      "input": "turn:1.2.3.4:3478?transport=udp",
-      "normalized": "1.2.3.4:3478"
+      "input": "turn:192.0.2.1:3478?transport=udp",
+      "normalized": "192.0.2.1:3478"
     },
     {
-      "input": "turn:1.2.3.4:3478?transport=UDP",
-      "normalized": "1.2.3.4:3478"
+      "input": "turn:192.0.2.1:3478?transport=UDP",
+      "normalized": "192.0.2.1:3478"
     },
     {
       "input": "[::1]:3478",
@@ -130,7 +130,7 @@
       "settings": {
         "servers": [
           {
-            "server": "turn:1.2.3.4:3478?transport=udp",
+            "server": "turn:192.0.2.1:3478?transport=udp",
             "username": "u",
             "password": "p"
           }
@@ -143,7 +143,7 @@
       "normalized": {
         "servers": [
           {
-            "server": "1.2.3.4:3478",
+            "server": "192.0.2.1:3478",
             "username": "u",
             "password": "p"
           }

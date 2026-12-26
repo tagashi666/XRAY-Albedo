@@ -68,7 +68,8 @@ impl Parser<'_> {
         // A json.RawMessage: any value, null included, counts as given.
         let template = settings
             .get("template")
-            .map(|template| Zeroizing::new(template.to_string()));
+            .and_then(Value::as_str)
+            .map(|template| Zeroizing::new(template.to_owned()));
         let s3 = self.xdrive_s3(settings, &path);
         let xmux = self.parse_zeroable_xmux(settings, &path);
         let (remote_folder, service, secrets, s3, xmux) =

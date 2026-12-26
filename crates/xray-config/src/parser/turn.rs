@@ -214,7 +214,7 @@ mod tests {
             ("turn.example.com:3479", "turn.example.com:3479"),
             ("turn:turn.example.com:3478", "turn.example.com:3478"),
             ("turn://turn.example.com", "turn.example.com:3478"),
-            ("turn:1.2.3.4:3478?transport=udp", "1.2.3.4:3478"),
+            ("turn:192.0.2.1:3478?transport=udp", "192.0.2.1:3478"),
             ("[::1]:3478", "[::1]:3478"),
             ("2001:db8::1", "[2001:db8::1]:3478"),
             (" turn.example.com:3478 ", "turn.example.com:3478"),

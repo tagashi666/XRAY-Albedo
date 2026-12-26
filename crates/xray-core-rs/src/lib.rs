@@ -24,8 +24,10 @@ use xray_transport::{
 use xray_tun::{TunConfig, TunEndpoint};
 
 mod connection;
+pub use connection::ApiTraffic;
 mod debug_log;
 mod dns;
+mod dns_admission;
 mod dns_outbound;
 mod dns_outbound_runtime;
 mod fake_dns;
@@ -354,28 +356,13 @@ pub struct BoundInbound {
 struct RuntimeState {
     inbounds: Vec<BoundInbound>,
     tasks: Vec<JoinHandle<()>>,
-    probe_dns: ProbeDnsResolvers,
     fake_ip_carry_over: Option<fake_dns::FakeIpCarryOver>,
-}
-
-/// Runtime DNS resolvers shared by the startup probe, the observatory, and
-/// host-requested outbound probes while the core runs.
-#[derive(Clone)]
-struct ProbeDnsResolvers {
-    destination: Arc<dyn DnsResolver>,
-    bootstrap: Arc<dyn DnsResolver>,
-}
-
-impl std::fmt::Debug for ProbeDnsResolvers {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ProbeDnsResolvers")
-            .finish_non_exhaustive()
-    }
 }
 
 #[derive(Debug, Error)]
 pub enum CoreError {
+    #[error("invalid handler update: {0}")]
+    HandlerUpdate(&'static str),
     #[error(transparent)]
     Trojan(#[from] xray_proxy::trojan::WireError),
     #[error(transparent)]
@@ -543,7 +530,12 @@ pub enum CoreError {
     StartupProbe(#[from] StartupProbeError),
 }
 
+mod handlers;
+
 pub struct Core {
+    live: watch::Sender<handlers::Live>,
+    publication: std::sync::Mutex<()>,
+    handler_tasks: tokio::sync::Mutex<Vec<JoinHandle<()>>>,
     config: Arc<CoreConfig>,
     state: CoreState,
     shutdown: Shutdown,
@@ -843,6 +835,62 @@ impl Core {
             return Err(CoreError::InvalidFakeIpConfiguration);
         }
         ensure_effective_dns_tag(&mut config);
+        let config = Arc::new(config);
+        let outbound_router =
+            Self::build_router(&config, &transport_dialer, tun_runtime_options, 0)?;
+        // A bridge's outbound is dialed from the start, so its refusals
+        // belong to the start too.
+        for (index, _, _) in reverse::bridges(&config) {
+            if let Some(node) = outbound_router.graph().nodes().get(index) {
+                outbound_router.factory().cached_tcp_outbound(node.id())?;
+            }
+        }
+        let shutdown = Shutdown::new();
+        let tun_queue_options = tun_runtime_options.tun_queue_options();
+        let tun = Arc::new(TunEndpoint::new_with_queue_depths(
+            TunConfig {
+                mtu: tun_queue_options.mtu,
+                queue_depth: tun_queue_options.inbound_queue_depth,
+            },
+            tun_queue_options.inbound_queue_depth,
+            tun_queue_options.outbound_queue_depth,
+        ));
+
+        Ok(Self {
+            live: watch::Sender::new(handlers::Live::new(config.clone(), outbound_router.clone())),
+            handler_tasks: Default::default(),
+            publication: Default::default(),
+            config,
+            state: CoreState::Created,
+            shutdown,
+            probe_shutdown: Shutdown::new(),
+            probe_generation: watch::Sender::new(0),
+            startup_probe_shutdown: Shutdown::new(),
+            tun,
+            runtime: None,
+            dns_resolver: dns.destination,
+            dns_bootstrap_resolver: dns.bootstrap,
+            managed_dns_fallback_resolver: dns.managed_fallback,
+            dns_rules: dns.rules,
+            managed_dns_resolver: dns.managed,
+            transport_dialer,
+            unconfigured_records,
+            outbound_router,
+            connection_registry: Arc::new(ConnectionRegistry::new()),
+            tun_runtime_options,
+            tun_admission: None,
+            startup_probe: None,
+            runtime_logger: RuntimeLogger::disabled(),
+            fake_ip_store: FakeIpStore::process(),
+        })
+    }
+
+    fn build_router(
+        config: &Arc<CoreConfig>,
+        transport_dialer: &TransportDialer,
+        tun_runtime_options: TunRuntimeOptions,
+        revision: u64,
+    ) -> Result<Arc<OutboundRouter>, CoreError> {
         for outbound in &config.outbounds {
             // Freedom's flows and WireGuard's socket carry plain datagrams,
             // which their UDP masks shape directly, as Xray-core's
@@ -953,10 +1001,10 @@ impl Core {
                 )?;
             }
         }
-        let config = Arc::new(config);
+
         // Before any outbound exists: transports read it as they connect.
         xray_transport::set_memory_class(tun_runtime_options.profile.transport_memory_class());
-        let outbound_graph = Arc::new(OutboundGraph::new(Arc::clone(&config)));
+        let outbound_graph = Arc::new(OutboundGraph::new(Arc::clone(config)));
         outbound_graph.validate_proxy_chains()?;
         let outbound_factory = Arc::new(
             OutboundFactory::with_hysteria_stream_limits(
@@ -966,49 +1014,8 @@ impl Core {
             .with_tunnel_flow_limits(tun_runtime_options.profile.tunnel_flow_limits())
             .with_network_changes(transport_dialer.network_changes().clone()),
         );
-        let outbound_router = Arc::new(OutboundRouter::from_factory(outbound_factory));
-        // A bridge's outbound is dialed from the start, so its refusals
-        // belong to the start too.
-        for (index, _, _) in reverse::bridges(&config) {
-            if let Some(node) = outbound_router.graph().nodes().get(index) {
-                outbound_router.factory().cached_tcp_outbound(node.id())?;
-            }
-        }
-        let shutdown = Shutdown::new();
-        let tun_queue_options = tun_runtime_options.tun_queue_options();
-        let tun = Arc::new(TunEndpoint::new_with_queue_depths(
-            TunConfig {
-                mtu: tun_queue_options.mtu,
-                queue_depth: tun_queue_options.inbound_queue_depth,
-            },
-            tun_queue_options.inbound_queue_depth,
-            tun_queue_options.outbound_queue_depth,
-        ));
-
-        Ok(Self {
-            config,
-            state: CoreState::Created,
-            shutdown,
-            probe_shutdown: Shutdown::new(),
-            probe_generation: watch::Sender::new(0),
-            startup_probe_shutdown: Shutdown::new(),
-            tun,
-            runtime: None,
-            dns_resolver: dns.destination,
-            dns_bootstrap_resolver: dns.bootstrap,
-            managed_dns_fallback_resolver: dns.managed_fallback,
-            dns_rules: dns.rules,
-            managed_dns_resolver: dns.managed,
-            transport_dialer,
-            unconfigured_records,
-            outbound_router,
-            connection_registry: Arc::new(ConnectionRegistry::new()),
-            tun_runtime_options,
-            tun_admission: None,
-            startup_probe: None,
-            runtime_logger: RuntimeLogger::disabled(),
-            fake_ip_store: FakeIpStore::process(),
-        })
+        let outbound_router = Arc::new(OutboundRouter::with_revision(outbound_factory, revision));
+        Ok(outbound_router)
     }
 
     pub fn state(&self) -> CoreState {
@@ -1079,20 +1086,29 @@ impl Core {
         group_tag: &str,
         outbound_tag: &str,
     ) -> Result<u64, CoreError> {
-        self.outbound_selection()
+        let _publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
+        self.live
+            .borrow()
+            .router
+            .selection()
             .set_override(group_tag, outbound_tag)
     }
 
     pub fn clear_outbound_selector_override(&self, group_tag: &str) -> Result<u64, CoreError> {
-        self.outbound_selection().clear_override(group_tag)
+        let _publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
+        self.live
+            .borrow()
+            .router
+            .selection()
+            .clear_override(group_tag)
     }
 
     pub fn outbound_selection_snapshot(&self) -> OutboundSelectionSnapshot {
-        self.outbound_selection().snapshot()
+        self.live.borrow().router.selection().snapshot()
     }
 
     pub fn outbound_health_snapshot(&self) -> OutboundHealthSnapshot {
-        self.outbound_selection().health_snapshot()
+        self.live.borrow().router.selection().health_snapshot()
     }
 
     /// Atomically replaces the routing rules and compiled geodata matchers for
@@ -1101,17 +1117,23 @@ impl Core {
         &self,
         routing: xray_config::RoutingConfig,
     ) -> Result<u64, CoreError> {
-        self.outbound_router.replace_routing_policy(routing)
+        self.update_live_routing(routing)
     }
 
     pub fn routing_policy_snapshot(&self) -> RoutingPolicySnapshot {
-        self.outbound_router.routing_policy_snapshot()
+        self.live.borrow().router.routing_policy_snapshot()
     }
 
     pub fn connection_snapshot(&self) -> ConnectionSnapshot {
         self.connection_registry.snapshot()
     }
 
+    pub fn enable_api_traffic(&self, policy: std::collections::BTreeMap<String, [bool; 3]>) {
+        self.connection_registry.enable_api(policy);
+    }
+    pub fn api_traffic(&self) -> ApiTraffic {
+        self.connection_registry.api_snapshot()
+    }
     pub fn outbound_accounting_snapshot(&self) -> OutboundAccountingSnapshot {
         self.connection_registry.accounting_snapshot()
     }
@@ -1123,7 +1145,7 @@ impl Core {
     /// Queues fresh protected carrier sockets for live Hysteria connections.
     /// Retains QUIC state and endpoints; count denotes acceptance, not recovery.
     pub fn rebind_hysteria(&self) -> u64 {
-        self.outbound_factory().rebind_hysteria()
+        self.live.borrow().router.factory().rebind_hysteria()
     }
 
     /// Asks the live QUIC connections that are not Hysteria's for a fresh
@@ -1146,7 +1168,7 @@ impl Core {
     /// Returns accepted (coalesced) requests, not completed handshakes. Lazy
     /// outbounds remain lazy; current endpoints and inner flows are retained.
     pub fn rebind_wireguard(&self) -> u64 {
-        self.outbound_factory().rebind_wireguard()
+        self.live.borrow().router.factory().rebind_wireguard()
     }
 
     /// The host's one report that the OS network changed, Wi-Fi to cellular
@@ -1184,10 +1206,12 @@ impl Core {
         // The caches and pools first, so that nothing a rebind sets off
         // finds an answer or a connection of the old network.
         self.transport_dialer.network_changes().retire_pooled();
-        self.outbound_factory().network_changed();
+        let router = self.live.borrow().router.clone();
+        let factory = router.factory();
+        factory.network_changed();
         NetworkChangeReport {
-            wireguard: self.rebind_wireguard(),
-            quic: self.rebind_hysteria() + self.rebind_quic(),
+            wireguard: factory.rebind_wireguard(),
+            quic: factory.rebind_hysteria() + self.rebind_quic(),
         }
     }
 
@@ -1286,11 +1310,15 @@ impl Core {
         &self,
         options: StartupProbeOptions,
     ) -> Result<OutboundProbeOutcome, OutboundProbeError> {
-        let dns = match (self.state, self.runtime.as_ref()) {
-            (CoreState::Running, Some(runtime)) => runtime.probe_dns.clone(),
-            _ => return Err(OutboundProbeError::NotRunning),
+        if self.state != CoreState::Running {
+            return Err(OutboundProbeError::NotRunning);
+        }
+        let (router, dns, _lease) = {
+            let live = self.live.borrow();
+            let dns = live.dns.clone().ok_or(OutboundProbeError::NotRunning)?;
+            (live.router.clone(), dns, live.lease.subscribe())
         };
-        startup_probe::validate_outbound_probe(&options, self.outbound_graph())?;
+        startup_probe::validate_outbound_probe(&options, router.graph())?;
         let mut cancellation = self.probe_shutdown.subscribe();
         let mut generation = self.probe_generation.subscribe();
         let started_generation = *generation.borrow_and_update();
@@ -1320,7 +1348,7 @@ impl Core {
                 return Err(OutboundProbeError::CancelledInFlight)
             }
             result = startup_probe::run_outbound_url_probe(
-                self.outbound_router.as_ref(),
+                router.as_ref(),
                 options,
                 dns.destination.as_ref(),
                 dns.bootstrap.as_ref(),
@@ -1517,9 +1545,7 @@ impl Core {
     }
 
     pub fn inbound_addr(&self, tag: Option<&str>) -> Option<SocketAddr> {
-        self.runtime
-            .as_ref()?
-            .inbounds
+        self.live_bound_inbounds()
             .iter()
             .find(|inbound| inbound.tag.as_deref() == tag)
             .map(|inbound| inbound.addr)
@@ -1565,22 +1591,7 @@ impl Core {
                 }
             }
 
-            refuse_unconsented_lan_listen(inbound)?;
-            let listener = TcpListener::bind((inbound.listen.as_str(), inbound.port)).await?;
-            let addr = listener.local_addr()?;
-            if !inbound.allow_unauthenticated_lan && !addr.ip().is_loopback() {
-                return Err(CoreError::UnauthenticatedLanExposure);
-            }
-            bound_listeners.push((
-                BoundInbound {
-                    tag: inbound.tag.clone(),
-                    addr,
-                },
-                inbound.protocol.clone(),
-                inbound.sniffing.clone(),
-                policy::effective_policy_for_level(&self.config, inbound.user_level),
-                listener,
-            ));
+            bound_listeners.push(handlers::bind(inbound).await?);
         }
 
         // A VLESS reverse proxy's bridge takes connections as an inbound does.
@@ -1618,47 +1629,13 @@ impl Core {
         let mut tasks = Vec::with_capacity(
             bound_listeners.len() + usize::from(has_tun_inbound) + usize::from(has_tun_inbound),
         );
-        for (bound, protocol, sniffing, policy, listener) in bound_listeners {
-            let inbound_tag = bound.tag.clone();
-            let dns_resolvers = runtime_dns_resolvers.clone();
-            let transport_dialer = Arc::clone(&self.transport_dialer);
-            let task = match protocol {
-                InboundProtocol::Socks(settings) => tokio::spawn(socks::serve_socks_listener(
-                    listener,
-                    Arc::new(settings),
-                    inbound_tag,
-                    Arc::clone(&config),
-                    Arc::clone(&outbound_router),
-                    dns_resolvers,
-                    transport_dialer,
-                    sniffing,
-                    policy,
-                    self.runtime_logger.clone(),
-                    Arc::clone(&self.connection_registry),
-                    self.shutdown.subscribe(),
-                )),
-                InboundProtocol::Http(settings) => tokio::spawn(http::serve_http_listener(
-                    listener,
-                    Arc::new(settings.accounts),
-                    settings.allow_transparent,
-                    inbound_tag,
-                    Arc::clone(&config),
-                    Arc::clone(&outbound_router),
-                    dns_resolvers,
-                    transport_dialer,
-                    sniffing,
-                    policy,
-                    self.runtime_logger.clone(),
-                    Arc::clone(&self.connection_registry),
-                    self.shutdown.subscribe(),
-                )),
-                InboundProtocol::Tun | InboundProtocol::Tproxy(_) | InboundProtocol::Forward(_) => {
-                    continue
-                }
-            };
-            inbounds.push(bound);
-            tasks.push(task);
-        }
+        self.install_listeners(
+            config.clone(),
+            outbound_router.clone(),
+            runtime_dns_resolvers.clone(),
+            bound_listeners,
+            &mut tasks,
+        );
         for (bound, inbound) in tproxy_inbounds {
             inbounds.push(BoundInbound {
                 tag: inbound.tag.clone(),
@@ -1763,10 +1740,6 @@ impl Core {
         self.runtime = Some(RuntimeState {
             inbounds,
             tasks,
-            probe_dns: ProbeDnsResolvers {
-                destination: Arc::clone(&runtime_dns_resolvers.destination),
-                bootstrap: Arc::clone(&runtime_dns_resolvers.bootstrap),
-            },
             fake_ip_carry_over,
         });
         self.state = CoreState::Running;
@@ -1802,6 +1775,22 @@ impl Core {
                 .debug(|| format!("Debug startupProbe success url={probe_url}"));
         }
 
+        if let Some(task) =
+            self.start_observatory(&config, &outbound_router, &runtime_dns_resolvers)
+        {
+            self.live
+                .send_modify(|live| live.observer = Some(task.abort_handle()));
+            self.handler_tasks.get_mut().push(task);
+        }
+        Ok(())
+    }
+
+    fn start_observatory(
+        &self,
+        config: &CoreConfig,
+        outbound_router: &Arc<OutboundRouter>,
+        runtime_dns_resolvers: &dns::RuntimeDnsResolvers,
+    ) -> Option<JoinHandle<()>> {
         if let Some(observatory) = config.observatory.clone() {
             let nodes = outbound_router
                 .graph()
@@ -1810,7 +1799,7 @@ impl Core {
                 let runtime = health::ObservatoryRuntime::new(
                     observatory,
                     nodes,
-                    Arc::clone(&outbound_router),
+                    Arc::clone(outbound_router),
                     outbound_router.selection_handle(),
                     Arc::clone(&runtime_dns_resolvers.destination),
                     Arc::clone(&runtime_dns_resolvers.bootstrap),
@@ -1818,11 +1807,7 @@ impl Core {
                 );
                 let task =
                     tokio::spawn(health::run_observatory(runtime, self.shutdown.subscribe()));
-                self.runtime
-                    .as_mut()
-                    .expect("running core retains runtime state")
-                    .tasks
-                    .push(task);
+                return Some(task);
             }
         } else if let Some(observatory) = config.burst_observatory.clone() {
             // With both observatories Xray-core's strategies read the classic
@@ -1839,7 +1824,7 @@ impl Core {
                 let runtime = health::BurstObservatoryRuntime::new(
                     observatory.ping,
                     nodes,
-                    Arc::clone(&outbound_router),
+                    Arc::clone(outbound_router),
                     selection,
                     Arc::clone(&runtime_dns_resolvers.destination),
                     Arc::clone(&runtime_dns_resolvers.bootstrap),
@@ -1849,22 +1834,23 @@ impl Core {
                     runtime,
                     self.shutdown.subscribe(),
                 ));
-                self.runtime
-                    .as_mut()
-                    .expect("running core retains runtime state")
-                    .tasks
-                    .push(task);
+                return Some(task);
             }
         }
 
-        Ok(())
+        None
     }
 
     pub async fn stop(&mut self) -> Result<(), CoreError> {
         self.startup_probe_shutdown.signal();
         self.probe_shutdown.signal();
         self.shutdown.signal();
-        self.outbound_factory().close_sessions();
+        let current = self.live.borrow().router.clone();
+        self.live.send_modify(|live| live.listeners.clear());
+        current.factory().close_sessions();
+        for task in self.handler_tasks.get_mut().drain(..) {
+            let _ = task.await;
+        }
         if let Some(runtime) = self.runtime.take() {
             for task in runtime.tasks {
                 // Runtime owners observe the shutdown signal and join their
@@ -1876,7 +1862,7 @@ impl Core {
             // leave it to the next core started with this store.
             drop(runtime.fake_ip_carry_over);
         }
-        self.outbound_factory().join_sessions().await;
+        current.factory().join_sessions().await;
         // The record resolver holds the stopped runtime's DNS transport.
         self.unconfigured_records.set(None);
         self.tun.close();
@@ -2378,10 +2364,6 @@ mod tests {
         core.runtime = Some(super::RuntimeState {
             inbounds: Vec::new(),
             tasks: vec![owner],
-            probe_dns: super::ProbeDnsResolvers {
-                destination: Arc::new(StaticResolver),
-                bootstrap: Arc::new(StaticResolver),
-            },
             fake_ip_carry_over: None,
         });
         tokio::time::timeout(Duration::from_secs(1), core.stop())

@@ -1,0 +1,330 @@
+{
+  "inbounds": [
+    {
+      "tag": "mixed-in",
+      "protocol": "mixed",
+      "listen": "127.0.0.1",
+      "port": 1080,
+      "settings": {
+        "auth": "password",
+        "accounts": [
+          {
+            "user": "u",
+            "pass": "p"
+          }
+        ],
+        "udp": true,
+        "ip": "127.0.0.1",
+        "userLevel": 1
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "fakedns+others"
+        ],
+        "domainsExcluded": [
+          "domain:example.org"
+        ],
+        "ipsExcluded": [
+          "10.0.0.0/8"
+        ]
+      }
+    },
+    {
+      "tag": "http-in",
+      "protocol": "http",
+      "listen": "127.0.0.1",
+      "port": 8080,
+      "settings": {
+        "allowTransparent": true,
+        "users": [
+          {
+            "user": "h",
+            "pass": "q"
+          }
+        ],
+        "userLevel": 2
+      }
+    },
+    {
+      "tag": "doko",
+      "protocol": "dokodemo-door",
+      "listen": "127.0.0.1",
+      "port": 1081,
+      "settings": {
+        "rewriteAddress": "example.org",
+        "rewritePort": 443,
+        "network": "tcp,udp",
+        "portMap": {
+          "1081": "127.0.0.1:8443"
+        },
+        "userLevel": 2
+      }
+    },
+    {
+      "tag": "tunnel",
+      "protocol": "tunnel",
+      "listen": "127.0.0.1",
+      "port": 1082,
+      "settings": {
+        "network": "tcp,udp",
+        "followRedirect": true,
+        "userLevel": 1
+      },
+      "streamSettings": {
+        "network": "raw",
+        "sockopt": {
+          "tproxy": "tproxy",
+          "mark": 7
+        }
+      }
+    },
+    {
+      "tag": "tun",
+      "protocol": "tun",
+      "settings": {
+        "name": "tun0",
+        "desc": "Test",
+        "guid": "12345678-1234-1234-1234-123456789abc",
+        "mtu": 1400,
+        "gateway": [
+          "10.0.0.1"
+        ],
+        "dns": [
+          "1.1.1.1"
+        ],
+        "userLevel": 3,
+        "autoSystemRoutingTable": [
+          "0.0.0.0/0"
+        ],
+        "autoOutboundsInterface": "auto",
+        "autoSystemWfpBlockLeak": [
+          "dns"
+        ]
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "freedom",
+      "protocol": "freedom",
+      "settings": {
+        "redirect": "127.0.0.1:8080",
+        "userLevel": 2,
+        "domainStrategy": "UseIPv4",
+        "proxyProtocol": 2,
+        "fragment": {
+          "packets": "tlshello",
+          "length": "10-20",
+          "interval": "1-2",
+          "maxSplit": "3-4"
+        },
+        "noises": [
+          {
+            "type": "rand",
+            "packet": "8-12",
+            "delay": "1-2",
+            "applyTo": "ipv4"
+          },
+          {
+            "type": "str",
+            "packet": "  hello  "
+          },
+          {
+            "type": "hex",
+            "packet": "0a0b"
+          },
+          {
+            "type": "base64",
+            "packet": "SGVsbG8="
+          }
+        ],
+        "firewall": [
+          {
+            "action": "allow",
+            "network": "tcp",
+            "port": "80,443",
+            "ip": [
+              "127.0.0.1/32"
+            ]
+          },
+          {
+            "action": "block",
+            "network": [
+              "tcp",
+              "udp"
+            ],
+            "port": "1000-2000",
+            "ip": [
+              "192.0.2.0/24"
+            ],
+            "delay": "5-10",
+            "logLevel": "warning",
+            "reply": {
+              "type": "custom",
+              "customResponseData": "SGk="
+            }
+          },
+          {
+            "action": "block",
+            "logLevel": "none",
+            "reply": {
+              "type": "none"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "tag": "direct-alias",
+      "protocol": "direct",
+      "settings": {}
+    },
+    {
+      "tag": "block-alias",
+      "protocol": "block",
+      "settings": {
+        "response": {
+          "type": "http"
+        }
+      }
+    },
+    {
+      "tag": "wg-min",
+      "protocol": "wireguard",
+      "settings": {
+        "secretKey": "4242424242424242424242424242424242424242424242424242424242424242",
+        "peers": [
+          {
+            "publicKey": "5353535353535353535353535353535353535353535353535353535353535353",
+            "endpoint": "127.0.0.1:51820"
+          }
+        ]
+      }
+    },
+    {
+      "tag": "wg",
+      "protocol": "wireguard",
+      "settings": {
+        "secretKey": "4242424242424242424242424242424242424242424242424242424242424242",
+        "address": [
+          "10.44.0.2/32",
+          "fd44::2/128"
+        ],
+        "mtu": 1420,
+        "reserved": [
+          1,
+          2,
+          3
+        ],
+        "remoteDNS": [
+          "1.1.1.1",
+          "2606:4700:4700::1111"
+        ],
+        "peers": [
+          {
+            "publicKey": "5353535353535353535353535353535353535353535353535353535353535353",
+            "preSharedKey": "6464646464646464646464646464646464646464646464646464646464646464",
+            "endpoint": "server.example:51820",
+            "allowedIPs": [
+              "0.0.0.0/0",
+              "::/0"
+            ],
+            "keepAlive": 25
+          }
+        ]
+      }
+    },
+    {
+      "tag": "hy",
+      "protocol": "hysteria",
+      "settings": {
+        "version": 2,
+        "address": "server.example",
+        "port": 443
+      },
+      "streamSettings": {
+        "network": "hysteria",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "server.example",
+          "alpn": [
+            "h3"
+          ]
+        },
+        "hysteriaSettings": {
+          "version": 2,
+          "auth": "synthetic-auth"
+        }
+      }
+    },
+    {
+      "tag": "loopback",
+      "protocol": "loopback",
+      "settings": {
+        "inboundTag": "mixed-in",
+        "sniffing": {
+          "enabled": true,
+          "destOverride": [
+            "http",
+            "tls",
+            "quic",
+            "fakedns"
+          ],
+          "domainsExcluded": [
+            "keyword:test"
+          ],
+          "ipsExcluded": [
+            "192.0.2.0/24"
+          ],
+          "metadataOnly": true,
+          "routeOnly": true
+        }
+      }
+    },
+    {
+      "tag": "http",
+      "protocol": "http",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 8080,
+        "user": "alice",
+        "pass": "secret",
+        "headers": {
+          "X-Test": "value"
+        }
+      }
+    },
+    {
+      "tag": "masque",
+      "protocol": "masque",
+      "settings": {
+        "address": "server.example",
+        "port": 443,
+        "remoteDNS": [
+          "1.1.1.1"
+        ]
+      },
+      "streamSettings": {
+        "network": "masque",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "server.example"
+        },
+        "masqueSettings": {
+          "host": "example.org",
+          "path": "/.well-known/masque/ip/{target}/{ipproto}/",
+          "headers": {
+            "X-Test": "value"
+          },
+          "xmux": {
+            "maxConnections": "2-3",
+            "hKeepAlivePeriod": 5
+          }
+        }
+      }
+    }
+  ]
+}

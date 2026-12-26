@@ -1,0 +1,447 @@
+{
+  "APIConfig": {
+    "listen": "string",
+    "services": "[]string",
+    "tag": "string"
+  },
+  "BalancingRule": {
+    "fallbackTag": "string",
+    "selector": "StringList",
+    "strategy": "StrategyConfig",
+    "tag": "string"
+  },
+  "BurstObservatoryConfig": {
+    "pingConfig": "?*HealthCheckSettings",
+    "subjectSelector": "[]string"
+  },
+  "Config": {
+    "api": "*APIConfig",
+    "burstObservatory": "*BurstObservatoryConfig",
+    "dns": "*DNSConfig",
+    "env": "map:string",
+    "fakeDns": "*FakeDNSConfig",
+    "geodata": "*GeodataConfig",
+    "inbounds": "[]InboundDetourConfig",
+    "log": "*LogConfig",
+    "metrics": "*MetricsConfig",
+    "observatory": "*ObservatoryConfig",
+    "outbounds": "[]OutboundDetourConfig",
+    "policy": "*PolicyConfig",
+    "reverse": "*RawMessage",
+    "routing": "*RouterConfig",
+    "stats": "*StatsConfig",
+    "transport": "map:RawMessage",
+    "version": "*VersionConfig"
+  },
+  "CustomSockoptConfig": {
+    "level": "string",
+    "network": "string",
+    "opt": "string",
+    "system": "string",
+    "type": "string",
+    "value": "string"
+  },
+  "DNSConfig": {
+    "clientIp": "*Address",
+    "disableCache": "bool",
+    "disableFallback": "bool",
+    "disableFallbackIfMatch": "bool",
+    "enableParallelQuery": "bool",
+    "hosts": "*HostsWrapper",
+    "queryStrategy": "string",
+    "script": "string",
+    "serveExpiredTTL": "uint32",
+    "serveStale": "bool",
+    "servers": "[]*NameServerConfig",
+    "tag": "string",
+    "useSystemHosts": "bool"
+  },
+  "FakeDNSConfig": {},
+  "FinalMask": {
+    "quicParams": "*QuicParamsConfig",
+    "tcp": "[]Mask",
+    "udp": "[]Mask"
+  },
+  "GRPCConfig": {
+    "authority": "string",
+    "health_check_timeout": "int32",
+    "idle_timeout": "int32",
+    "initial_windows_size": "int32",
+    "multiMode": "bool",
+    "permit_without_stream": "bool",
+    "serviceName": "string",
+    "user_agent": "string"
+  },
+  "GeodataAssetConfig": {
+    "file": "string",
+    "url": "string"
+  },
+  "GeodataConfig": {
+    "assets": "[]*GeodataAssetConfig",
+    "cron": "*string",
+    "outbound": "string"
+  },
+  "HappyEyeballsConfig": {
+    "interleave": "uint32",
+    "maxConcurrentTry": "uint32",
+    "prioritizeIPv6": "bool",
+    "tryDelayMs": "uint64"
+  },
+  "HealthCheckSettings": {
+    "connectivity": "string",
+    "destination": "string",
+    "httpMethod": "string",
+    "interval": "Duration",
+    "sampling": "int",
+    "timeout": "Duration"
+  },
+  "HostAddress": {},
+  "HostsWrapper": {
+    "Hosts": "map:*HostAddress"
+  },
+  "HttpUpgradeConfig": {
+    "acceptProxyProtocol": "bool",
+    "headers": "map:string",
+    "host": "string",
+    "path": "string"
+  },
+  "HysteriaConfig": {
+    "auth": "string",
+    "masquerade": "Masquerade",
+    "udpIdleTimeout": "int64",
+    "version": "int32"
+  },
+  "InboundDetourConfig": {
+    "listen": "*Address",
+    "port": "*PortList",
+    "protocol": "string",
+    "settings": "*RawMessage",
+    "sniffing": "*SniffingConfig",
+    "streamSettings": "*StreamConfig",
+    "tag": "string"
+  },
+  "KCPConfig": {
+    "cwndMultiplier": "*uint32",
+    "downlinkCapacity": "*uint32",
+    "header": "RawMessage",
+    "maxSendingWindow": "*uint32",
+    "mtu": "*uint32",
+    "seed": "*string",
+    "tti": "*uint32",
+    "uplinkCapacity": "*uint32"
+  },
+  "LimitFallback": {
+    "AfterBytes": "uint64",
+    "BurstBytesPerSec": "uint64",
+    "BytesPerSec": "uint64"
+  },
+  "LogConfig": {
+    "access": "string",
+    "dnsLog": "bool",
+    "error": "string",
+    "logLevel": "string",
+    "maskAddress": "string"
+  },
+  "Mask": {
+    "settings": "*RawMessage",
+    "type": "string"
+  },
+  "MasqueConfig": {
+    "headers": "map:string",
+    "host": "string",
+    "pass": "string",
+    "path": "string",
+    "user": "string",
+    "warp": "*MasqueWarpConfig",
+    "xmux": "XmuxConfig"
+  },
+  "MasqueWarpConfig": {
+    "address": "[]string",
+    "privateKey": "string",
+    "publicKey": "string"
+  },
+  "Masquerade": {
+    "content": "string",
+    "dir": "string",
+    "headers": "map:string",
+    "insecure": "bool",
+    "rewriteHost": "bool",
+    "statusCode": "int32",
+    "type": "string",
+    "url": "string",
+    "xForwarded": "bool"
+  },
+  "MetricsConfig": {
+    "listen": "string",
+    "tag": "string"
+  },
+  "NameServerConfig": {
+    "address": "*Address",
+    "clientIp": "*Address",
+    "disableCache": "*bool",
+    "domains": "StringList",
+    "expectIPs": "StringList",
+    "expectedIPs": "StringList",
+    "finalQuery": "bool",
+    "id": "string",
+    "port": "uint16",
+    "queryStrategy": "string",
+    "serveExpiredTTL": "*uint32",
+    "serveStale": "*bool",
+    "skipFallback": "bool",
+    "tag": "string",
+    "timeoutMs": "uint64",
+    "unexpectedIPs": "StringList"
+  },
+  "ObservatoryConfig": {
+    "enableConcurrency": "bool",
+    "probeInterval": "Duration",
+    "probeURL": "string",
+    "subjectSelector": "[]string"
+  },
+  "OutboundDetourConfig": {
+    "mux": "?RawMessage",
+    "protocol": "string",
+    "proxySettings": "*RawMessage",
+    "sendThrough": "*string",
+    "settings": "*RawMessage",
+    "streamSettings": "*StreamConfig",
+    "tag": "string",
+    "targetStrategy": "string"
+  },
+  "Policy": {
+    "bufferSize": "*int32",
+    "connIdle": "*uint32",
+    "downlinkOnly": "*uint32",
+    "handshake": "*uint32",
+    "statsUserDownlink": "bool",
+    "statsUserOnline": "bool",
+    "statsUserUplink": "bool",
+    "uplinkOnly": "*uint32"
+  },
+  "PolicyConfig": {
+    "levels": "map:*Policy",
+    "system": "*SystemPolicy"
+  },
+  "QuicParamsConfig": {
+    "bbrProfile": "string",
+    "brutalDisableLossCompensation": "bool",
+    "brutalDown": "string",
+    "brutalUp": "string",
+    "congestion": "string",
+    "debug": "bool",
+    "disableChromeParrot": "bool",
+    "disableGSO": "bool",
+    "disablePathMTUDiscovery": "bool",
+    "disableStatelessReset": "bool",
+    "initConnectionReceiveWindow": "uint64",
+    "initStreamReceiveWindow": "uint64",
+    "keepAlivePeriod": "int64",
+    "maxConnectionReceiveWindow": "uint64",
+    "maxIdleTimeout": "int64",
+    "maxIncomingStreams": "int64",
+    "maxStreamReceiveWindow": "uint64"
+  },
+  "REALITYConfig": {
+    "dest": "RawMessage",
+    "fingerprint": "string",
+    "limitFallbackDownload": "LimitFallback",
+    "limitFallbackUpload": "LimitFallback",
+    "masterKeyLog": "string",
+    "maxClientVer": "string",
+    "maxTimeDiff": "uint64",
+    "minClientVer": "string",
+    "mldsa65Seed": "string",
+    "mldsa65Verify": "string",
+    "password": "string",
+    "privateKey": "string",
+    "publicKey": "string",
+    "serverName": "string",
+    "serverNames": "[]string",
+    "shortId": "string",
+    "shortIds": "[]string",
+    "show": "bool",
+    "spiderX": "string",
+    "target": "RawMessage",
+    "type": "string",
+    "xver": "uint64"
+  },
+  "RouterConfig": {
+    "balancers": "[]*BalancingRule",
+    "domainStrategy": "*string",
+    "rules": "[]RawMessage",
+    "script": "string"
+  },
+  "SniffingConfig": {
+    "destOverride": "StringList",
+    "domainsExcluded": "StringList",
+    "enabled": "bool",
+    "ipsExcluded": "StringList",
+    "metadataOnly": "bool",
+    "routeOnly": "bool"
+  },
+  "SocketConfig": {
+    "acceptProxyProtocol": "bool",
+    "addressPortStrategy": "string",
+    "customSockopt": "[]*CustomSockoptConfig",
+    "dialerProxy": "string",
+    "domainStrategy": "string",
+    "happyEyeballs": "*HappyEyeballsConfig",
+    "interface": "string",
+    "mark": "int32",
+    "penetrate": "bool",
+    "tcpCongestion": "string",
+    "tcpFastOpen": "interface",
+    "tcpKeepAliveIdle": "int32",
+    "tcpKeepAliveInterval": "int32",
+    "tcpMaxSeg": "int32",
+    "tcpMptcp": "bool",
+    "tcpUserTimeout": "int32",
+    "tcpWindowClamp": "int32",
+    "tproxy": "string",
+    "trustedXForwardedFor": "[]string",
+    "v6only": "bool"
+  },
+  "SplitHTTPConfig": {
+    "downloadSettings": "*StreamConfig",
+    "extra": "RawMessage",
+    "h2Params": "RawMessage",
+    "headers": "map:string",
+    "host": "string",
+    "mode": "string",
+    "noGRPCHeader": "bool",
+    "noSSEHeader": "bool",
+    "path": "string",
+    "scMaxBufferedPosts": "int64",
+    "scMaxEachPostBytes": "Int32Range",
+    "scMinPostsIntervalMs": "Int32Range",
+    "scStreamUpServerSecs": "Int32Range",
+    "seqKey": "string",
+    "seqPlacement": "string",
+    "serverMaxHeaderBytes": "int32",
+    "sessionIDKey": "string",
+    "sessionIDLength": "Int32Range",
+    "sessionIDPlacement": "string",
+    "sessionIDTable": "string",
+    "uplinkChunkSize": "Int32Range",
+    "uplinkDataKey": "string",
+    "uplinkDataPlacement": "string",
+    "uplinkHTTPMethod": "string",
+    "xPaddingBytes": "Int32Range",
+    "xPaddingHeader": "string",
+    "xPaddingKey": "string",
+    "xPaddingMethod": "string",
+    "xPaddingObfsMode": "bool",
+    "xPaddingPlacement": "string",
+    "xmux": "XmuxConfig"
+  },
+  "StatsConfig": {},
+  "StrategyConfig": {
+    "settings": "*RawMessage",
+    "type": "string"
+  },
+  "StreamConfig": {
+    "address": "*Address",
+    "finalmask": "*FinalMask",
+    "grpcSettings": "*GRPCConfig",
+    "httpupgradeSettings": "*HttpUpgradeConfig",
+    "hysteriaSettings": "*HysteriaConfig",
+    "kcpSettings": "*KCPConfig",
+    "masqueSettings": "*MasqueConfig",
+    "method": "*string",
+    "network": "*string",
+    "port": "uint16",
+    "rawSettings": "*TCPConfig",
+    "realitySettings": "*REALITYConfig",
+    "security": "string",
+    "sockopt": "*SocketConfig",
+    "splithttpSettings": "*SplitHTTPConfig",
+    "tcpSettings": "*TCPConfig",
+    "tlsSettings": "*TLSConfig",
+    "wsSettings": "*WebSocketConfig",
+    "xdriveSettings": "*XDriveConfig",
+    "xhttpSettings": "*SplitHTTPConfig"
+  },
+  "SystemPolicy": {
+    "statsInboundDownlink": "bool",
+    "statsInboundUplink": "bool",
+    "statsOutboundDownlink": "bool",
+    "statsOutboundUplink": "bool"
+  },
+  "TCPConfig": {
+    "acceptProxyProtocol": "bool",
+    "header": "RawMessage"
+  },
+  "TLSCertConfig": {
+    "buildChain": "bool",
+    "certificate": "[]string",
+    "certificateFile": "string",
+    "key": "[]string",
+    "keyFile": "string",
+    "ocspStapling": "uint64",
+    "oneTimeLoading": "bool",
+    "usage": "string"
+  },
+  "TLSConfig": {
+    "allowInsecure": "bool",
+    "alpn": "*StringList",
+    "certificates": "[]*TLSCertConfig",
+    "cipherSuites": "string",
+    "curvePreferences": "*StringList",
+    "disableSystemRoot": "bool",
+    "echConfigList": "string",
+    "echServerKeys": "string",
+    "echSockopt": "*SocketConfig",
+    "enableSessionResumption": "bool",
+    "fingerprint": "string",
+    "masterKeyLog": "string",
+    "maxVersion": "string",
+    "minVersion": "string",
+    "pinnedPeerCertSha256": "string",
+    "rejectUnknownSni": "bool",
+    "serverName": "string",
+    "useSystemCA": "bool",
+    "verifyPeerCertByName": "string"
+  },
+  "VersionConfig": {
+    "max": "string",
+    "min": "string"
+  },
+  "WebSocketConfig": {
+    "acceptProxyProtocol": "bool",
+    "headers": "map:string",
+    "heartbeatPeriod": "uint32",
+    "host": "string",
+    "path": "string"
+  },
+  "XDriveConfig": {
+    "concurrency": "uint32",
+    "eagerWindowMs": "uint32",
+    "flushIntervalMs": "uint32",
+    "holeTimeoutMs": "uint32",
+    "maxPollIntervalMs": "uint32",
+    "pollIntervalMs": "uint32",
+    "remoteFolder": "string",
+    "s3": "*XDriveS3Config",
+    "secrets": "[]string",
+    "segmentBytes": "uint32",
+    "service": "string",
+    "sessionTtlSeconds": "uint32",
+    "template": "RawMessage",
+    "xmux": "XmuxConfig"
+  },
+  "XDriveS3Config": {
+    "bucket": "string",
+    "endpoint": "string",
+    "pathStyle": "*bool",
+    "region": "string"
+  },
+  "XmuxConfig": {
+    "cMaxReuseTimes": "Int32Range",
+    "hKeepAlivePeriod": "int64",
+    "hMaxRequestTimes": "Int32Range",
+    "hMaxReusableSecs": "Int32Range",
+    "maxConcurrency": "Int32Range",
+    "maxConnections": "Int32Range"
+  }
+}

@@ -397,6 +397,18 @@ impl FullMatrix {
             }
         }
         let config = serde_json::json!({"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":xray.addr.port(),"users":[{"id":TEST_UUID,"encryption":encryption,"flow":flow.unwrap_or("")}]}]},"streamSettings":stream}]});
+        // A discarded connection to port 9 can reset the shared HTTP/2
+        // carrier just as the first application stream opens. Train the
+        // REALITY detector with a complete echo on its own client instead.
+        let warm_tcp = security == XrayInboundSecurity::Reality && redirect.is_none();
+        if warm_tcp {
+            let mut probe = config.clone();
+            probe["inbounds"] = serde_json::json!([{
+                "tag":"socks-in", "protocol":"socks", "listen":"127.0.0.1", "port":0
+            }]);
+            let probe = parse_xray_json_legacy(&probe.to_string()).unwrap().config;
+            warm_up_reality_server_detector(&xray, probe).await;
+        }
         let parsed = parse_xray_json_legacy(&config.to_string()).unwrap();
         let TcpOutbound::Vless(outbound) = OutboundRouter::new(Arc::new(parsed.config))
             .select_tcp_outbound()
@@ -423,7 +435,7 @@ impl FullMatrix {
             }
             None => TransportDialer::system().unwrap(),
         };
-        if security == XrayInboundSecurity::Reality {
+        if security == XrayInboundSecurity::Reality && !warm_tcp {
             let target = Target::new(TargetAddr::Ip(Ipv4Addr::LOCALHOST.into()), 9, Network::Tcp);
             let _ = timeout(
                 Duration::from_secs(5),

@@ -10,6 +10,26 @@ use xray_core_rs::Core;
 use xray_proxy::inbound::{encode_socks5_udp_datagram, parse_socks5_udp_datagram};
 use xray_routing::{Network, Target, TargetAddr};
 
+// The shared TUN fixture still exposes its VLESS flow under vnext. Exercise
+// the current flat client schema here, keeping the generated encryption pair.
+fn client_profile(server: &ReferenceServer) -> serde_json::Value {
+    let mut profile = server.profile();
+    let settings = &mut profile["outbounds"][0]["settings"];
+    if let Some(servers) = settings.get("vnext") {
+        let [endpoint] = servers.as_array().unwrap().as_slice() else {
+            panic!("expected one VLESS endpoint");
+        };
+        let [user] = endpoint["users"].as_array().unwrap().as_slice() else {
+            panic!("expected one VLESS user");
+        };
+        *settings = serde_json::json!({
+            "address": endpoint["address"], "port": endpoint["port"],
+            "id": user["id"], "flow": user["flow"], "encryption": user["encryption"]
+        });
+    }
+    profile
+}
+
 #[tokio::test]
 #[ignore = "requires pinned Xray; run scripts/check-mux-interop.sh"]
 async fn mux_runtime_selected_protocols_share_tcp_udp_and_close_children() {
@@ -29,7 +49,7 @@ async fn mux_runtime_selected_protocols_share_tcp_udp_and_close_children() {
                 let (tcp_addr,_tcp)=tcp_echo().await;
                 let (udp_addr,_udp)=udp_echo().await;
                 let (_,protector,bootstrap,dialer)=server.core();
-                let mut profile=server.profile();
+                let mut profile = client_profile(&server);
                 profile["outbounds"][0]["settings"]["multiplex"] =
                     serde_json::json!({"maxInnerConns": 8, "xudpMaxInnerConns": if separate_udp { 8 } else { 0 }, "xudpProxyUDP443": "allow"});
                 let config=xray_config::parse_xray_json(&profile.to_string()).unwrap().config;
@@ -111,7 +131,7 @@ async fn mux_runtime_ipv6_and_domain_datagrams_preserve_destination_identity() {
                 }));
                 let (udp_addr_v4, _udp_v4) = udp_echo().await;
                 let (_, _, bootstrap, dialer) = server.core();
-                let mut profile = server.profile();
+                let mut profile = client_profile(&server);
                 if mux && matches!(protocol, "vless" | "vmess") {
                     profile["outbounds"][0]["settings"]["multiplex"] =
                         serde_json::json!({"maxInnerConns": 8});
@@ -206,7 +226,7 @@ async fn mux_runtime_vless_vision_and_encryption_follow_the_pinned_inbound() {
             let (udp_addr, _udp) = udp_echo().await;
             let (second_udp_addr, _second_udp) = udp_echo().await;
             let (_, protector, bootstrap, dialer) = server.core();
-            let mut profile = server.profile();
+            let mut profile = client_profile(&server);
             profile["outbounds"][0]["settings"]["multiplex"] = serde_json::json!({
                 "maxInnerConns": if vision { 0 } else { 8 },
                 "xudpMaxInnerConns": 4,
@@ -320,7 +340,7 @@ async fn mux_runtime_slow_reader_backpressures_bulk_download_without_reset() {
         timeout(DEADLINE, async {
             let (tcp_addr, _tcp) = tcp_echo().await;
             let (_, protector, bootstrap, dialer) = server.core();
-            let mut profile = server.profile();
+            let mut profile = client_profile(&server);
             profile["outbounds"][0]["settings"]["multiplex"] =
                 serde_json::json!({"maxInnerConns": 8});
             let config = xray_config::parse_xray_json(&profile.to_string())

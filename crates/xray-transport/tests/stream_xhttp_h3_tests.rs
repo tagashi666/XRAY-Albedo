@@ -1274,30 +1274,37 @@ async fn udp_delay_relay(server: SocketAddr, delay: Duration) -> (SocketAddr, Jo
             .await
             .expect("bind relay upstream"),
     );
+    // This fixture models delay only. A task per packet used to reorder
+    // packets whose timers expired together and overflow the relay on WSL.
+    // Keep the original delay and window thresholds, with one FIFO timer.
+    for socket in [&front, &back] {
+        let _ = socket2::SockRef::from(socket.as_ref()).set_recv_buffer_size(4 * 1024 * 1024);
+    }
     back.connect(server).await.expect("connect relay upstream");
     let relay_addr = front.local_addr().expect("relay address");
     let task = tokio::spawn(async move {
+        use std::collections::VecDeque;
+        use tokio::time::{sleep_until, Instant};
         let mut client = None;
         let mut up = vec![0; 65_535];
         let mut down = vec![0; 65_535];
+        let mut pending = VecDeque::<(Instant, Option<SocketAddr>, Vec<u8>)>::new();
         loop {
+            let due = pending.front().map(|p| p.0);
             tokio::select! {
+                _ = sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
+                    let (_,to,data)=pending.pop_front().unwrap();
+                    if let Some(to)=to{let _=front.send_to(&data,to).await;}
+                    else{let _=back.send(&data).await;}
+                }
                 received = front.recv_from(&mut up) => {
                     let Ok((len, from)) = received else { return };
                     client = Some(from);
-                    let (back, datagram) = (Arc::clone(&back), up[..len].to_vec());
-                    tokio::spawn(async move {
-                        tokio::time::sleep(delay).await;
-                        let _ = back.send(&datagram).await;
-                    });
+                    pending.push_back((Instant::now()+delay,None,up[..len].to_vec()));
                 }
                 received = back.recv(&mut down) => {
                     let (Ok(len), Some(to)) = (received, client) else { continue };
-                    let (front, datagram) = (Arc::clone(&front), down[..len].to_vec());
-                    tokio::spawn(async move {
-                        tokio::time::sleep(delay).await;
-                        let _ = front.send_to(&datagram, to).await;
-                    });
+                    pending.push_back((Instant::now()+delay,Some(to),down[..len].to_vec()));
                 }
             }
         }

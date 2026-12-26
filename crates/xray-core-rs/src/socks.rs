@@ -249,20 +249,10 @@ struct SocksUdpFlowEntry {
     global_permit: OwnedSemaphorePermit,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "listener tasks receive shared runtime dependencies explicitly"
-)]
-pub async fn serve_socks_listener(
-    listener: TcpListener,
-    settings: Arc<SocksInboundSettings>,
-    inbound_tag: Option<String>,
-    config: Arc<CoreConfig>,
-    outbound_router: Arc<OutboundRouter>,
-    dns_resolvers: RuntimeDnsResolvers,
+pub(crate) async fn serve_listener(
+    socket: std::sync::Weak<TcpListener>,
+    mut live: watch::Receiver<crate::handlers::Live>,
     transport_dialer: Arc<TransportDialer>,
-    sniffing: Option<InboundSniffingConfig>,
-    policy: EffectivePolicy,
     runtime_logger: RuntimeLogger,
     connection_registry: Arc<ConnectionRegistry>,
     mut shutdown: watch::Receiver<bool>,
@@ -282,7 +272,18 @@ pub async fn serve_socks_listener(
                     break;
                 }
             }
-            accepted = listener.accept() => {
+            changed = live.changed() => {
+                if changed.is_err() || socket.strong_count() == 0 {
+                    break;
+                }
+            }
+            accepted = std::future::poll_fn(|cx| {
+                let Some(listener) = socket.upgrade() else {
+                    return std::task::Poll::Ready(None);
+                };
+                listener.poll_accept(cx).map(Some)
+            }) => {
+                let Some(accepted) = accepted else { break };
                 let (stream, _) = match accepted {
                     Ok(accepted) => accepted,
                     Err(error) => {
@@ -294,7 +295,7 @@ pub async fn serve_socks_listener(
                             // data), and the errno is the operator's signal to
                             // raise `ulimit -n` — so this log skips <redacted>.
                             runtime_logger.error(|| {
-                                format!("Debug socksAccept failed, backing off error={error}")
+                                format!("Debug proxyAccept failed, backing off error={error}")
                             });
                         }
                         let delay = accept_backoff.next_delay();
@@ -310,34 +311,47 @@ pub async fn serve_socks_listener(
                     }
                 };
                 accept_backoff.reset();
-                let settings = Arc::clone(&settings);
-                let inbound_tag = inbound_tag.clone();
-                let config = Arc::clone(&config);
-                let outbound_router = Arc::clone(&outbound_router);
-                let dns_resolvers = dns_resolvers.clone();
-                let transport_dialer = Arc::clone(&transport_dialer);
-                let sniffing = sniffing.clone();
+                let Some(crate::handlers::Session {index, config, router: outbound_router, dns: dns_resolvers, auth, lease}) = live.borrow().connection(&socket) else {
+                    break;
+                };
+                let inbound = &config.inbounds[index];
+                let inbound_tag = inbound.tag.clone();
+                let sniffing = inbound.sniffing.clone();
+                let policy = effective_policy_for_level(&config, inbound.user_level);
+                let transport_dialer = transport_dialer.clone();
                 let runtime_logger = runtime_logger.clone();
                 let connection_shutdown = shutdown.clone();
                 let udp_budgets = udp_budgets.clone();
                 let connection_registry = Arc::clone(&connection_registry);
-                connections.spawn(serve_connection(async move {
-                    handle_socks_connection(
-                        stream,
-                        &settings,
-                        inbound_tag,
-                        config,
-                        outbound_router,
-                        dns_resolvers,
-                        transport_dialer,
-                        sniffing,
-                        policy,
-                        runtime_logger,
-                        connection_registry,
-                        connection_shutdown,
-                        udp_budgets,
-                    ).await
-                }));
+                connections.spawn(async move {
+                    let _lease = lease;
+                    serve_connection(async move {
+                        match &config.inbounds[index].protocol {
+                            xray_config::InboundProtocol::Http(settings) => crate::http::serve_http_proxy_connection(
+                                stream, tokio::time::Instant::now()+policy.handshake, auth, &settings.accounts,
+                                settings.allow_transparent, inbound_tag, config.clone(), outbound_router, dns_resolvers,
+                                transport_dialer, sniffing, policy, runtime_logger, connection_registry
+                            ).await,
+                            xray_config::InboundProtocol::Socks(settings) => handle_socks_connection(
+                                stream,
+                                settings,
+                                auth,
+                                inbound_tag,
+                                config.clone(),
+                                outbound_router,
+                                dns_resolvers,
+                                transport_dialer,
+                                sniffing,
+                                policy,
+                                runtime_logger,
+                                connection_registry,
+                                connection_shutdown,
+                                udp_budgets,
+                            ).await,
+                            _ => unreachable!("non-proxy listener"),
+                        }
+                    }).await;
+                });
             }
             joined = connections.join_next(), if !connections.is_empty() => {
                 let _ = joined;
@@ -345,6 +359,13 @@ pub async fn serve_socks_listener(
         }
     }
 
+    // A removed listener drains established tunnels until global shutdown.
+    while !*shutdown.borrow() && !connections.is_empty() {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            _ = connections.join_next() => {}
+        }
+    }
     connections.abort_all();
     while connections.join_next().await.is_some() {}
 }
@@ -415,6 +436,7 @@ impl SocksUdpClientLock {
 async fn handle_socks_connection(
     mut inbound: TcpStream,
     settings: &SocksInboundSettings,
+    auth_generation: std::sync::Weak<()>,
     inbound_tag: Option<String>,
     config: Arc<CoreConfig>,
     outbound_router: Arc<OutboundRouter>,
@@ -444,6 +466,7 @@ async fn handle_socks_connection(
                 inbound,
                 deadline,
                 auth,
+                auth_generation,
                 inbound_tag,
                 config,
                 outbound_router,
@@ -461,6 +484,7 @@ async fn handle_socks_connection(
                 inbound,
                 deadline,
                 auth,
+                auth_generation,
                 inbound_tag,
                 config,
                 outbound_router,
@@ -474,34 +498,56 @@ async fn handle_socks_connection(
             .await;
         }
     }
-    let user = tokio::time::timeout_at(deadline, negotiate_socks5(&mut inbound, auth))
-        .await
-        .ok()
-        .and_then(Result::ok)?;
+    let user = tokio::time::timeout_at(
+        deadline,
+        negotiate_socks5(
+            connection_registry.handshake(&mut inbound, inbound_tag.as_deref()),
+            auth,
+        ),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)?;
 
     // Xray-core refuses a command it does not serve, and UDP while `"udp"`
     // is false, before reading the address. A request it cannot read is
     // closed without a reply.
-    let command = match tokio::time::timeout_at(deadline, read_socks5_command(&mut inbound)).await {
+    let command = match tokio::time::timeout_at(
+        deadline,
+        read_socks5_command(connection_registry.handshake(&mut inbound, inbound_tag.as_deref())),
+    )
+    .await
+    {
         Ok(Ok(SocksCommand::UdpAssociate)) if !settings.udp => None,
         Ok(Ok(command)) => Some(command),
         Ok(Err(SocksParseError::UnsupportedCommand(_))) => None,
         _ => return None,
     };
     let Some(command) = command else {
-        let _ = write_socks5_command_not_supported(&mut inbound).await;
+        let _ = write_socks5_command_not_supported(
+            connection_registry.handshake(&mut inbound, inbound_tag.as_deref()),
+        )
+        .await;
         crate::http::drain_arrived(&inbound);
         return None;
     };
-    let target =
-        match tokio::time::timeout_at(deadline, read_socks5_target(&mut inbound, command)).await {
-            Ok(Ok(target)) => target,
-            _ => {
-                crate::http::drain_arrived(&inbound);
-                return None;
-            }
-        };
+    let target = match tokio::time::timeout_at(
+        deadline,
+        read_socks5_target(
+            connection_registry.handshake(&mut inbound, inbound_tag.as_deref()),
+            command,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(target)) => target,
+        _ => {
+            crate::http::drain_arrived(&inbound);
+            return None;
+        }
+    };
 
+    auth_generation.upgrade()?;
     match command {
         SocksCommand::Connect => {
             // Boxed, here and for SOCKS 4: a connection that turns out to
@@ -528,7 +574,10 @@ async fn handle_socks_connection(
             let client_lock = if auth.requires_password() {
                 let Some(lock) = SocksUdpClientLock::for_request(&target, inbound.peer_addr().ok())
                 else {
-                    let _ = write_socks5_failure(&mut inbound).await;
+                    let _ = write_socks5_failure(
+                        connection_registry.handshake(&mut inbound, inbound_tag.as_deref()),
+                    )
+                    .await;
                     return None;
                 };
                 Some(lock)
@@ -567,6 +616,7 @@ async fn handle_socks4_connection(
     mut inbound: TcpStream,
     deadline: tokio::time::Instant,
     auth: &SocksInboundAuth,
+    auth_generation: std::sync::Weak<()>,
     inbound_tag: Option<String>,
     config: Arc<CoreConfig>,
     outbound_router: Arc<OutboundRouter>,
@@ -590,6 +640,7 @@ async fn handle_socks4_connection(
             return None;
         }
     };
+    auth_generation.upgrade()?;
     if inbound.write_all(&SOCKS4_GRANTED).await.is_err() {
         return None;
     }
@@ -620,6 +671,7 @@ async fn handle_socks_http_connection(
     inbound: TcpStream,
     deadline: tokio::time::Instant,
     auth: &SocksInboundAuth,
+    auth_generation: std::sync::Weak<()>,
     inbound_tag: Option<String>,
     config: Arc<CoreConfig>,
     outbound_router: Arc<OutboundRouter>,
@@ -633,6 +685,7 @@ async fn handle_socks_http_connection(
     crate::http::serve_http_proxy_connection(
         inbound,
         deadline,
+        auth_generation,
         &HttpInboundAccounts::from(auth),
         false,
         inbound_tag,
@@ -764,7 +817,12 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
 
     if sniff_tcp {
         if SOCKS_REPLY {
-            if write_socks5_success(&mut inbound).await.is_err() {
+            if write_socks5_success(
+                connection_registry.handshake(&mut inbound, inbound_tag.as_deref()),
+            )
+            .await
+            .is_err()
+            {
                 return None;
             }
             reply_sent = true;
@@ -796,7 +854,10 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
     } else if SOCKS_REPLY && loopback_sniffing {
         // A loopback's sniffing may wait for the client's first bytes, which
         // a SOCKS client sends after its CONNECT success.
-        if write_socks5_success(&mut inbound).await.is_err() {
+        if write_socks5_success(connection_registry.handshake(&mut inbound, inbound_tag.as_deref()))
+            .await
+            .is_err()
+        {
             return None;
         }
         reply_sent = true;
@@ -844,7 +905,10 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
                 );
             }
             if SOCKS_REPLY && !sniff_tcp && !reply_sent {
-                let _ = write_socks5_failure(&mut inbound).await;
+                let _ = write_socks5_failure(
+                    connection_registry.handshake(&mut inbound, inbound_tag.as_deref()),
+                )
+                .await;
             }
             return None;
         }
@@ -857,6 +921,10 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
         inbound_tag.clone(),
         selected.tag.clone(),
         dial_target.clone(),
+    );
+    connection.identify(
+        user.as_ref().map(InboundUser::as_str),
+        inbound.peer_addr().ok(),
     );
     let mut connection_close = connection.close_receiver();
     let connection_traffic = connection.traffic();
@@ -892,7 +960,11 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
             if SOCKS_REPLY
                 && !sniff_tcp
                 && !reply_sent
-                && write_socks5_success(&mut inbound).await.is_err()
+                && write_socks5_success(
+                    connection_registry.handshake(&mut inbound, inbound_tag.as_deref()),
+                )
+                .await
+                .is_err()
             {
                 return None;
             }
@@ -929,7 +1001,11 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
             if SOCKS_REPLY
                 && !sniff_tcp
                 && !reply_sent
-                && write_socks5_success(&mut inbound).await.is_err()
+                && write_socks5_success(
+                    connection_registry.handshake(&mut inbound, inbound_tag.as_deref()),
+                )
+                .await
+                .is_err()
             {
                 return None;
             }
@@ -978,7 +1054,10 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
                     );
                 }
                 if SOCKS_REPLY && !sniff_tcp && !reply_sent {
-                    let _ = write_socks5_failure(&mut inbound).await;
+                    let _ = write_socks5_failure(
+                        connection_registry.handshake(&mut inbound, inbound_tag.as_deref()),
+                    )
+                    .await;
                 }
                 return None;
             }
@@ -993,7 +1072,10 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
                     );
                 }
                 if SOCKS_REPLY && !sniff_tcp && !reply_sent {
-                    let _ = write_socks5_failure(&mut inbound).await;
+                    let _ = write_socks5_failure(
+                        connection_registry.handshake(&mut inbound, inbound_tag.as_deref()),
+                    )
+                    .await;
                 }
                 return None;
             }
@@ -1008,7 +1090,12 @@ pub(crate) async fn handle_socks_connect<const SOCKS_REPLY: bool>(
         );
     }
 
-    if SOCKS_REPLY && !sniff_tcp && !reply_sent && write_socks5_success(&mut inbound).await.is_err()
+    if SOCKS_REPLY
+        && !sniff_tcp
+        && !reply_sent
+        && write_socks5_success(connection_registry.handshake(&mut inbound, inbound_tag.as_deref()))
+            .await
+            .is_err()
     {
         return None;
     }
@@ -1298,7 +1385,7 @@ async fn handle_socks_udp_associate(
                 let Some(SocksUdpFlowPermits {
                     global: global_permit,
                     pending_open: pending_open_permit,
-                }) = admit_socks_udp_flow(&mut flows, &budgets, &runtime_logger)
+                }) = admit_association_flow(&mut flows, &budgets, &runtime_logger).await
                 else {
                     continue;
                 };
@@ -1493,6 +1580,37 @@ struct SocksUdpFlowPermits {
     pending_open: OwnedSemaphorePermit,
 }
 
+// A burst of new UDP associations can exhaust the 64 open permits
+// before the scheduler runs the first opener. Queue at most one packet per
+// idle association, with a process-wide bound. Existing flows never wait
+// behind a new destination. Transparent listeners keep immediate admission.
+static FIRST_PACKET_WAITERS: Semaphore = Semaphore::const_new(SOCKS_UDP_MAX_PENDING_OPENS_GLOBAL);
+
+async fn admit_association_flow(
+    flows: &mut HashMap<(SocketAddr, Target), SocksUdpFlowEntry>,
+    budgets: &SocksUdpBudgets,
+    logger: &RuntimeLogger,
+) -> Option<SocksUdpFlowPermits> {
+    let places = &budgets.pending_opens;
+    if !flows.is_empty() {
+        return admit_socks_udp_flow(flows, budgets, logger);
+    }
+    let pending = match places.clone().try_acquire_owned() {
+        Ok(permit) => Some(permit),
+        Err(_) => {
+            if let Ok(_waiter) = FIRST_PACKET_WAITERS.try_acquire() {
+                tokio::time::timeout(Duration::from_millis(100), places.clone().acquire_owned())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            } else {
+                None
+            }
+        }
+    };
+    reserve_udp_flow(flows, budgets, logger, pending)
+}
+
 /// Admission control for one new SOCKS UDP flow: returns the budget permits
 /// the flow must hold, or `None` when the datagram has to be dropped.
 ///
@@ -1508,9 +1626,19 @@ fn admit_socks_udp_flow(
     budgets: &SocksUdpBudgets,
     runtime_logger: &RuntimeLogger,
 ) -> Option<SocksUdpFlowPermits> {
-    let pending_open = match Arc::clone(&budgets.pending_opens).try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
+    let pending = budgets.pending_opens.clone().try_acquire_owned().ok();
+    reserve_udp_flow(flows, budgets, runtime_logger, pending)
+}
+
+fn reserve_udp_flow(
+    flows: &mut HashMap<(SocketAddr, Target), SocksUdpFlowEntry>,
+    budgets: &SocksUdpBudgets,
+    runtime_logger: &RuntimeLogger,
+    pending: Option<OwnedSemaphorePermit>,
+) -> Option<SocksUdpFlowPermits> {
+    let pending_open = match pending {
+        Some(permit) => permit,
+        None => {
             if runtime_logger.is_enabled() {
                 if let Some(drops) = budgets
                     .exhaustion_log
@@ -1731,6 +1859,10 @@ async fn bridge_socks_udp_flow(
         context.inbound_tag.clone(),
         selected.tag.clone(),
         dial_target.clone(),
+    );
+    connection.identify(
+        context.user.as_ref().map(InboundUser::as_str),
+        context.source(),
     );
     let connection_close = connection.close_receiver();
 
@@ -2780,6 +2912,32 @@ mod tests {
         assert!(Arc::clone(&budgets.global_flows)
             .try_acquire_owned()
             .is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_packet_waits_for_a_place_without_exceeding_the_open_budget() {
+        let budgets = SocksUdpBudgets {
+            global_flows: Arc::new(Semaphore::new(1)),
+            pending_opens: Arc::new(Semaphore::new(1)),
+            exhaustion_log: Arc::new(SocksUdpBudgetExhaustionLog::new()),
+        };
+        let mut flows = HashMap::new();
+        let log = RuntimeLogger::disabled();
+        let held = budgets.pending_opens.clone().try_acquire_owned().unwrap();
+        let probe = super::admit_association_flow(&mut flows, &budgets, &log);
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            assert_eq!(budgets.global_flows.available_permits(), 1);
+            drop(held);
+        };
+        let (granted, ()) = tokio::join!(probe, release);
+        let granted = granted.unwrap();
+        assert_eq!(budgets.pending_opens.available_permits(), 0);
+        assert!(super::admit_association_flow(&mut flows, &budgets, &log)
+            .await
+            .is_none());
+        drop(granted);
+        assert_eq!(budgets.pending_opens.available_permits(), 1);
     }
 
     #[test]

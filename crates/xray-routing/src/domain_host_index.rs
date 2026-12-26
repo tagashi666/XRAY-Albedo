@@ -75,6 +75,34 @@ impl<T> DomainHostIndex<T> {
     }
 }
 
+impl DomainHostIndex<DnsHostTarget> {
+    /// Explicit DNS hosts and the system snapshot can name the same full
+    /// domain. Keep address order across both records, as Xray does.
+    pub fn insert_dns_target(&mut self, matcher: DomainMatcher, target: DnsHostTarget) {
+        let DomainMatcher::Full(name) = matcher else {
+            self.insert(matcher, target);
+            return;
+        };
+        let key = normalize_dns_pattern(name).into_boxed_str();
+        let Some(existing) = self.full.get_mut(&key) else {
+            self.full.insert(key, target);
+            return;
+        };
+        use DnsHostTarget::{Domain, Ip, Ips, Rcode};
+        match (&mut *existing, target) {
+            (Rcode(_), _) | (_, Domain(_)) => {}
+            (_, v @ Rcode(_)) | (Domain(_), v) => *existing = v,
+            (Ips(ips), Ip(ip)) => ips.push(ip),
+            (Ips(ips), Ips(more)) => ips.extend(more),
+            (Ip(first), Ip(second)) => *existing = Ips(vec![*first, second]),
+            (Ip(first), Ips(mut more)) => {
+                more.insert(0, *first);
+                *existing = Ips(more);
+            }
+        }
+    }
+}
+
 impl<T> Extend<(DomainMatcher, T)> for DomainHostIndex<T> {
     fn extend<I: IntoIterator<Item = (DomainMatcher, T)>>(&mut self, entries: I) {
         let entries = entries.into_iter();

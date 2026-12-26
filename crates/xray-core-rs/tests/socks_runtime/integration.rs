@@ -13,10 +13,7 @@ async fn socks_runtime_tcp_tls_rejects_untrusted_cert_and_wrong_name() {
         let server = XrayServer::start_tls().await;
         let (echo, _echo) = tcp_echo().await;
         for wrong_name in [false, true] {
-            let mut config = profile(
-                outbound_settings(Form::Flat, server.password, Some((USER, PASS))),
-                true,
-            );
+            let mut config = profile(outbound_settings(server.password, Some((USER, PASS))), true);
             // Either use ordinary roots (which do not trust the fixture), or
             // trust its certificate but request a name it does not cover.
             let connector = if wrong_name {
@@ -42,12 +39,8 @@ async fn socks_runtime_tcp_tls_rejects_untrusted_cert_and_wrong_name() {
     .unwrap();
 }
 
-fn chained_profile(mut entry: Value, hop: Value, modern: bool) -> Value {
-    if modern {
-        entry["streamSettings"]["sockopt"]["dialerProxy"] = json!("hop");
-    } else {
-        entry["proxySettings"] = json!({"tag":"hop", "transportLayer":true});
-    }
+fn chained_profile(mut entry: Value, hop: Value) -> Value {
+    entry["streamSettings"]["sockopt"]["dialerProxy"] = json!("hop");
     json!({
         "inbounds": [{"tag":"socks-in", "protocol":"socks", "listen":"127.0.0.1",
             "port":0, "settings":{"auth":"noauth"}}],
@@ -73,7 +66,7 @@ async fn socks_runtime_chains_with_pinned_http_in_both_directions() {
                 let mut socks_out = json!({
                     "tag": if socks_is_entry { "entry" } else { "hop" },
                     "protocol":"socks",
-                    "settings":outbound_settings_at(Form::Flat,
+                    "settings":outbound_settings_at(
                         if socks_is_entry { http_support::REMOTE_DOMAIN } else { "bootstrap.example" },
                         socks.password, Some((USER, PASS)))
                 });
@@ -95,15 +88,14 @@ async fn socks_runtime_chains_with_pinned_http_in_both_directions() {
                     (http_out, socks_out, http_support::REMOTE_DOMAIN,
                         format!("tcp:{REMOTE_DOMAIN}:{}", http.password))
                 };
-                for modern in [false, true] {
-                    let config = chained_profile(entry.clone(), hop.clone(), modern);
+                    let config = chained_profile(entry, hop);
                     let (mut core, protector, bootstrap) =
                         core_with_profile(config.clone(), socks.connector.clone());
                     core.start().await.unwrap();
                     let proxy = core.inbound_addr(Some("socks-in")).unwrap();
                     let (mut stream, reply) =
                         connect(proxy, Destination::Domain(destination, echo.port())).await;
-                    assert_eq!(reply, 0, "SOCKS entry={socks_is_entry}, TLS={tls}, dialerProxy={modern}");
+                    assert_eq!(reply, 0, "SOCKS entry={socks_is_entry}, TLS={tls}");
                     echo_round_trip(&mut stream, PAYLOAD_LEN).await;
                     assert!(protector.0.load(Ordering::SeqCst) > 0);
                     assert!(bootstrap.0.load(Ordering::SeqCst) > 0);
@@ -134,8 +126,7 @@ async fn socks_runtime_chains_with_pinned_http_in_both_directions() {
                         assert_ne!(reply, 0, "failed hop {failed_hop} must not fall back to direct");
                         core.stop().await.unwrap();
                     }
-                    eprintln!("SOCKS/HTTP chain entry_socks={socks_is_entry}, TLS={tls}, dialerProxy={modern}: payload and both auth failures passed");
-                }
+                    eprintln!("SOCKS/HTTP chain entry_socks={socks_is_entry}, TLS={tls}: payload and both auth failures passed");
             }
         }
     })
@@ -199,55 +190,105 @@ impl ProbeServer {
 async fn socks_runtime_outbound_probe_through_pinned_xray() {
     timeout(DEADLINE * 6, async {
         let endpoint = ProbeServer::start().await;
-        for carrier in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
-            let address = if carrier.is_ipv4() { "bootstrap.example" } else { "::1" };
+        for carrier in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let address = if carrier.is_ipv4() {
+                "bootstrap.example"
+            } else {
+                "::1"
+            };
             for tls in [false, true] {
                 let server = XrayServer::start_on(carrier, tls).await;
-                for form in [Form::Flat, Form::Servers] {
-                    for (port, account) in [(server.password, Some((USER, PASS))), (server.noauth, None)] {
-                        let mut config = profile(outbound_settings_at(form, address, port, account), tls);
-                        // A probe must select the requested SOCKS outbound;
-                        // accidentally using the default blackhole cannot pass.
-                        config["outbounds"].as_array_mut().unwrap().insert(0,
-                            json!({"tag":"blocked", "protocol":"blackhole"}));
-                        let (mut core, protector, bootstrap) = core_with_profile(config, server.connector.clone());
-                        core.start().await.unwrap();
-                        for path in ["/healthy?check=socks", "/unavailable"] {
-                            let before = endpoint.requests.lock().unwrap().len();
-                            let outcome = core.probe_outbound_url(StartupProbeOptions {
-                                url: format!("http://{REMOTE_DOMAIN}:{}{path}", endpoint.address.port()),
+                for (port, account) in
+                    [(server.password, Some((USER, PASS))), (server.noauth, None)]
+                {
+                    let mut config = profile(outbound_settings_at(address, port, account), tls);
+                    // A probe must select the requested SOCKS outbound;
+                    // accidentally using the default blackhole cannot pass.
+                    config["outbounds"]
+                        .as_array_mut()
+                        .unwrap()
+                        .insert(0, json!({"tag":"blocked", "protocol":"blackhole"}));
+                    let (mut core, protector, bootstrap) =
+                        core_with_profile(config, server.connector.clone());
+                    core.start().await.unwrap();
+                    for path in ["/healthy?check=socks", "/unavailable"] {
+                        let before = endpoint.requests.lock().unwrap().len();
+                        let outcome = core
+                            .probe_outbound_url(StartupProbeOptions {
+                                url: format!(
+                                    "http://{REMOTE_DOMAIN}:{}{path}",
+                                    endpoint.address.port()
+                                ),
                                 timeout: Duration::from_secs(5),
                                 outbound_tag: Some("proxy".to_owned()),
-                            }).await.unwrap();
-                            if path.starts_with("/healthy") {
-                                assert!(matches!(outcome, OutboundProbeOutcome::Reachable { .. }), "{outcome:?}");
-                            } else {
-                                assert_eq!(outcome, OutboundProbeOutcome::Failed(OutboundHealthFailure::HttpStatus(503)));
-                            }
-                            let requests = endpoint.requests.lock().unwrap();
-                            assert_eq!(requests.len(), before + 1);
-                            assert!(requests[before].starts_with(&format!("GET {path} HTTP/1.1\r\n")));
-                            assert!(requests[before].contains(&format!("\r\nHost: {REMOTE_DOMAIN}:{}\r\n", endpoint.address.port())));
+                            })
+                            .await
+                            .unwrap();
+                        if path.starts_with("/healthy") {
+                            assert!(
+                                matches!(outcome, OutboundProbeOutcome::Reachable { .. }),
+                                "{outcome:?}"
+                            );
+                        } else {
+                            assert_eq!(
+                                outcome,
+                                OutboundProbeOutcome::Failed(OutboundHealthFailure::HttpStatus(
+                                    503
+                                ))
+                            );
                         }
-                        assert!(protector.0.load(Ordering::SeqCst) > 0);
-                        assert_eq!(bootstrap.0.load(Ordering::SeqCst) > 0, carrier.is_ipv4());
-                        assert!(server.log().contains(&format!("tcp:{REMOTE_DOMAIN}:{}", endpoint.address.port())));
-                        core.stop().await.unwrap();
+                        let requests = endpoint.requests.lock().unwrap();
+                        assert_eq!(requests.len(), before + 1);
+                        assert!(requests[before].starts_with(&format!("GET {path} HTTP/1.1\r\n")));
+                        assert!(requests[before].contains(&format!(
+                            "\r\nHost: {REMOTE_DOMAIN}:{}\r\n",
+                            endpoint.address.port()
+                        )));
                     }
-                    let before = endpoint.requests.lock().unwrap().len();
-                    let (mut core, _, _) = core_with_tls(outbound_settings_at(form, address,
-                        server.password, Some((USER, "synthetic-wrong-pass"))), server.connector.clone());
-                    core.start().await.unwrap();
-                    let outcome = core.probe_outbound_url(StartupProbeOptions {
-                        url: format!("http://{REMOTE_DOMAIN}:{}/healthy?check=socks", endpoint.address.port()),
+                    assert!(protector.0.load(Ordering::SeqCst) > 0);
+                    assert_eq!(bootstrap.0.load(Ordering::SeqCst) > 0, carrier.is_ipv4());
+                    assert!(server
+                        .log()
+                        .contains(&format!("tcp:{REMOTE_DOMAIN}:{}", endpoint.address.port())));
+                    core.stop().await.unwrap();
+                }
+                let before = endpoint.requests.lock().unwrap().len();
+                let (mut core, _, _) = core_with_tls(
+                    outbound_settings_at(
+                        address,
+                        server.password,
+                        Some((USER, "synthetic-wrong-pass")),
+                    ),
+                    server.connector.clone(),
+                );
+                core.start().await.unwrap();
+                let outcome = core
+                    .probe_outbound_url(StartupProbeOptions {
+                        url: format!(
+                            "http://{REMOTE_DOMAIN}:{}/healthy?check=socks",
+                            endpoint.address.port()
+                        ),
                         timeout: Duration::from_secs(5),
                         outbound_tag: Some("proxy".to_owned()),
-                    }).await.unwrap();
-                    assert_eq!(outcome, OutboundProbeOutcome::Failed(OutboundHealthFailure::Transport));
-                    assert_eq!(endpoint.requests.lock().unwrap().len(), before, "failed auth must not reach the probe endpoint");
-                    core.stop().await.unwrap();
-                    eprintln!("SOCKS probe {form:?}, carrier={carrier}, TLS={tls}: 204/503 and auth failure passed");
-                }
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    outcome,
+                    OutboundProbeOutcome::Failed(OutboundHealthFailure::Transport)
+                );
+                assert_eq!(
+                    endpoint.requests.lock().unwrap().len(),
+                    before,
+                    "failed auth must not reach the probe endpoint"
+                );
+                core.stop().await.unwrap();
+                eprintln!(
+                    "SOCKS probe, carrier={carrier}, TLS={tls}: 204/503 and auth failure passed"
+                );
             }
         }
     })

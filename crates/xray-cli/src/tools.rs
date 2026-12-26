@@ -105,7 +105,7 @@ pub fn run_uuid(input: Option<&str>, output: &mut dyn Write) -> Result<(), CliEr
     writeln!(output, "{output_text}").map_err(CliError::io_output)
 }
 
-fn uuid_v5(value: &str) -> String {
+pub(crate) fn uuid_v5(value: &str) -> String {
     let mut hash = Sha1::new();
     Sha1Digest::update(&mut hash, [0_u8; 16]);
     Sha1Digest::update(&mut hash, value.as_bytes());
@@ -1120,7 +1120,8 @@ pub fn parse_go_duration(value: &str) -> Result<Duration, CliError> {
     if !parsed_any || total.is_nan() || total < 0.0 {
         return Err(CliError::Tool(format!("invalid duration: {value}")));
     }
-    Ok(Duration::from_secs_f64(total))
+    Duration::try_from_secs_f64(total)
+        .map_err(|_| CliError::Tool(format!("invalid duration: {value}")))
 }
 
 pub fn parse_bool_flag(value: &str) -> Result<bool, CliError> {

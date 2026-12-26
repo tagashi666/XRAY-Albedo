@@ -10,8 +10,8 @@ and the library tests from an isolated copy.
 
 ## Package
 
-The copy is the package `xray-h2` 0.4.2001: h2 0.4.20, fork
-release 1 (`docs/vendored-forks.md`). The library is still named `h2`.
+The copy is the package `xray-h2` 0.4.2002: h2 0.4.20, fork
+release 2 (`docs/vendored-forks.md`). The library is still named `h2`.
 `XRAY-PATCH.diff` carries that in three more files: the manifest, the root
 entry of `Cargo.lock`, and a notice above upstream's README. The manifest
 changes the name, version, description, `documentation` and `repository`, and

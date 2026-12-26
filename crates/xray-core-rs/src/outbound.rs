@@ -2729,7 +2729,7 @@ struct OutboundHealthSample {
 }
 
 /// The latest probe outcomes of one outbound, oldest overwritten first.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct OutboundHealthWindow {
     samples: Vec<OutboundHealthSample>,
     next: usize,
@@ -2994,6 +2994,54 @@ impl OutboundSelectionOverlay {
         OutboundSelectionSnapshot {
             revision: self.revision.load(Ordering::Acquire),
             groups,
+        }
+    }
+
+    /// Called only on an unpublished overlay. Node ids belong to one graph,
+    /// so migrate by tag and confirm the underlying outbound did not change.
+    pub(crate) fn inherit_health(&self, previous: &Self) {
+        let _update = previous
+            .update_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.health_epoch.store(
+            previous.health_epoch.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        self.revision
+            .store(previous.revision.load(Ordering::Acquire), Ordering::Release);
+        for (index, outbound) in self.graph.config().outbounds.iter().enumerate() {
+            let Some(id) = outbound
+                .tag
+                .as_deref()
+                .and_then(|tag| previous.graph.node_for_tag(tag))
+            else {
+                continue;
+            };
+            if previous.graph.config().outbounds.get(id.index) != Some(outbound) {
+                continue;
+            }
+            let source = &previous.health[id.index];
+            let dest = &self.health[index];
+            macro_rules! copy_fields {
+                ($($field:ident),+) => {
+                    $(dest.$field.store(source.$field.load(Ordering::Acquire), Ordering::Release);)+
+                };
+            }
+            copy_fields!(
+                state,
+                delay_ms,
+                last_try_unix_ms,
+                last_seen_unix_ms,
+                consecutive_failures,
+                last_failure,
+                least_load_metrics
+            );
+            *dest.history.lock().unwrap_or_else(|e| e.into_inner()) = source
+                .history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
         }
     }
 
@@ -3789,10 +3837,14 @@ impl OutboundRouter {
     }
 
     pub fn from_factory(factory: Arc<OutboundFactory>) -> Self {
+        Self::with_revision(factory, 0)
+    }
+
+    pub(crate) fn with_revision(factory: Arc<OutboundFactory>, revision: u64) -> Self {
         let graph = factory.graph();
         let routing = graph.config().routing.clone();
         let routing_policy = RoutingPolicyState {
-            revision: 0,
+            revision,
             dns_route_prefilter: Self::dns_route_prefilter(graph, &routing),
             sniffed_routing: SniffedRouting::of(&routing),
             routing,
@@ -3921,7 +3973,7 @@ impl OutboundRouter {
         )
     }
 
-    fn validate_routing_policy(&self, routing: &RoutingConfig) -> Result<(), CoreError> {
+    pub(crate) fn validate_routing_policy(&self, routing: &RoutingConfig) -> Result<(), CoreError> {
         if !routing.balancers.is_empty()
             && routing.balancers != self.graph().config().routing.balancers
         {

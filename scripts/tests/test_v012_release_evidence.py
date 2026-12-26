@@ -3,6 +3,8 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 from scripts.tests import test_v06_release_evidence as legacy
@@ -76,6 +78,43 @@ class V012ReleaseEvidenceTests(unittest.TestCase):
 
     def test_valid_exact_candidate(self):
         V012.validate_archive(self.write_zip(), legacy.REVISION, legacy.TREE)
+
+    def test_v013_profile_and_release_boundary(self):
+        selector = legacy.ROOT / "scripts/release-evidence-profile.sh"
+        for version in ("0.13.0", "v0.13.0", "v0.13.0-rc.1", "0.13.10"):
+            self.assertEqual(subprocess.check_output(["bash", selector, version], text=True).strip(), "v013")
+        for version in ("0.130.0", "v0.13", "0.13.00", "0.13.0-rc.0", "0.13.0/../x", "0.14.0"):
+            self.assertNotEqual(subprocess.run(["bash", selector, version], capture_output=True).returncode, 0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").symlink_to(legacy.ROOT / "scripts", target_is_directory=True)
+            (root / "Cargo.toml").write_text('[workspace.package]\nversion = "0.13.0"\n')
+
+            def validate(path, revision=legacy.REVISION):
+                return subprocess.run(
+                    ["bash", root / "scripts/check-release-evidence.sh", path, revision, legacy.TREE],
+                    capture_output=True, text=True)
+
+            valid = self.write_zip()
+            result = validate(valid)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("v0.13 evidence validated", result.stdout)
+            self.assertNotEqual(validate(valid, "3" * 40).returncode, 0)
+            for platform in ("apple", "android"):
+                def virtual_device(manifest, blobs):
+                    next(d for d in manifest["devices"] if d["platform"] == platform)["physical"] = False
+
+                result = validate(self.write_zip(virtual_device))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("physical must be true", result.stderr)
+
+            def diagnostic(manifest, blobs):
+                v011_tests.put(manifest, blobs, PERF_GATE, json.dumps(perf_gate("diagnostic")).encode())
+
+            result = validate(self.write_zip(diagnostic))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("never release evidence", result.stderr)
 
     def test_android_disclosure_tracks_omitted_transitions_on_each_backend(self):
         for word in (b"Android", b"wifi-cellular-wifi", b"xhttp-h3-network-change"):

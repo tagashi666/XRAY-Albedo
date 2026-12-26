@@ -1,0 +1,602 @@
+{
+  "outbounds": [
+    {
+      "tag": "kcp",
+      "protocol": "vless",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "id": "27848739-7e62-4138-9fd3-098a63964b6b",
+        "encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"
+      },
+      "streamSettings": {
+        "network": "kcp",
+        "kcpSettings": {
+          "tti": 30
+        },
+        "finalmask": {
+          "udp": [
+            {
+              "type": "mkcp-legacy",
+              "settings": {
+                "value": "test"
+              }
+            },
+            {
+              "type": "mkcp-legacy",
+              "settings": {
+                "header": "dtls"
+              }
+            },
+            {
+              "type": "mkcp-legacy",
+              "settings": {
+                "header": "dns"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "tag": "drive",
+      "protocol": "vless",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "id": "27848739-7e62-4138-9fd3-098a63964b6b",
+        "encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"
+      },
+      "streamSettings": {
+        "network": "xdrive",
+        "xdriveSettings": {
+          "service": "local",
+          "remoteFolder": "/tmp/xray-test",
+          "segmentBytes": 65536
+        }
+      }
+    },
+    {
+      "tag": "split",
+      "protocol": "vless",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "id": "27848739-7e62-4138-9fd3-098a63964b6b",
+        "encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "sessionIDTable": "Base62",
+          "sessionIDLength": "10-14"
+        }
+      }
+    },
+    {
+      "tag": "tcp",
+      "protocol": "vless",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "id": "27848739-7e62-4138-9fd3-098a63964b6b",
+        "encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"
+      },
+      "streamSettings": {
+        "network": "raw",
+        "finalmask": {
+          "tcp": [
+            {
+              "type": "fragment",
+              "settings": {
+                "packets": "1-3",
+                "lengths": [
+                  12,
+                  "20-30"
+                ],
+                "delays": [
+                  1,
+                  "2-3"
+                ],
+                "maxSplit": 4
+              }
+            },
+            {
+              "type": "filter",
+              "settings": {
+                "blockedSourceIPs": [
+                  "192.0.2.0/24"
+                ]
+              }
+            },
+            {
+              "type": "proxy-protocol",
+              "settings": {
+                "version": 1
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "protocol": "hysteria",
+      "tag": "hy",
+      "settings": {
+        "version": 2,
+        "address": "example.com",
+        "port": 443
+      },
+      "streamSettings": {
+        "network": "hysteria",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.com"
+        },
+        "hysteriaSettings": {
+          "version": 2,
+          "auth": "test"
+        },
+        "finalmask": {
+          "quicParams": {
+            "congestion": "bbr",
+            "brutalUp": "10mbps",
+            "initConnectionReceiveWindow": 131072,
+            "disablePathMTUDiscovery": true
+          },
+          "udp": [
+            {
+              "type": "noise",
+              "settings": {
+                "reset": "10-20",
+                "noise": [
+                  {
+                    "rand": "4-16"
+                  },
+                  {
+                    "type": "str",
+                    "packet": "hi"
+                  },
+                  {
+                    "type": "exp",
+                    "packet": "<b aabb><r 2-4><c>"
+                  }
+                ]
+              }
+            },
+            {
+              "type": "salamander",
+              "settings": {
+                "password": "test",
+                "packetSize": "500-800"
+              }
+            },
+            {
+              "type": "udphop",
+              "settings": {
+                "mode": "intervalLocal,intervalRemote",
+                "remotePorts": "443,8443-8444",
+                "remoteIPs": [
+                  "192.0.2.1"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "tag": "header",
+      "protocol": "vless",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "id": "27848739-7e62-4138-9fd3-098a63964b6b",
+        "encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"
+      },
+      "streamSettings": {
+        "network": "raw",
+        "finalmask": {
+          "tcp": [
+            {
+              "type": "header-custom",
+              "settings": {
+                "clients": [
+                  [
+                    {
+                      "packet": [
+                        1,
+                        2
+                      ],
+                      "capture": "a"
+                    },
+                    {
+                      "transform": {
+                        "op": "concat",
+                        "args": [
+                          {
+                            "reuse": "a"
+                          },
+                          {
+                            "u64": 7
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                ],
+                "servers": [
+                  [
+                    {
+                      "rand": 4
+                    }
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "tag": "udp",
+      "protocol": "vless",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "id": "27848739-7e62-4138-9fd3-098a63964b6b",
+        "encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"
+      },
+      "streamSettings": {
+        "network": "mkcp",
+        "kcpSettings": {},
+        "finalmask": {
+          "udp": [
+            {
+              "type": "mkcp-legacy",
+              "settings": {}
+            },
+            {
+              "type": "header-custom",
+              "settings": {
+                "client": [
+                  {
+                    "packet": [
+                      1,
+                      2
+                    ]
+                  }
+                ],
+                "server": [
+                  {
+                    "rand": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "tag": "realm",
+      "protocol": "vless",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "id": "27848739-7e62-4138-9fd3-098a63964b6b",
+        "encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"
+      },
+      "streamSettings": {
+        "network": "mkcp",
+        "finalmask": {
+          "udp": [
+            {
+              "type": "realm",
+              "settings": {
+                "url": "realm://demo@relay.example/a%2Fb",
+                "stunServers": [
+                  "stun.example:3478"
+                ],
+                "tlsConfig": {
+                  "serverName": "relay.example"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "tag": "xdns",
+      "protocol": "vless",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "id": "27848739-7e62-4138-9fd3-098a63964b6b",
+        "encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"
+      },
+      "streamSettings": {
+        "network": "mkcp",
+        "finalmask": {
+          "udp": [
+            {
+              "type": "xdns",
+              "settings": {
+                "domains": [
+                  {
+                    "names": [
+                      "t.example.com",
+                      "u.example.com"
+                    ]
+                  }
+                ],
+                "resolvers": [
+                  {
+                    "addrs": [
+                      "1.1.1.1",
+                      "tcp://[::1]:53"
+                    ]
+                  },
+                  {
+                    "addrs": [
+                      "https://dns.example/query"
+                    ],
+                    "tlsConfig": {
+                      "serverName": "dns.example"
+                    },
+                    "quicConfig": {
+                      "congestion": "reno"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "tag": "turn",
+      "protocol": "vless",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "id": "27848739-7e62-4138-9fd3-098a63964b6b",
+        "encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"
+      },
+      "streamSettings": {
+        "network": "mkcp",
+        "finalmask": {
+          "udp": [
+            {
+              "type": "turn",
+              "settings": {
+                "servers": [
+                  {
+                    "server": "turn.example:3478",
+                    "username": "user",
+                    "password": "test"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "tag": "xicmp",
+      "protocol": "vless",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "id": "27848739-7e62-4138-9fd3-098a63964b6b",
+        "encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"
+      },
+      "streamSettings": {
+        "network": "mkcp",
+        "finalmask": {
+          "udp": [
+            {
+              "type": "xicmp",
+              "settings": {
+                "dgram": true,
+                "ips": [
+                  "127.0.0.1"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "tag": "sudoku",
+      "protocol": "vless",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "id": "27848739-7e62-4138-9fd3-098a63964b6b",
+        "encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"
+      },
+      "streamSettings": {
+        "network": "mkcp",
+        "finalmask": {
+          "udp": [
+            {
+              "type": "sudoku",
+              "settings": {
+                "password": "test"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "tag": "raw-http",
+      "protocol": "vless",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "id": "27848739-7e62-4138-9fd3-098a63964b6b",
+        "encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"
+      },
+      "streamSettings": {
+        "network": "raw",
+        "rawSettings": {
+          "header": {
+            "type": "http",
+            "request": {
+              "method": "POST",
+              "path": [
+                "/a",
+                "/b"
+              ],
+              "headers": {
+                "Host": [
+                  "example.org"
+                ],
+                "X-Test": "x"
+              }
+            },
+            "response": {
+              "status": "202"
+            }
+          }
+        }
+      }
+    },
+    {
+      "tag": "raw-none",
+      "protocol": "vless",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "id": "27848739-7e62-4138-9fd3-098a63964b6b",
+        "encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"
+      },
+      "streamSettings": {
+        "network": "raw",
+        "rawSettings": {
+          "header": {
+            "type": "none"
+          }
+        }
+      }
+    },
+    {
+      "tag": "freedom-masks",
+      "protocol": "freedom",
+      "settings": {
+        "proxyProtocol": 2
+      },
+      "streamSettings": {
+        "finalmask": {
+          "tcp": [
+            {
+              "type": "fragment",
+              "settings": {
+                "packets": "tlshello",
+                "length": "15-32",
+                "delay": 2
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "tag": "xmc",
+      "protocol": "vless",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "id": "27848739-7e62-4138-9fd3-098a63964b6b",
+        "encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.org"
+        },
+        "finalmask": {
+          "tcp": [
+            {
+              "type": "xmc",
+              "settings": {
+                "hostname": "mc.example.org",
+                "password": "fixture",
+                "profiles": [
+                  {
+                    "username": "Test_1",
+                    "uuid": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+                    "texturesValue": "dGV4dHVyZXM=",
+                    "texturesSignature": "c2lnbmF0dXJl"
+                  }
+                ],
+                "paddings": [
+                  {
+                    "length": "10-20",
+                    "direction": "c2s",
+                    "delay": "1"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "tag": "template",
+      "protocol": "vless",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "id": "27848739-7e62-4138-9fd3-098a63964b6b",
+        "encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"
+      },
+      "streamSettings": {
+        "network": "xdrive",
+        "xdriveSettings": {
+          "service": "template",
+          "template": {
+            "put": {
+              "url": "https://example.org/"
+            },
+            "get": {}
+          }
+        }
+      }
+    },
+    {
+      "tag": "storage",
+      "protocol": "vless",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 443,
+        "id": "27848739-7e62-4138-9fd3-098a63964b6b",
+        "encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"
+      },
+      "streamSettings": {
+        "network": "xdrive",
+        "xdriveSettings": {
+          "service": "s3",
+          "remoteFolder": "prefix/",
+          "secrets": [
+            "test",
+            "test"
+          ],
+          "s3": {
+            "endpoint": "https://s3.example/root",
+            "bucket": "bucket",
+            "pathStyle": false
+          }
+        }
+      }
+    }
+  ]
+}

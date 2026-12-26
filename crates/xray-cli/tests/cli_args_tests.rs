@@ -69,7 +69,7 @@ fn rejects_unknown_command() {
 
     assert!(matches!(
         error,
-        CliError::InvalidArguments(message) if message.contains("usage:")
+        CliError::InvalidArguments(message) if message.contains("unknown command")
     ));
 }
 
@@ -79,7 +79,7 @@ fn rejects_missing_config_path() {
 
     assert!(matches!(
         error,
-        CliError::InvalidArguments(message) if message.contains("missing config path")
+        CliError::InvalidArguments(message) if message.contains("flag needs an argument: -config")
     ));
 }
 
@@ -326,7 +326,7 @@ async fn run_cli_with_shutdown_rejects_missing_config() {
     assert!(result
         .unwrap_err()
         .to_string()
-        .contains("missing config path"));
+        .contains("flag needs an argument: -config"));
 }
 
 #[cfg(unix)]
