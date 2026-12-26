@@ -13,6 +13,74 @@ use std::{
     task::{Context, Poll},
 };
 
+/// Keeps a realm socket's port-mapping owner alive for exactly as long as
+/// Quinn's endpoint owns the socket, so a QUIC connection's close removes the
+/// mapping instead of leaving a detached renewal task behind.
+pub(crate) fn guard_port_map(
+    inner: Arc<dyn AsyncUdpSocket>,
+    port_map: Option<Arc<super::PortMapRuntime>>,
+) -> Arc<dyn AsyncUdpSocket> {
+    match port_map {
+        Some(port_map) => Arc::new(PortMapQuicSocket {
+            inner,
+            _port_map: port_map,
+        }),
+        None => inner,
+    }
+}
+
+struct PortMapQuicSocket {
+    inner: Arc<dyn AsyncUdpSocket>,
+    _port_map: Arc<super::PortMapRuntime>,
+}
+
+impl fmt::Debug for PortMapQuicSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PortMapQuicSocket")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+impl AsyncUdpSocket for PortMapQuicSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Arc::clone(&self.inner).create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &udp::Transmit) -> io::Result<()> {
+        self.inner.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn max_receive_batch(&self) -> usize {
+        self.inner.max_receive_batch()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
 /// `inner`, a quinn-wrapped realm socket, for a connection to
 /// `logical_peer`.
 pub(crate) fn wrap(

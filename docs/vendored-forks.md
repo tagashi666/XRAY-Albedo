@@ -39,8 +39,10 @@ handshake timestamps, wireguard-go's 2^62 + 10 in place of boringtun's
 of each archive is in `scripts/check-vendored-published.sh`, which holds the
 copy in `vendor/` to it.
 
-Two more forks are not in this table. The rustls fork is not in `vendor/`:
-it is the crates.io package `shaped-rustls`
+Two more forks are not published as `xray-*` packages. The rustls fork now
+lives in `vendor/shaped-rustls` as the crates.io `shaped-rustls` 0.23.4600
+plus `XRAY-PATCH.diff` (TLS 1.2 static-RSA client support), wired through
+`[patch.crates-io]` in the root `Cargo.toml`
 ([shaped-rustls.md](shaped-rustls.md)). `vendor/tokio-rustls` is
 tokio-rustls 0.26.4 built on `shaped-rustls`; only tests and benches use it,
 by path, and it is not published.

@@ -55,6 +55,9 @@ const EXT_SESSION_TICKET: u16 = 0x0023;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
 const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 0x002d;
 const EXT_KEY_SHARE: u16 = 0x0033;
+/// `application_settings` (ALPS) under its current number, uTLS's
+/// `ApplicationSettingsExtensionNew`. Older Chrome profiles carry 0x4469.
+const EXT_APPLICATION_SETTINGS: u16 = 0x44cd;
 const EXT_ENCRYPTED_CLIENT_HELLO: u16 = 0xfe0d;
 /// `trust_anchors`, draft-ietf-tls-trust-anchor-ids (uTLS's
 /// `utlsExtensionTrustAnchors`).
@@ -70,6 +73,7 @@ const TLS_VERSION_1_3: u16 = 0x0304;
 /// KEM to `DHKEM_X25519_HKDF_SHA256`, whose encapsulated key is an X25519
 /// public key.
 const ENCAPSULATED_KEY_LEN: usize = 32;
+const ALPN_HTTP11: &[u8] = b"http/1.1";
 const ZLIB_CERTIFICATE_COMPRESSION: u16 = 0x0001;
 const BROTLI_CERTIFICATE_COMPRESSION: u16 = 0x0002;
 const ZSTD_CERTIFICATE_COMPRESSION: u16 = 0x0003;
@@ -331,12 +335,11 @@ pub(crate) fn apply_utls_profile(
         plan = plan.with_certificate_compression_algorithms(certificate_compression(profile)?);
     }
 
-    // Xray's override appends ALPN to a profile that has none.
-    let appended_alpn = alpn_override.is_some() && !profile_has_extension(profile, EXT_ALPN);
-    let extensions = planned_extensions(profile, draws, appended_alpn);
+    let edits = AlpnOverrideEdits::new(profile, alpn_override);
+    let extensions = planned_extensions(profile, draws, edits);
     let forced_extensions = forced_extensions(profile);
-    let extension_plan = extension_plan(profile, appended_alpn)?;
-    let (exact_extensions, raw_extensions) = extension_payloads(profile, draws)?;
+    let extension_plan = extension_plan(profile, edits)?;
+    let (exact_extensions, raw_extensions) = extension_payloads(profile, draws, edits)?;
 
     plan = plan
         .with_forced_extensions(forced_extensions)
@@ -364,6 +367,34 @@ pub(crate) fn apply_utls_profile(
     Ok(plan)
 }
 
+/// What Xray's `WebsocketHandshakeContext` does to a profile's extension list
+/// besides replacing the ALPN protocols.
+#[derive(Clone, Copy)]
+struct AlpnOverrideEdits {
+    /// A profile without an ALPN extension gets one, at the end.
+    appends_alpn: bool,
+    /// Chrome sends no `application_settings` with a request it makes over
+    /// HTTP/1.1, so a hello that offers `http/1.1` alone goes without. Xray
+    /// takes out the extension's current number only, and so does this.
+    drops_application_settings: bool,
+}
+
+impl AlpnOverrideEdits {
+    fn new(profile: &UtlsClientHelloProfile, alpn_override: Option<&[Vec<u8>]>) -> Self {
+        Self {
+            appends_alpn: alpn_override.is_some() && !profile_has_extension(profile, EXT_ALPN),
+            drops_application_settings: matches!(
+                alpn_override,
+                Some([only]) if only == ALPN_HTTP11
+            ),
+        }
+    }
+
+    fn drops(self, extension_type: u16) -> bool {
+        self.drops_application_settings && extension_type == EXT_APPLICATION_SETTINGS
+    }
+}
+
 /// What the hello uTLS sends on this connection has that this one does not,
 /// in bytes: nothing, less the `supported_versions` rustls adds to a
 /// TLS-1.2-era hello (one version, `0x0303`: seven bytes).
@@ -385,8 +416,8 @@ fn boringssl_padding_offset(profile: &UtlsClientHelloProfile) -> isize {
 }
 
 /// This hello's extensions in uTLS's order, GREASE ones included: the drawn
-/// order, the ALPN extension Xray's override appends to a profile without
-/// one, and the cookie a HelloRetryRequest may bring.
+/// order as Xray's ALPN override leaves it, and the cookie a HelloRetryRequest
+/// may bring.
 ///
 /// No uTLS spec carries a cookie extension. When a HelloRetryRequest brings
 /// one, uTLS inserts it at `p.Intn(len(Extensions) - 2)`, anywhere but the last
@@ -397,10 +428,11 @@ fn boringssl_padding_offset(profile: &UtlsClientHelloProfile) -> isize {
 fn planned_extensions(
     profile: &UtlsClientHelloProfile,
     draws: &HelloDraws,
-    appended_alpn: bool,
+    edits: AlpnOverrideEdits,
 ) -> Vec<u16> {
     let mut extensions = draws.extension_types(profile);
-    if appended_alpn {
+    extensions.retain(|extension_type| !edits.drops(*extension_type));
+    if edits.appends_alpn {
         extensions.push(EXT_ALPN);
     }
     if !extensions.contains(&EXT_COOKIE) {
@@ -711,7 +743,7 @@ fn extension_order(
 
 fn extension_plan(
     profile: &UtlsClientHelloProfile,
-    appended_alpn: bool,
+    edits: AlpnOverrideEdits,
 ) -> Result<ClientHelloExtensionPlan, RustlsError> {
     let disabled = STRUCTURED_OPTIONAL_EXTENSIONS
         .iter()
@@ -721,7 +753,7 @@ fn extension_plan(
             *extension_type != EXT_CERTIFICATE_COMPRESSION
                 || !profile_has_supported_certificate_compression(profile)
         })
-        .filter(|extension_type| !appended_alpn || *extension_type != EXT_ALPN)
+        .filter(|extension_type| !edits.appends_alpn || *extension_type != EXT_ALPN)
         .collect::<Vec<_>>();
 
     ClientHelloExtensionPlan::try_from(disabled)
@@ -744,6 +776,7 @@ fn forced_extensions(profile: &UtlsClientHelloProfile) -> ClientHelloForcedExten
 fn extension_payloads(
     profile: &UtlsClientHelloProfile,
     draws: &HelloDraws,
+    edits: AlpnOverrideEdits,
 ) -> Result<
     (
         Option<ClientHelloExactExtensions>,
@@ -804,6 +837,9 @@ fn extension_payloads(
         )?;
     }
     for application_settings in profile.application_settings {
+        if edits.drops(application_settings.extension_type) {
+            continue;
+        }
         push_exact_or_raw_extension(
             &mut exact_extensions,
             &mut raw_extensions,
@@ -1571,7 +1607,11 @@ mod tests {
         profile: &UtlsClientHelloProfile,
         body: impl FnOnce(ClientHelloContext<'_>) -> T,
     ) -> T {
-        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider
+            .cipher_suites
+            .extend(crate::tls12_legacy::legacy_cipher_suites());
+        let provider = std::sync::Arc::new(provider);
         let server_name = rustls::pki_types::ServerName::try_from("example.com").unwrap();
         let tls12: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
         body(ClientHelloContext {
@@ -1588,11 +1628,10 @@ mod tests {
     }
 
     /// Every profile advertises its whole cipher suite list, in uTLS's order,
-    /// with the GREASE value where uTLS puts it, the CBC and RSA key exchange
-    /// suites rustls does not implement included: Chrome's hello carries
-    /// fifteen suites and Firefox's seventeen, as theirs do. The `360` names
-    /// alone build no hello: none of their suites is one this client
-    /// implements.
+    /// with the GREASE value where uTLS puts it, the legacy CBC/RC4/3DES and
+    /// RSA key exchange suites included: Chrome's hello carries fifteen
+    /// suites and Firefox's seventeen, as theirs do, and the 360 profiles
+    /// build a hello too.
     #[test]
     fn every_profile_advertises_its_whole_cipher_suite_list() {
         let canonical = |suites: &[u16]| {
@@ -1620,22 +1659,16 @@ mod tests {
                 alpn: Vec::new(),
                 fingerprint: Some((*name).to_owned()),
             };
-            match crate::tls::plain_tls_client_hello_bytes(&config) {
-                Ok(record) => {
-                    assert_eq!(
-                        canonical(&hello_cipher_suites(&record[5..])),
-                        canonical(profile.cipher_suites),
-                        "{name}"
-                    );
-                    checked += 1;
-                }
-                Err(error) => assert!(
-                    matches!(*name, "360" | "hello360_auto" | "hello360_7_5"),
-                    "{name}: ClientHello: {error}"
-                ),
-            }
+            let record = crate::tls::plain_tls_client_hello_bytes(&config)
+                .unwrap_or_else(|error| panic!("{name}: ClientHello: {error}"));
+            assert_eq!(
+                canonical(&hello_cipher_suites(&record[5..])),
+                canonical(profile.cipher_suites),
+                "{name}"
+            );
+            checked += 1;
         }
-        assert!(checked >= 55, "{checked} profiles checked");
+        assert_eq!(checked, xray_utls::XRAY_UTLS_FINGERPRINTS.len());
 
         let chrome = profile("chrome");
         assert_eq!(
@@ -1653,7 +1686,12 @@ mod tests {
     /// advertises would lose every handshake at the ServerHello.
     #[test]
     fn a_profile_with_no_implemented_suite_builds_no_plan() {
-        let unnegotiable = profile("hello360_7_5");
+        static UNIMPLEMENTED_SUITES: &[u16] = &[0x0004];
+        let unnegotiable: &'static UtlsClientHelloProfile =
+            Box::leak(Box::new(UtlsClientHelloProfile {
+                cipher_suites: UNIMPLEMENTED_SUITES,
+                ..*profile("hello360_7_5")
+            }));
         let error = with_context(unnegotiable, |context| {
             apply_utls_profile(
                 ClientHelloPlan::new(),
@@ -1677,6 +1715,52 @@ mod tests {
             )
             .unwrap()
         });
+    }
+
+    /// Xray drops `application_settings` from a hello that offers `http/1.1`
+    /// alone, and only under its current number: Chrome 131 keeps its 0x4469.
+    #[test]
+    fn only_http11_alone_drops_the_current_application_settings() {
+        const OLD_APPLICATION_SETTINGS: u16 = 0x4469;
+        let http11 = vec![ALPN_HTTP11.to_vec()];
+        let h2 = vec![b"h2".to_vec()];
+        let pair = vec![b"h2".to_vec(), ALPN_HTTP11.to_vec()];
+        for (name, extension_type, dropped) in [
+            ("chrome", EXT_APPLICATION_SETTINGS, true),
+            ("hellochrome_133", EXT_APPLICATION_SETTINGS, true),
+            ("hellochrome_131", OLD_APPLICATION_SETTINGS, false),
+        ] {
+            let profile = profile(name);
+            let draws = HelloDraws::draw(profile).unwrap();
+            let sends = |alpn_override: Option<&[Vec<u8>]>| {
+                let edits = AlpnOverrideEdits::new(profile, alpn_override);
+                planned_extensions(profile, &draws, edits).contains(&extension_type)
+            };
+            assert!(sends(None), "{name}: the profile's own ALPN");
+            assert!(sends(Some(&h2)), "{name}: gRPC's h2");
+            assert!(sends(Some(&pair)), "{name}: the configured pair");
+            assert_eq!(sends(Some(&http11)), !dropped, "{name}: http/1.1 alone");
+
+            // On the wire, not only in the plan.
+            let wire = |websocket_alpn: bool| {
+                let config = crate::TlsClientConfig {
+                    server_name: "example.com".to_owned(),
+                    allow_insecure: true,
+                    pinned_peer_cert_sha256: Vec::new(),
+                    verify_peer_cert_by_name: Vec::new(),
+                    alpn: websocket_alpn
+                        .then(|| "http/1.1".to_owned())
+                        .into_iter()
+                        .collect(),
+                    fingerprint: Some(name.to_owned()),
+                };
+                let record = crate::tls::plain_tls_client_hello_bytes(&config).unwrap();
+                let (_, extensions) = hello_layout(&record[5..]);
+                body_len(&extensions, extension_type).is_some()
+            };
+            assert!(wire(false), "{name}: the profile's own ALPN");
+            assert_eq!(wire(true), !dropped, "{name}: http/1.1 alone");
+        }
     }
 
     #[test]

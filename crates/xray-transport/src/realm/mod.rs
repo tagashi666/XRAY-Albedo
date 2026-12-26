@@ -18,10 +18,7 @@ use std::{
     collections::HashSet,
     fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -208,19 +205,18 @@ impl RealmUdp {
         self.local_addr().is_ok_and(|local| local.is_ipv6())
     }
 
-    /// The socket back for a carrier that drives it itself. A port mapping
-    /// keeps renewing on its own for the socket's new owner; the socket's
-    /// close cannot be observed through `StdUdpSocket`.
-    pub(crate) fn into_std(self) -> io::Result<StdUdpSocket> {
-        if let Some(runtime) = self
+    /// The socket and its port-mapping owner back for a carrier that drives
+    /// it itself. The caller keeps the guard with the socket's new owner so
+    /// the mapping is removed when that owner closes.
+    pub(crate) fn into_std_guarded(
+        self,
+    ) -> io::Result<(StdUdpSocket, Option<Arc<PortMapRuntime>>)> {
+        let port_map = self
             .port_map
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            runtime.detach();
-        }
-        self.socket.into_std()
+            .take();
+        Ok((self.socket.into_std()?, port_map))
     }
 }
 
@@ -245,10 +241,9 @@ fn open_std(family: RealmFamily) -> io::Result<(StdUdpSocket, bool)> {
     }
 }
 
-struct PortMapRuntime {
+pub(crate) struct PortMapRuntime {
     mapper: Arc<portmap::PortMapper>,
     task: tokio::task::JoinHandle<()>,
-    detached: AtomicBool,
 }
 
 impl PortMapRuntime {
@@ -266,23 +261,12 @@ impl PortMapRuntime {
                 let _ = renewing.renew().await;
             }
         });
-        Arc::new(Self {
-            mapper,
-            task,
-            detached: AtomicBool::new(false),
-        })
-    }
-
-    fn detach(&self) {
-        self.detached.store(true, Ordering::Release);
+        Arc::new(Self { mapper, task })
     }
 }
 
 impl Drop for PortMapRuntime {
     fn drop(&mut self) {
-        if self.detached.load(Ordering::Acquire) {
-            return;
-        }
         self.task.abort();
         let mapper = Arc::clone(&self.mapper);
         if tokio::runtime::Handle::try_current().is_ok() {

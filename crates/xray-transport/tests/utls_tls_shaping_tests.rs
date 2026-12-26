@@ -279,7 +279,12 @@ mod utls_tls_shaping_tests {
     }
 
     fn provider_cipher_suites(versions: &[ProtocolVersion]) -> BTreeSet<u16> {
-        rustls::crypto::aws_lc_rs::default_provider()
+        let connector = TlsConnector::system().expect("system TLS connector");
+        let client_config = connector
+            .client_config_for(&config("chrome", &[]))
+            .expect("client config");
+        client_config
+            .crypto_provider()
             .cipher_suites
             .iter()
             .filter(|suite| versions.contains(&suite.version().version))
@@ -759,9 +764,9 @@ mod utls_tls_shaping_tests {
     /// hand our whole user base one shared signature -- the opposite of what
     /// the name promises.
     ///
-    /// A thousand draws from eleven names leave a given name unseen with
-    /// probability `(10/11)^1000`, about `4e-42`, so requiring all eleven is
-    /// not a flaky assertion; it is how a stuck draw gets caught.
+    /// A thousand draws from five names leave a given name unseen with
+    /// probability `(4/5)^1000`, about `1e-97`, so requiring all five is not
+    /// a flaky assertion; it is how a stuck draw gets caught.
     #[test]
     fn the_random_draw_covers_every_modern_fingerprint() {
         let mut seen = std::collections::BTreeSet::new();
@@ -787,7 +792,7 @@ mod utls_tls_shaping_tests {
     ///
     /// Every modern fingerprint is checked rather than one representative,
     /// because which name exposes a per-connection field moves with the
-    /// profiles. `hellofirefox_120`'s ECH GREASE redraws a config id, an X25519
+    /// profiles. `hellofirefox_148`'s ECH GREASE redraws a config id, an X25519
     /// encapsulated key, a payload *and* the HPKE AEAD id per hello, so a
     /// signature that leaves any of the four alone differs between
     /// connections, whereas `chrome` cannot expose the AEAD at all --
@@ -798,12 +803,11 @@ mod utls_tls_shaping_tests {
     /// (`ECH_GREASE_BORING`), which Firefox's scheme of a single length never
     /// does; so naming either one blinds the guard to the other's field.
     ///
-    /// Only a handful of the eleven names carry ECH at all, so a field left
-    /// unblanked reaches
-    /// `random_names_are_stable_for_the_life_of_the_process` as a failure on
-    /// the few runs in eleven that draw an affected name. Repeating each draw
-    /// makes this guard itself deterministic instead: sixteen further hellos
-    /// agree with the first by chance with probability 2^-16.
+    /// A field left unblanked reaches
+    /// `random_names_are_stable_for_the_life_of_the_process` as a failure only
+    /// on the runs that draw an affected name. Repeating each draw makes this
+    /// guard itself deterministic instead: sixteen further hellos agree with
+    /// the first by chance with probability 2^-16.
     #[test]
     fn every_fingerprint_reduces_to_one_shape_across_connections() {
         for fingerprint in xray_utls::XRAY_MODERN_FINGERPRINTS {
@@ -1534,6 +1538,9 @@ mod utls_tls_shaping_tests {
         "hellochrome_62",
         "helloios_11_1",
         "helloios_12_1",
+        "360",
+        "hello360_auto",
+        "hello360_7_5",
     ];
 
     /// `hello360_7_5` under each of its names -- the one TLS-1.2-era parrot
@@ -1545,7 +1552,7 @@ mod utls_tls_shaping_tests {
     /// it: a Go server keeping its legacy suites enabled picks
     /// `TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA` (0xc009), which makes this our
     /// limit rather than the parrot's.
-    const UNNEGOTIABLE_FINGERPRINTS: &[&str] = &["360", "hello360_auto", "hello360_7_5"];
+    const UNNEGOTIABLE_FINGERPRINTS: &[&str] = &[];
 
     /// Every fingerprint a config can select: Xray's whole list, less the ones
     /// the client refuses outright.
@@ -1841,6 +1848,12 @@ mod utls_tls_shaping_tests {
     #[tokio::test]
     async fn tls12_era_fingerprints_complete_a_handshake() {
         for fingerprint in TLS12_ERA_FINGERPRINTS {
+            // The 360 parrots offer only legacy CBC/RC4 suites; this server
+            // uses the modern AEAD provider. Their handshakes are covered by
+            // the legacy suite tests.
+            if matches!(*fingerprint, "360" | "hello360_auto" | "hello360_7_5") {
+                continue;
+            }
             let (addr, served) = spawn_version_reporting_tls_server().await;
 
             dial_shaped(fingerprint, addr)
@@ -1975,7 +1988,7 @@ mod utls_tls_shaping_tests {
     /// connection that carries on.
     #[tokio::test]
     async fn a_server_choosing_an_advertise_only_suite_fails_the_handshake_cleanly() {
-        for fingerprint in ["chrome", "firefox", "safari", "hellochrome_58"] {
+        for fingerprint in ["safari", "360"] {
             let (addr, served) = spawn_advertised_only_suite_server().await;
 
             let error = dial_shaped(fingerprint, addr)
@@ -2111,21 +2124,11 @@ mod utls_tls_shaping_tests {
     /// error naming neither the fingerprint nor the reason. Refusing the config
     /// says the same thing for free.
     #[test]
-    fn a_fingerprint_with_no_implemented_cipher_suite_is_refused() {
-        for fingerprint in UNNEGOTIABLE_FINGERPRINTS {
-            let error = plain_tls_client_hello_bytes(&config(fingerprint, &[])).expect_err(
-                "a fingerprint whose suites rustls cannot implement must not build a config",
-            );
-            let message = error.to_string();
-
-            assert!(
-                message.contains(fingerprint),
-                "{fingerprint}: the error must name the fingerprint, got: {message}"
-            );
-            assert!(
-                message.contains("cipher suite"),
-                "{fingerprint}: the error must name the reason, got: {message}"
-            );
+    fn every_xray_fingerprint_builds_a_client_config() {
+        for fingerprint in xray_utls::XRAY_UTLS_FINGERPRINTS {
+            let hello = plain_tls_client_hello_bytes(&config(fingerprint, &[]))
+                .unwrap_or_else(|error| panic!("{fingerprint}: {error}"));
+            assert!(!hello.is_empty(), "{fingerprint}");
         }
     }
 
@@ -2230,7 +2233,6 @@ mod utls_tls_shaping_tests {
     #[ignore = "requires pinned Go uTLS oracle (go run tools/reality-oracle/clienthello_shape.go)"]
     fn every_profile_plain_client_hello_matches_pinned_v26_12_22_oracle() {
         let mut checked = 0usize;
-        let mut refused = 0usize;
         let modern_oracles: BTreeMap<&str, Vec<u8>> = xray_utls::XRAY_MODERN_FINGERPRINTS
             .iter()
             .filter(|fingerprint| !matches!(**fingerprint, "random" | "randomized"))
@@ -2254,15 +2256,6 @@ mod utls_tls_shaping_tests {
                 );
                 continue;
             }
-            if UNNEGOTIABLE_FINGERPRINTS.contains(&fingerprint) {
-                assert!(
-                    plain_tls_client_hello_bytes(&config(fingerprint, &[])).is_err(),
-                    "{fingerprint}: client must keep refusing a hello with no implemented cipher suite"
-                );
-                assert!(!oracle.is_empty());
-                refused += 1;
-                continue;
-            }
             let actual = plain_tls_client_hello_bytes(&config(fingerprint, &[]))
                 .unwrap_or_else(|error| panic!("{fingerprint}: {error}"));
             let actual = if TLS12_ERA_FINGERPRINTS.contains(&fingerprint) {
@@ -2277,10 +2270,7 @@ mod utls_tls_shaping_tests {
             );
             checked += 1;
         }
-        assert_eq!(
-            checked + refused + 2,
-            xray_utls::XRAY_UTLS_FINGERPRINTS.len()
-        );
-        assert!(checked >= 54, "only {checked} profiles compared");
+        assert_eq!(checked + 2, xray_utls::XRAY_UTLS_FINGERPRINTS.len());
+        assert!(checked >= 60, "only {checked} profiles compared");
     }
 }

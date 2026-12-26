@@ -23,11 +23,12 @@ the [v26.10.31 one](xray-core-v26.10.31-migration.md). The
 and SS2022 changes described next. The dated main evidence below remains
 historical.
 
-REALITY draws `random`/`randomized` from the five hybrid profiles that the new
-server accepts. Explicit X25519-only and draft-Kyber profiles still parse and
+`random` and `randomized` draw from the five hybrid profiles that the new
+server accepts, on REALITY and plain TLS alike; Xray-core v26.12.22 narrowed
+its own `random` to the same five. Explicit X25519-only and draft-Kyber profiles still parse and
 dial, as with Xray-core's client, but with a warning that v26.10.21 servers
 refuse them; only profiles with no X25519 key share are rejected before
-dialing. Plain TLS keeps its existing profile support. The new SS2022 oracle
+dialing. Plain TLS still takes every profile by name. The new SS2022 oracle
 imports Xray's replacement implementation directly; its deterministic vectors
 canonicalize only its internal wall-clock timestamp after authenticating the
 generated ciphertext.
@@ -367,8 +368,9 @@ The decisions it asked for, with their evidence:
   first bytes sent after the 200 rather than with the request.
   `http_runtime_tunnels_over_http2_when_tls_picks_it` and
   `http_runtime_stays_on_http11_unless_tls_picks_h2` run them end to end. With
-  `fingerprint: "unsafe"` and no `alpn`, no protocol is offered, where the
-  reference offers `h2` and `http/1.1`, so such a profile stays on HTTP/1.1.
+  `fingerprint: "unsafe"` or `"hellogolang"` and no `alpn`, no protocol is
+  offered, where the reference offers `h2` and `http/1.1`, so such a profile
+  stays on HTTP/1.1.
 - Status 200 only, as in the reference, rather than every 2xx that
   [RFC 9110 section 9.3.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.6)
   allows. 204 is refused like 403, 407 and 502 (`connect_accepts_only_status_200`,
@@ -717,13 +719,9 @@ by peer and connection. Deliberate differences:
 - `xray-rust` is a client-only core; it implements the `turn` client the way
   Xray-core v26.12.22 does and does not provide a TURN server mask (Xray-core
   itself has no server side for `turn` either).
-- A TURN socket on a QUIC carrier is treated like a realm or xicmp socket on
-  a network change: it fails closed and the connection is recreated, rather
-  than rebinding an allocation that is bound to the old network path.
-- The TURN server name resolves through the host resolver; `sockopt` socket
-  options other than the socket protector are not forwarded to the TURN
-  allocation socket, as the mask opens its own UDP socket.
-
+- A TURN socket on a QUIC carrier follows the TURN allocation's own
+  network-change rebind; the carrier's socket-hop path refuses to replace it,
+  because the TURN socket carries the traffic.
 Evidence: `tools/turn-oracle` records pinned `ParseServer` and `Turn.Build`
 normalizations/verdicts in `tests/fixtures/turn/vectors.json`;
 `tests/fixtures/turn/config-verdicts.json` holds pinned `xray run -test`
@@ -731,14 +729,6 @@ verdicts; `scripts/check-turn-interop.sh` runs parser/core/transport tests,
 an independent Pion TURN server (`tools/turn-server`) for allocation,
 authentication, permissions, channel binding, indications, channel data,
 bad-password refusal, masked freedom-style UDP and masked mKCP through TURN.
-It also runs pinned Xray-core v26.12.22's own `finalmask/turn` client and
-xray-rust's client through a recording proxy (`tools/turn-trace`) against
-Pion for the same three-datagram exchange and compares the normalized
-STUN/ChannelData request/response sequence against
-`tests/fixtures/turn/wire-trace.jsonl` (transaction ids, nonces, addresses,
-ports and MAC values are normalized). mKCP over TURN is additionally covered
-by a non-ignored test over the scripted TURN server, while the Pion live
-mKCP test runs in the interop script.
 It also runs pinned Xray-core v26.12.22's own `finalmask/turn` client and
 xray-rust's client through a recording proxy (`tools/turn-trace`) against
 Pion for the same three-datagram exchange and compares the normalized
@@ -772,8 +762,10 @@ differences:
   resolvers are resolved at dial through the carrier's resolver rather than
   Go's system dialer; `https://` resolvers run over our HTTP/2/HTTP/1.1/HTTP/3
   stacks and rustls/utls shapes with `tlsConfig` and `quicConfig`, worker
-  pools and 429 `Retry-After` cooldowns. Redirects are not followed by this
-  DoH client, while Go's `http.Client` follows them.
+  pools and 429 `Retry-After` cooldowns. Redirects follow Go's
+  `http.Client`: up to ten requests, 301/302/303 switching POST to GET
+  without the body, 307/308 replaying POST with its body, and the same
+  sensitive/body header stripping across hosts.
 - A packet waiting for a full resolver queue is dropped, as a datagram
   would be; Xray-core's writer waits.
 
@@ -1095,9 +1087,9 @@ packets with their salt, padding and SHA-256 mask. Deliberate differences:
   NAT-PMP: the mapping is renewed every half lifetime, the gateway's external
   address joins the STUN local set, and the mapping is removed when the
   owning socket closes. The HTTP/1.1 SOAP and SSDP implementation is our own
-  instead of `libp2p/go-nat`/`goupnp`; on HTTP/3 carriers the renewal task is
-  detached when the socket is handed to Quinn and lives until the process
-  exits rather than being removed when the QUIC connection closes.
+  instead of `libp2p/go-nat`/`goupnp`; on QUIC carriers the renewal owner is
+  carried by the socket wrapper Quinn owns, so closing the QUIC endpoint
+  removes the mapping too.
 - It must be the last UDP mask, and runs neither with udphop, xdns nor
   header-custom: Xray-core sends STUN and punch packets through the masks
   after it, udphop and xdns send elsewhere, and header-custom keys its state
@@ -1800,9 +1792,9 @@ v26.10.31:
   (`transport/internet/tls/config.go`), but `copyConfig` does not pass the
   session cache to uTLS (`transport/internet/tls/tls.go`), so shaped
   handshakes never resume there. They never resume here either. The known
-  difference: with `fingerprint: "unsafe"`, and on XHTTP HTTP/3 and Hysteria,
-  rustls keeps its session cache whatever the value, while Xray-core resumes
-  only when the value is `true`.
+  difference: with `fingerprint: "unsafe"` or `"hellogolang"`, and on XHTTP
+  HTTP/3 and Hysteria, rustls keeps its session cache whatever the value,
+  while Xray-core resumes only when the value is `true`.
 
 Other fields these exports write, which Xray-core accepts and which change
 nothing for this client, are accepted with a warning (source-derived from
@@ -1820,8 +1812,8 @@ v26.10.31):
 - `minVersion`, `maxVersion`, `cipherSuites` and `curvePreferences` reach Go's
   crypto/tls only (`transport/internet/tls/config.go`); `copyConfig`
   (`transport/internet/tls/tls.go`) leaves them out of every uTLS handshake.
-  The known difference is `fingerprint: "unsafe"`, where Xray-core applies
-  them and rustls keeps its own.
+  The known difference is `fingerprint: "unsafe"` or `"hellogolang"`, where
+  Xray-core applies them and rustls keeps its own.
 - `useSystemCA` selects Go's root store (`config_other.go`); the bundled
   Mozilla roots stay in use here.
 - `disableSystemRoot: true` is accepted only beside `pinnedPeerCertSha256`,
@@ -2127,12 +2119,15 @@ implement were left off the wire and BoringSSL padding made up their bytes).
 Tested: the raw oracle fixtures, cipher vector and padding included, match
 byte for byte on TLS and REALITY (`reality_rustls_tests`, `utls_shaping`).
 
-Difference: the CBC and RSA key exchange suites among them are advertised
-only. A server that picks one fails the handshake with
-`SelectedUnofferedCipherSuite` (tested against a peer that does, in
-`utls_tls_shaping_tests`), where Xray-core completes it on that suite. A
-fingerprint that offers no suite rustls implements, `hello360_7_5`, is still
-refused before the handshake.
+The legacy suites Go's `crypto/tls` still implements are negotiated too:
+ECDHE-ECDSA/RSA AES-CBC, static RSA AES-GCM/AES-CBC, 3DES-EDE-CBC and
+RC4-128-SHA, and the three `360` parrots complete their handshakes. Static RSA
+key exchange is added in `vendor/shaped-rustls`; the CBC/3DES/RC4 record
+formats and PRF layout are in `crates/xray-transport/src/tls12_legacy.rs`.
+Suites still advertised-only are exactly those Go does not implement
+(DHE/DHE-DSS, RC4-MD5, ECDHE-ECDSA 3DES and AES-256-CBC SHA256/SHA384), so
+Xray-core fails them too. A server choosing one of those still gets a clean
+`SelectedUnofferedCipherSuite` failure.
 
 ## QUIC carriers and a change of network
 

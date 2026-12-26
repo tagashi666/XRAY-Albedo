@@ -8,10 +8,14 @@ that seals the hello REALITY sends. Upstream rustls has no such API.
 
 ## How the workspace takes it
 
-The fork is the crates.io package
-[`shaped-rustls`](https://crates.io/crates/shaped-rustls). Its library is
-still named `rustls`, so the workspace writes `rustls::` as it would with
-upstream:
+The workspace builds a local copy in `vendor/shaped-rustls`: the
+crates.io package [`shaped-rustls`](https://crates.io/crates/shaped-rustls)
+0.23.4600 with `vendor/shaped-rustls/XRAY-PATCH.diff` applied for TLS 1.2
+static-RSA client key exchange and the legacy record cipher hooks. It is wired
+in through `[patch.crates-io]` in the root `Cargo.toml`, so the vendored
+`quinn`, `quinn-proto` and `tokio-rustls` copies resolve the same patched
+crate. Its library is still named `rustls`, so the workspace writes `rustls::`
+as it would with upstream:
 
 ```toml
 rustls = { package = "shaped-rustls", version = "0.23.4600", ... }
@@ -19,11 +23,10 @@ rustls = { package = "shaped-rustls", version = "0.23.4600", ... }
 
 The vendored quinn, quinn-proto and tokio-rustls name the same package where
 upstream's manifests name `rustls`; that is one manifest hunk in each
-`XRAY-PATCH.diff`. No `[patch.crates-io]` entry is involved, and the upstream
-`rustls` package is not in the build: `Cargo.lock` has no package of that
-name.
-
-`Cargo.lock` pins the release by checksum, like any other registry package.
+`XRAY-PATCH.diff`. The local patch is wired through `[patch.crates-io]` in the
+root `Cargo.toml`; the upstream `rustls` package is not in the build, and
+`Cargo.lock` records the `vendor/shaped-rustls` path package instead of the
+registry checksum.
 
 ## Versions
 
@@ -35,9 +38,11 @@ A version is `0.23.PPRR`: upstream rustls patch release `PP`, fork release
 | 0.23.4600 | 0.23.46 | `474a31b7cb158a681970d048734abc7d7b4d1adc` | `shaped-rustls-0.23.4600` |
 
 The crate archive of 0.23.4600 has SHA-256
-`bca996193e4d5b1769d8518203ab6b77d3d28599b42779a38778595dc2ab33cf`, the
-checksum in `Cargo.lock`. Its `src` and `build.rs` are that commit's, file for
-file; the package leaves out `src/testdata` and the tests.
+`bca996193e4d5b1769d8518203ab6b77d3d28599b42779a38778595dc2ab33cf`. Its
+`src` and `build.rs` are that commit's plus `vendor/shaped-rustls/XRAY-PATCH.diff`
+(static-RSA TLS 1.2 client key exchange and export of the GCM record ciphers);
+`scripts/check-vendored-sources.sh` replays that patch on the archive. The
+package leaves out `src/testdata` and the tests.
 
 ## Advisories
 

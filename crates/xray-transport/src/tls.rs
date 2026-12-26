@@ -1180,6 +1180,9 @@ fn shaping_crypto_provider() -> crypto::CryptoProvider {
         crypto::aws_lc_rs::kx_group::SECP384R1,
     ];
     provider
+        .cipher_suites
+        .extend(crate::tls12_legacy::legacy_cipher_suites());
+    provider
 }
 
 fn rustls_client_config(

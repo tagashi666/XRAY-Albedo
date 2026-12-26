@@ -1226,8 +1226,11 @@ writes (`recordRemaining`/`recordType`): when a write contains complete
 application-data records it pads only through the last complete record
 boundary (ending `End` or, with XTLS enabled, `Direct`) and passes any trailing
 bytes through unpadded, switching to direct mode after the padded prefix when
-XTLS is enabled. A write ending inside a record stays padded with `Continue`
-until a later write completes it. After the peer's `Direct` command the downlink is read from
+XTLS is enabled. The uplink's own switch comes at the end of the last whole
+application data record of a write, once no handshake record is in it. Records
+are followed across writes, so an upload that never pauses between them leaves
+the padding too, as in Xray-core v26.12.22; before, a write had to end exactly
+on a record boundary. After the peer's `Direct` command the downlink is read from
 the connection beneath TLS or REALITY — the socket, or the chained carrier
 under `proxySettings` — while the uplink stays inside the session until this
 side sends its own `Direct`. Until then, reads beneath a Vision flow stop at
@@ -1253,7 +1256,10 @@ security (gRPC also REALITY).
 Encrypted links reject irrelevant transport/security fields and insecure TLS
 verification; unsupported encryption errors redact the value. A 0-RTT ticket
 is memory-only, is invalidated on rejected/cancelled resumption, and never
-causes automatic early-data replay. See the
+causes automatic early-data replay. Its lifetime runs on the wall clock, as the
+server's does, so a ticket that ran out while the phone slept is not offered;
+it also ends on the monotonic clock, so setting the clock back does not extend
+it. See the
 [wire/lifecycle design](vless-encryption-design.md) for limits and validation.
 
 `streamSettings.method` (preferred in v26.7.28) and its `network` alias accept
@@ -3090,8 +3096,10 @@ sudoku on QUIC carriers, whose datagrams exceed the 4096 bytes one xdns
 packet takes. DNS over HTTPS sends each query as a POST of
 `application/dns-message` (no user agent) up to 4096 response bytes over
 HTTP/2, HTTP/1.1 when that is the ALPN pick, or HTTP/3 for exact
-`alpn: ["h3"]`; a 429 `Retry-After` (seconds or HTTP-date) holds the
-worker's cooldown, and `worker` tasks share one queue. DNS over TCP sends
+`alpn: ["h3"]`; redirects follow Go's `http.Client` rules (up to ten hops;
+301/302/303 turn a POST into a GET without its body, 307/308 replay the
+POST); a 429 `Retry-After` (seconds or HTTP-date) holds the worker's
+cooldown, and `worker` tasks share one queue. DNS over TCP sends
 each message after its two-byte length; Xray-core's client fails to write
 the length, so its TCP resolvers reach no real resolver.
 `scripts/check-xdns-interop.sh` compares the encoding with Xray-core's own
@@ -3542,7 +3550,9 @@ The rendezvous carries no traffic.
   600) is the lease, renewed every half lifetime. The gateway's external
   address is offered to the rendezvous as an additional public address.
   Negative values fail mapper init, and dialing continues without a
-  mapping, as when Xray-core finds no gateway.
+  mapping, as when Xray-core finds no gateway. On QUIC carriers the
+  renewal owner stays with the endpoint's socket wrapper, so closing the
+  QUIC connection removes the mapping as it does for a non-QUIC socket.
 
 An attempt sends Binding requests to the STUN servers over the carrier's
 socket, then `POST /v1/{name}/connect` to the rendezvous with the addresses
@@ -3785,14 +3795,14 @@ them.
 ### TLS ClientHello shaping
 
 `security: "tls"` sends a uTLS-shaped ClientHello, as Xray-core does on every
-TLS connection. `tlsSettings.fingerprint` selects the shape from the same 62
-names Xray accepts. An absent or empty value means `chrome`, matching Xray's
+TLS connection. `tlsSettings.fingerprint` selects the shape from the same 62 shaped names
+Xray accepts, plus `unsafe` and `hellogolang` for an unshaped handshake. An
+absent or empty value means `chrome`, matching Xray's
 `GetFingerprint("")`, so shaping is the default rather than an opt-in; an
 unknown name is rejected at parse time with a JSON path and the offending
 value. Unlike `realitySettings.fingerprint`, no X25519 key share is required,
-so ten of the thirteen names REALITY rejects are usable here; the other
-three — `hello360_7_5` and its aliases `360` and `hello360_auto`, one profile
-under three names — are refused for a separate reason given below. The
+so all thirteen TLS-1.2-era names REALITY rejects are usable on plain TLS,
+including `hello360_7_5` and its aliases `360` and `hello360_auto`. The
 X25519MLKEM768 requirement of REALITY v26.10.21 servers does not apply here
 either.
 
@@ -3810,7 +3820,7 @@ would fail the handshake, as rustls cannot verify it. In
 [XTLS/Xray-core#7131](https://github.com/XTLS/Xray-core/issues/7131), Chrome
 133 hellos stalled for about 8.4 seconds on a mobile network in Russia where
 Chrome 155, Firefox 148 and QQ passed, which is why upstream moved the default.
-`random` draws from twelve modern names now, `hellochrome_155` included.
+`random` draws it as one of [five names](#what-random-and-randomized-resolve-to).
 
 Every hello draws what uTLS draws for each connection, on TLS and REALITY
 alike: the GREASE value of each slot (cipher suite, the group that
@@ -3826,18 +3836,21 @@ per hello too (see [ECH GREASE](#ech-grease)).
 
 Every profile advertises its whole uTLS cipher suite list, in uTLS's order
 and with the GREASE value where uTLS puts it, on TLS and REALITY alike. That
-includes the CBC and RSA key exchange suites rustls does not implement:
-Chrome's `0xc013`, `0xc014`, `0x009c`, `0x009d`, `0x002f` and `0x0035`, so
-`chrome` sends the fifteen suites Chrome sends, Firefox's `0xc00a` and
-`0xc009` on top of those, for seventeen, and Safari's and iOS's longer tails.
-Up to 0.10.0 those suites were left off the wire, which gave every profile a
-cipher list, and so a JA3/JA4, that no browser sends. They are advertised
-only: the handshake negotiates nothing but a suite this build implements, and
-a server that picks one of the others fails it with a TLS alert and the error
-`SelectedUnofferedCipherSuite`, where Xray-core would complete it. A server
-that prefers a CBC suite over every AEAD one Chrome offers is rare, and real
-Chrome reaches it on the CBC suite. A profile offering no suite this build
-implements is refused before the handshake (`hello360_7_5`, below).
+includes the legacy CBC, RC4 and 3DES suites and static-RSA suites:
+`chrome` sends its fifteen suites, Firefox its seventeen, and Safari/iOS
+their longer tails. Up to 0.10.0 those suites were left off the wire, which
+gave every profile a cipher list, and so a JA3/JA4, that no browser sends.
+
+The handshake now completes every legacy suite that Go's `crypto/tls` — and
+therefore Xray-core v26.12.22 — still implements: ECDHE-ECDSA/RSA AES-CBC,
+AES-GCM static RSA, static RSA AES-CBC, 3DES-EDE-CBC and RC4-128-SHA, in
+addition to the EC/GCM/ChaCha20 suites rustls already provided. Static RSA
+key exchange and CBC/3DES/RC4 record protection live in the vendored
+`shaped-rustls` patch and `crates/xray-transport/src/tls12_legacy.rs`.
+Suites left advertised-only are exactly those Go's `crypto/tls` does not
+implement either (DHE/DHE-DSS, RC4-MD5, ECDHE-ECDSA 3DES and AES-256-CBC
+SHA256/SHA384): Xray-core fails them on the same certificate and server
+choice.
 
 A profile with BoringSSL's padding extension pads as BoringSSL does, and uTLS
 with it (`BoringPaddingStyle`): a hello of 256 to 511 bytes before padding is
@@ -3859,15 +3872,12 @@ Those 62 are the union of the three maps Xray's `GetFingerprint` consults --
 `PresetFingerprints`, `ModernFingerprints`, `OtherFingerprints` -- less
 `unsafe`, described below, and `hellogolang`.
 
-That second exclusion is a **known divergence**, and the one place this set is
-narrower than Xray's: `tlsSettings.fingerprint: "hellogolang"` parses on
-xray-core and is rejected here. It is not a browser shape. In uTLS the name
-means *emit Go's own `crypto/tls` ClientHello and apply no shaping at all*, so
-the nearest thing this implementation can send is `unsafe` -- the same intent
-through a different TLS stack. The divergence is confined to plain TLS; on the
-REALITY path we and Xray agree, because Xray rejects `hellogolang` and `unsafe`
-alike there. Tracked in
-`docs/superpowers/plans/2026-08-07-hellogolang-divergence.md`.
+`hellogolang` is accepted for plain TLS and mapped to `unsafe`: uTLS uses
+that name for Go's own unshaped `crypto/tls` ClientHello, so the nearest
+unshaped rustls handshake is the same behavior `unsafe` selects. REALITY
+rejects `hellogolang` and `unsafe` alike, matching Xray-core. Together with
+`unsafe`, the accepted plain-TLS fingerprint names match Xray's 64-entry
+namespace.
 
 The set is otherwise deliberately not a superset of Xray's: uTLS itself
 knows further `ClientHelloID`s that Xray has never mapped, and accepting one
@@ -3877,15 +3887,17 @@ the profile. Nothing is given up by matching Xray exactly, because every such
 name is a shape an accepted name already reaches.
 
 `fingerprint: "unsafe"` is Xray's own escape hatch, spelled the same way: it
-disables shaping and sends the TLS stack's own ClientHello.
+disables shaping and sends the TLS stack's own ClientHello. `hellogolang`
+normalizes to that same unshaped handshake; REALITY rejects both, as Xray
+does.
 
 `tlsSettings.enableSessionResumption` is a boolean (or null). A shaped
 handshake never resumes a session, whatever its value: a resumed ClientHello
 would carry `pre_shared_key` outside the profile's shape. Xray-core behaves the
 same, because its uTLS path does not pass the session cache on to uTLS. With
-`fingerprint: "unsafe"`, and on the QUIC paths (XHTTP HTTP/3, Hysteria), stock
-rustls keeps its session cache whatever the value, while Xray-core resumes
-there only when the value is `true`.
+`fingerprint: "unsafe"` or `"hellogolang"`, and on the QUIC paths (XHTTP
+HTTP/3, Hysteria), stock rustls keeps its session cache whatever the value,
+while Xray-core resumes there only when the value is `true`.
 
 Panel and client exports write TLS fields that only Xray-core's server side,
 or only Go's own crypto/tls, reads. They are type-checked as Go decodes them
@@ -3897,11 +3909,11 @@ nothing:
   fingerprint, the default, Xray-core's `copyConfig` drops all four and the
   fingerprint's ClientHello decides them; here the same profile does. On
   QUIC, where TLS is 1.3 and the handshake is shaped too, they are ignored
-  with the same warning. With `fingerprint: "unsafe"` Xray-core's crypto/tls
-  applies all four, and the rustls handshake here would not, so there a
-  nonempty one fails: ignored, a `minVersion` of `1.3` would still accept a
-  TLS 1.2 server, and `curvePreferences` could not hold the key exchange to a
-  group.
+  with the same warning. With `fingerprint: "unsafe"` or `"hellogolang"`
+  Xray-core's crypto/tls applies all four, and the rustls handshake here
+  would not, so there a nonempty one fails: ignored, a `minVersion` of `1.3`
+  would still accept a TLS 1.2 server, and `curvePreferences` could not hold
+  the key exchange to a group.
 - `useSystemCA: true`, which in Xray-core trusts the operating system's store
   instead of Go's bundled roots. Here the bundled Mozilla roots stay in use,
   so a server whose chain needs a privately installed CA fails verification.
@@ -3934,6 +3946,12 @@ that exact pair in that order. Otherwise they offer only `http/1.1`. This
 also adds ALPN to a shaped profile that lacks the extension, such as Android.
 The upgrade request itself still uses HTTP/1.1.
 
+A shaped hello that offers `http/1.1` alone, on RAW, WebSocket or HTTPUpgrade,
+goes without the `application_settings` extension (ALPS, `0x44cd`) of Chrome 133
+and 155: Chrome sends none with an HTTP/1.1 request, and Xray-core leaves it out
+since v26.12.22. The extension's older number (`0x4469`), which Chrome 131 and
+older profiles carry, stays, as it does there.
+
 A shaped connection runs on the aws-lc-rs crypto backend rather than ring, and
 offers the post-quantum key share its profile plans — X25519MLKEM768 for
 `chrome`, none at all for a TLS-1.2-era profile. That is what matching a
@@ -3943,16 +3961,14 @@ disabled while shaping, because a resumed handshake emits a second ClientHello
 carrying `pre_shared_key`, an extension the fingerprint never described.
 `fingerprint: "unsafe"` keeps the previous ring path, resumption included.
 
-Thirteen of the 61 names are TLS-1.2-era, which is exactly the set REALITY
-rejects. Ten of those are shaped but not byte-exact; the other three, the
-`360` aliases refused below, build no ClientHello at all. The uTLS hello behind
-the ten declares no `supported_versions` extension, while the TLS stack
-emits that extension on every ClientHello it builds — a TLS-1.2-only
-configuration included, where it carries just `0x0303` — and nothing in the
-shaping API can suppress it. The extension order is pinned so uTLS's own order
-survives as an exact prefix and the one extra extension sits last. The
-remaining names declare the extension themselves, so nothing is appended to
-their hellos.
+Thirteen of the 62 names are TLS-1.2-era, which is exactly the set REALITY
+rejects. All thirteen are shaped but not byte-exact: their uTLS hello declares
+no `supported_versions` extension, while the TLS stack emits that extension on
+every ClientHello it builds — a TLS-1.2-only configuration included, where it
+carries just `0x0303` — and nothing in the shaping API can suppress it. The
+extension order is pinned so uTLS's own order survives as an exact prefix and
+the one extra extension sits last. The remaining names declare the extension
+themselves, so nothing is appended to their hellos.
 
 Those hellos go out under a TLS-1.2-only configuration, as uTLS's do: uTLS
 reads the missing extension as a TLS 1.0–1.2 range and caps its own config
@@ -3960,16 +3976,12 @@ there. Offering TLS 1.3 behind a hello that never mentions it cannot work —
 the server answers with TLS 1.2, its ServerHello carries the RFC 8446 §4.1.3
 downgrade sentinel, and the client is obliged to treat that as an attack.
 
-`hello360_7_5` — with its aliases `360` and `hello360_auto` — is **refused
-before the handshake** rather than dialled. Its twenty cipher suites are CBC,
-RC4 or 3DES, not an AEAD among them, and this client implements none of them,
-so whichever the server picks is one it cannot speak. xray-core completes that
-handshake, because Go still ships the legacy suites; here the fingerprint
-simply cannot be offered on plain TLS. The refusal happens where the rustls
-config is built, which is on each connection attempt rather than at parse time:
-the TCP socket is still opened, but no ClientHello is sent, and the error names
-the fingerprint and the reason instead of arriving a round trip later as a TLS
-alert. It stays refused on REALITY too, as it always was.
+`hello360_7_5` — with its aliases `360` and `hello360_auto` — is usable on
+plain TLS. Its twenty cipher suites are legacy CBC, RC4 and 3DES suites; the
+ones Go's `crypto/tls` still ships complete the handshake through the legacy
+TLS 1.2 provider, while the DHE/DSS/RC4-MD5 entries Go itself does not
+implement stay advertised-only as in Xray-core. REALITY still rejects the
+three aliases, as Xray-core does.
 
 An IP-literal `serverName` is supported. As in uTLS, the SNI extension is
 elided and the rest of the shape shifts to match, rather than the handshake
@@ -3994,17 +4006,18 @@ requirement, so a profile that stops working after a server upgrade has an
 explanation before the first dial. The thirteen TLS-1.2-era names with no
 X25519 key share at all remain a parse error, as before.
 
-For REALITY, `random` and `randomized` each choose independently from the five
-fixed hybrid profiles above, once per process. This is a deliberate
-restriction of the upstream random pool, which can still pick a profile the
-new server rejects. The ordinary TLS random pool is unchanged. `randomized` remains a
-browser-profile draw rather than a port of uTLS's randomized-spec generator.
+`random` and `randomized` always meet the requirement: they draw from the five
+browsers above, for REALITY and plain TLS alike.
 
 #### What `random` and `randomized` resolve to
 
-For plain TLS, `fingerprint: "random"` draws one of the twelve names in Xray's
-`ModernFingerprints` table is drawn from the OS CSPRNG the first time the name
-is used, and that draw stands for the rest of the process. Two installs
+`fingerprint: "random"` is one of the five names in the `ModernFingerprints`
+table of Xray-core v26.12.22: Firefox 148, Chrome 131, 133 and 155, and Safari
+26.3. All of them send an X25519MLKEM768 key share. The seven older names the
+table had before (Firefox 120, Chrome 120, iOS 13 and 14, Edge 106, 360 11.0
+and QQ 11.1) are no longer drawn and still work by name. The name is drawn
+from the OS CSPRNG the first time it is used, and that draw stands for the rest
+of the process, on REALITY and plain TLS alike. Two installs
 therefore send different hellos, while a single install never changes its hello
 between connections — a client whose fingerprint moves from one connection to
 the next is easier to pick out than one that never moves, so both halves
@@ -4020,7 +4033,7 @@ JA3 is one no browser produces — whereas a drawn one is shared with every real
 user of that browser version and with every Xray user whose `random` landed on
 the same name. Against a detector asking "is this a shape a browser sends", the
 drawn fingerprint is strictly better; against one asking "have I seen this exact
-shape before", eleven buckets shared with the Xray population is the crowd we
+shape before", five buckets shared with the Xray population is the crowd we
 would rather be in than a bucket of one.
 
 `randomizednoalpn` is the one name still pinned to a fixed shape. Every entry in
@@ -5317,8 +5330,8 @@ All managed `dns.servers` exchanges have a separate Core-wide operation cap of
 8/16/32/32/64 for `LowMemory`/`Mobile`/`MobilePlus`/`Desktop`/`Throughput`.
 It applies uniformly to routed and local TCP, VLESS UDP/TCP, Freedom UDP, and a
 selected DNS outbound. An exchange past the cap waits for a place, for as long
-as its lookup's own deadline lets it, in a queue of four waiters for every
-place (32/64/128/128/256); past that queue saturation fails closed. It used to
+as its lookup's own deadline lets it, in a queue of sixteen waiters for every
+place (128/256/512/512/1024); past that queue saturation fails closed. It used to
 fail closed at the cap itself, which a TUN answers with SERVFAIL: a phone asks
 for a dozen names at once when its tunnel starts or its network changes, the
 moments when the exchanges before them are slow, and the system resolver keeps

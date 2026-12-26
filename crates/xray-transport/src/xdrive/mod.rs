@@ -30,7 +30,7 @@ mod names;
 #[cfg(test)]
 mod oracle_tests;
 mod params;
-mod redirect;
+pub(crate) mod redirect;
 mod s3;
 #[cfg(test)]
 mod slot_tests;
@@ -56,7 +56,7 @@ use bytes::Bytes;
 use xray_routing::TargetAddr;
 use zeroize::Zeroizing;
 
-pub(crate) use client::{Http1Hosts, ServiceClient, ServiceDialer, ServiceRequest, ServiceUrl};
+pub(crate) use client::{Http1Hosts, ServiceClient, ServiceDialer, ServiceUrl};
 pub use params::XdriveTuning;
 pub(crate) use s3::parse_http_date;
 pub use s3::XdriveS3;

@@ -2906,6 +2906,19 @@ fn passes_the_unsafe_tls_fingerprint_sentinel_through() {
 }
 
 #[test]
+fn accepts_hellogolang_as_unshaped_tls_fingerprint() {
+    let raw =
+        raw_with_tls_settings(r#""serverName": "server.example", "fingerprint": "HelloGolang""#);
+    let parsed = parse_xray_json_legacy(&raw)
+        .expect("hellogolang is accepted for plain TLS as an unshaped alias");
+
+    let StreamSecurity::Tls(tls) = &parsed.config.outbounds[0].stream.security else {
+        panic!("expected tls security");
+    };
+    assert_eq!(tls.fingerprint.as_deref(), Some("unsafe"));
+}
+
+#[test]
 fn parses_tls_alpn_list() {
     let raw =
         raw_with_tls_settings(r#""serverName": "server.example", "alpn": ["h2", "http/1.1"]"#);

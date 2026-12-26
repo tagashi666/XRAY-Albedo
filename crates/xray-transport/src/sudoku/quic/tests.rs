@@ -1,5 +1,5 @@
 use super::*;
-use std::{future::poll_fn, net::Ipv4Addr};
+use std::future::poll_fn;
 
 /// An inner socket that records what is sent and hands out what is queued,
 /// each entry one read: its bytes and their GRO stride.
@@ -233,6 +233,7 @@ fn the_socket_takes_and_gives_one_datagram_a_time_and_may_fragment() {
 async fn the_carrier_clears_the_dont_fragment_bit_quinn_sets() {
     use crate::socket_options::sys::get_int;
     use quinn::Runtime as _;
+    use std::net::Ipv4Addr;
     use std::os::fd::AsRawFd;
     let [v4, v6] = FRAGMENTATION;
     for (bind, (level, name, allowed)) in [

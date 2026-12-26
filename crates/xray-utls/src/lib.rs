@@ -1,21 +1,14 @@
 pub const DEFAULT_UTLS_FINGERPRINT: &str = "chrome";
 
-/// Every `fingerprint` name Xray's config builder accepts.
+/// Every shaped `fingerprint` name Xray's config builder accepts.
 ///
 /// This is the union of the three maps `GetFingerprint`
 /// (`transport/internet/tls/tls.go`) consults in order -- `PresetFingerprints`,
-/// `ModernFingerprints`, `OtherFingerprints` -- minus two names that are not
-/// plain table lookups there: `unsafe`, whose map entry stays nil and which
-/// [`normalize_tls_fingerprint`] special-cases, and `hellogolang`.
-///
-/// Excluding `hellogolang` is a known divergence, and the one direction in
-/// which this set is narrower than Xray's: the name parses on xray-core for
-/// plain TLS (`infra/conf/transport_internet.go:700`) and is rejected here. In
-/// uTLS it does not name a shape at all -- it means emit Go's own `crypto/tls`
-/// ClientHello and apply no shaping, which is what `unsafe` already does
-/// through a different TLS stack. REALITY rejects it and `unsafe` on one line
-/// (`infra/conf/transport_internet.go:925`), so that path is unaffected. See
-/// `docs/superpowers/plans/2026-08-07-hellogolang-divergence.md`.
+/// `ModernFingerprints`, `OtherFingerprints` -- minus two names that name no
+/// shape at all: `unsafe`, whose map entry stays nil, and `hellogolang`,
+/// which uTLS treats as Go's own unshaped `crypto/tls` ClientHello. Plain TLS
+/// accepts both names through [`normalize_tls_fingerprint`]; REALITY rejects
+/// both (`infra/conf/transport_internet.go:925`).
 ///
 /// The set is deliberately not a superset. Xray-core v26.7.28 added explicit
 /// names for the current auto profiles -- `hellochrome_133`,
@@ -90,32 +83,15 @@ pub const XRAY_UTLS_FINGERPRINTS: &[&str] = &[
 /// Xray's `ModernFingerprints` (`transport/internet/tls/tls.go`), in Xray's
 /// own source order.
 ///
-/// This is the set `fingerprint: "random"` draws from. Xray's `init()` picks
-/// one member with `crypto/rand` at process start and pins it for the
-/// process's lifetime, so the name resolves to a different real browser on
-/// every install.
+/// This is the set `fingerprint: "random"` draws from, for plain TLS and
+/// REALITY alike. Xray's `init()` picks one member with `crypto/rand` at
+/// process start and pins it for the process's lifetime, so the name resolves
+/// to a different real browser on every install.
 ///
-/// Plain TLS keeps this complete upstream pool. REALITY uses the smaller
-/// [`XRAY_REALITY_MODERN_FINGERPRINTS`] pool because the new server rejects
-/// older key shares that are still valid for ordinary TLS.
+/// Every member leads with an X25519MLKEM768 key share, which REALITY servers
+/// from v26.9.9 on require. Xray-core v26.12.22 took the seven older browsers
+/// out for that reason; they stay selectable by name.
 pub const XRAY_MODERN_FINGERPRINTS: &[&str] = &[
-    "hellofirefox_120",
-    "hellofirefox_148",
-    "hellochrome_120",
-    "hellochrome_131",
-    "hellochrome_133",
-    "hellochrome_155",
-    "helloios_13",
-    "helloios_14",
-    "helloedge_106",
-    "hellosafari_26_3",
-    "hello360_11_0",
-    "helloqq_11_1",
-];
-
-/// Safe per-process choices for REALITY v26.10.21. The server requires a
-/// final X25519MLKEM768 share before any optional ordinary X25519 share.
-pub const XRAY_REALITY_MODERN_FINGERPRINTS: &[&str] = &[
     "hellofirefox_148",
     "hellochrome_131",
     "hellochrome_133",
@@ -204,7 +180,7 @@ pub const XRAY_REALITY_CAPABLE_FINGERPRINTS: &[&str] = &[
 /// v26.10.21 on refuse every other hello; older servers accept any
 /// REALITY-capable name, which is why the rest stay selectable. `random` and
 /// `randomized` belong here because REALITY draws them from
-/// [`XRAY_REALITY_MODERN_FINGERPRINTS`], and `randomizednoalpn` and
+/// [`XRAY_MODERN_FINGERPRINTS`], and `randomizednoalpn` and
 /// `hellorandomized` because their frozen snapshots lead with the hybrid share.
 pub const XRAY_REALITY_HYBRID_FINGERPRINTS: &[&str] = &[
     "chrome",
@@ -252,15 +228,24 @@ pub fn normalize_utls_fingerprint(name: &str) -> Option<&'static str> {
 /// real profiles at startup.
 pub const UNSAFE_TLS_FINGERPRINT: &str = "unsafe";
 
+/// uTLS's `HelloGolang`: emit Go's own `crypto/tls` ClientHello without
+/// shaping. Xray accepts this name for plain TLS and rejects it for REALITY
+/// on the same line as `unsafe`. This client maps it to
+/// [`UNSAFE_TLS_FINGERPRINT`], the nearest unshaped rustls handshake.
+pub const HELLOGOLANG_TLS_FINGERPRINT: &str = "hellogolang";
+
 /// Normalizes a `tlsSettings.fingerprint` value.
 ///
 /// Reads the same [`XRAY_UTLS_FINGERPRINTS`] table REALITY does — Xray shares
 /// one uTLS fingerprint namespace across both — but without the X25519
 /// key-share requirement, which is a REALITY protocol constraint rather than a
 /// property of the fingerprint. An empty name means `chrome`, matching Xray's
-/// `GetFingerprint("")`.
+/// `GetFingerprint("")`. Both unshaped names, `unsafe` and `hellogolang`,
+/// normalize to [`UNSAFE_TLS_FINGERPRINT`].
 pub fn normalize_tls_fingerprint(name: &str) -> Option<&'static str> {
-    if name.eq_ignore_ascii_case(UNSAFE_TLS_FINGERPRINT) {
+    if name.eq_ignore_ascii_case(UNSAFE_TLS_FINGERPRINT)
+        || name.eq_ignore_ascii_case(HELLOGOLANG_TLS_FINGERPRINT)
+    {
         return Some(UNSAFE_TLS_FINGERPRINT);
     }
 
@@ -292,10 +277,10 @@ mod tests {
     use super::{
         is_reality_fingerprint_hybrid, is_reality_fingerprint_supported,
         normalize_reality_supported_fingerprint, normalize_tls_fingerprint,
-        normalize_utls_fingerprint, DEFAULT_UTLS_FINGERPRINT, UNSAFE_TLS_FINGERPRINT,
-        XRAY_MODERN_FINGERPRINTS, XRAY_REALITY_CAPABLE_FINGERPRINTS,
+        normalize_utls_fingerprint, DEFAULT_UTLS_FINGERPRINT, HELLOGOLANG_TLS_FINGERPRINT,
+        UNSAFE_TLS_FINGERPRINT, XRAY_MODERN_FINGERPRINTS, XRAY_REALITY_CAPABLE_FINGERPRINTS,
         XRAY_REALITY_HYBRID_FINGERPRINTS, XRAY_REALITY_INCAPABLE_FINGERPRINTS,
-        XRAY_REALITY_MODERN_FINGERPRINTS, XRAY_UTLS_FINGERPRINTS,
+        XRAY_UTLS_FINGERPRINTS,
     };
 
     #[test]
@@ -324,11 +309,27 @@ mod tests {
 
     #[test]
     fn normalize_utls_fingerprint_rejects_names_outside_the_table() {
-        for fingerprint in ["unsafe", "hellogolang", "madeup-browser"] {
+        for fingerprint in ["unsafe", HELLOGOLANG_TLS_FINGERPRINT, "madeup-browser"] {
             assert_eq!(
                 normalize_utls_fingerprint(fingerprint),
                 None,
                 "{fingerprint}"
+            );
+        }
+    }
+
+    #[test]
+    fn hellogolang_is_an_unshaped_plain_tls_alias_and_reality_still_rejects_it() {
+        for name in ["hellogolang", "HelloGolang"] {
+            assert_eq!(
+                normalize_tls_fingerprint(name),
+                Some(UNSAFE_TLS_FINGERPRINT),
+                "{name}"
+            );
+            assert_eq!(
+                normalize_reality_supported_fingerprint(name),
+                None,
+                "{name}"
             );
         }
     }
@@ -371,7 +372,6 @@ mod tests {
             assert!(is_reality_fingerprint_hybrid(fingerprint), "{fingerprint}");
         }
         assert!(XRAY_MODERN_FINGERPRINTS.contains(&"hellochrome_155"));
-        assert!(XRAY_REALITY_MODERN_FINGERPRINTS.contains(&"hellochrome_155"));
     }
 
     /// Every explicit name keeps the preset and `_auto` aliases that emit the
@@ -404,12 +404,20 @@ mod tests {
 
     /// Xray's three maps hold 64 entries. `unsafe` is a nil entry the config
     /// builder special-cases rather than a shape, and `hellogolang` names no
-    /// shape at all, which leaves 62. Dropping `hellogolang` is the one place
-    /// this table is narrower than Xray's -- a known divergence, recorded on
-    /// [`XRAY_UTLS_FINGERPRINTS`]; if it is ever closed, this count moves.
+    /// shaped hello either, which leaves 62 shaped profiles. Plain TLS also
+    /// accepts both unshaped names (see the alias test above), so the accepted
+    /// plain-TLS name set matches Xray's 64-entry namespace exactly.
     #[test]
     fn fingerprint_table_matches_xrays_map_union() {
         assert_eq!(XRAY_UTLS_FINGERPRINTS.len(), 62);
+        assert_eq!(
+            normalize_tls_fingerprint(UNSAFE_TLS_FINGERPRINT),
+            Some(UNSAFE_TLS_FINGERPRINT)
+        );
+        assert_eq!(
+            normalize_tls_fingerprint(HELLOGOLANG_TLS_FINGERPRINT),
+            Some(UNSAFE_TLS_FINGERPRINT)
+        );
     }
 
     #[test]
@@ -518,28 +526,41 @@ mod tests {
         }
     }
 
-    /// REALITY draws only from the part of Xray's pool that v26.10.21 servers
-    /// accept. The rest of the pool stays selectable by name.
+    /// REALITY servers refuse a hello without the hybrid key share, so a
+    /// member without one would fail every dial of the installs that drew it.
     #[test]
-    fn reality_random_pool_is_the_hybrid_part_of_xrays_pool() {
-        let hybrid_part = XRAY_MODERN_FINGERPRINTS
-            .iter()
-            .copied()
-            .filter(|fingerprint| is_reality_fingerprint_hybrid(fingerprint))
-            .collect::<Vec<_>>();
-        assert_eq!(hybrid_part, XRAY_REALITY_MODERN_FINGERPRINTS);
+    fn every_modern_fingerprint_is_accepted_by_reality_servers() {
         for fingerprint in XRAY_MODERN_FINGERPRINTS {
             assert!(
-                is_reality_fingerprint_supported(fingerprint),
+                is_reality_fingerprint_supported(fingerprint)
+                    && is_reality_fingerprint_hybrid(fingerprint),
                 "{fingerprint}"
             );
+        }
+    }
+
+    /// Xray-core v26.12.22 moved these to `OtherFingerprints`: no longer
+    /// drawn, still names.
+    #[test]
+    fn fingerprints_that_left_the_pool_stay_selectable() {
+        for fingerprint in [
+            "hellofirefox_120",
+            "hellochrome_120",
+            "helloios_13",
+            "helloios_14",
+            "helloedge_106",
+            "hello360_11_0",
+            "helloqq_11_1",
+        ] {
+            assert!(!XRAY_MODERN_FINGERPRINTS.contains(&fingerprint));
+            assert_eq!(normalize_utls_fingerprint(fingerprint), Some(fingerprint));
         }
     }
 
     /// A drawn name is resolved through the ordinary fingerprint table, which
     /// has no entry for the drawing names themselves. One of them appearing
     /// here would resolve to nothing and fail every dial that drew it --
-    /// intermittently, on one install in eleven.
+    /// intermittently, on one install in five.
     #[test]
     fn modern_fingerprints_contain_no_drawing_names() {
         for fingerprint in XRAY_MODERN_FINGERPRINTS {
@@ -552,7 +573,7 @@ mod tests {
 
     #[test]
     fn modern_fingerprints_match_xrays_table_size() {
-        assert_eq!(XRAY_MODERN_FINGERPRINTS.len(), 12);
+        assert_eq!(XRAY_MODERN_FINGERPRINTS.len(), 5);
     }
 
     #[test]

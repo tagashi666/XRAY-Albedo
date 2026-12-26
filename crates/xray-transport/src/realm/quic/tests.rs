@@ -8,7 +8,7 @@ async fn reaches_ipv4_through_a_dual_stack_socket_and_reports_the_servers_family
         return;
     }
     let raw = quinn::TokioRuntime
-        .wrap_udp_socket(udp.into_std().unwrap())
+        .wrap_udp_socket(udp.into_std_guarded().unwrap().0)
         .unwrap();
     let logical: SocketAddr = "192.0.2.1:443".parse().unwrap();
     let socket = wrap(raw, logical).unwrap();

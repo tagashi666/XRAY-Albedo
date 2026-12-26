@@ -60,6 +60,7 @@ mod socket_options;
 pub mod stream;
 mod system_records;
 mod tls;
+mod tls12_legacy;
 mod tls_stream;
 mod utls_profiles;
 mod utls_shaping;

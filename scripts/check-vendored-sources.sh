@@ -7,7 +7,7 @@ trap 'rm -rf "$temporary"' EXIT
 
 # Include ignored files here: an upstream .gitignore can hide crate files on
 # the developer's filesystem even though a clean checkout will omit them.
-untracked="$(git -C "$ROOT" ls-files --others -- vendor/h2 vendor/h3 vendor/h3-quinn vendor/quinn vendor/quinn-proto vendor/gotatun vendor/smoltcp vendor/tokio-rustls)"
+untracked="$(git -C "$ROOT" ls-files --others -- vendor/h2 vendor/h3 vendor/h3-quinn vendor/quinn vendor/quinn-proto vendor/gotatun vendor/smoltcp vendor/tokio-rustls vendor/shaped-rustls)"
 if [[ -n "$untracked" ]]; then
   echo 'vendored source files are absent from the Git index:' >&2
   printf '%s\n' "$untracked" >&2
@@ -99,11 +99,24 @@ expect_fork_of h3 0.0.8
 : >"$temporary/h3-0.0.8/src/tests/mod.rs"
 cargo test --locked --manifest-path "$temporary/h3-0.0.8/Cargo.toml" --lib
 
-# The rustls fork is the crates.io package `shaped-rustls`, which Cargo.lock
-# pins by checksum like any other registry package. The vendored quinn-proto,
-# quinn and tokio-rustls name it in place of the `rustls` package, so each
-# lockfile below is moved to the release this workspace builds before the
-# crate is tested or checked on it.
+# The shaped-rustls fork is vendored locally so its TLS 1.2 static-RSA
+# client key exchange patch travels with the workspace. Verify the copy is the
+# exact crates.io release plus XRAY-PATCH.diff.
+download_and_verify \
+  shaped-rustls 0.23.4600 \
+  bca996193e4d5b1769d8518203ab6b77d3d28599b42779a38778595dc2ab33cf
+rm -f "$temporary/shaped-rustls-0.23.4600/Cargo.lock"
+patch --batch --fuzz=0 -p1 \
+  -d "$temporary/shaped-rustls-0.23.4600" \
+  <"$ROOT/vendor/shaped-rustls/XRAY-PATCH.diff"
+diff -ruN --exclude XRAY-PATCH.diff --exclude XRAY-PATCH.md --exclude Cargo.lock --exclude .cargo-ok \
+  "$temporary/shaped-rustls-0.23.4600" "$ROOT/vendor/shaped-rustls"
+
+# The rustls fork is the crates.io package `shaped-rustls`, vendored with
+# XRAY-PATCH.diff and wired by [patch.crates-io]; Cargo.lock names the path
+# package. The vendored quinn-proto, quinn and tokio-rustls name it in place
+# of the `rustls` package, so each lockfile below is moved to the release this
+# workspace builds before the crate is tested or checked on it.
 shaped_rustls_version="$(awk '
   /^\[\[package\]\]/ { n = "" }
   $1 == "name" { gsub(/"/, "", $3); n = $3 }

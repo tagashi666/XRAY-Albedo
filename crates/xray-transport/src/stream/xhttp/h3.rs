@@ -1549,7 +1549,7 @@ pub(crate) async fn connect_quic_transport_with_datagrams(
     )?;
     let remote_addr = canonicalize_socket_addr(config.remote_addr);
     let realm = carrier.and_then(|carrier| carrier.realm.as_ref());
-    let (socket, realm_peer) = match realm {
+    let (socket, realm_peer, port_map) = match realm {
         // The realm mask introduces its own socket to the server first.
         Some(realm) => {
             let env = config.realm.as_ref().ok_or_else(|| {
@@ -1565,11 +1565,11 @@ pub(crate) async fn connect_quic_transport_with_datagrams(
             let peer = Box::pin(crate::realm::establish(&udp, realm, env))
                 .await
                 .map_err(|error| H3Error::UdpSocket(io::Error::other(error)))?;
-            let socket = udp.into_std().map_err(H3Error::UdpSocket)?;
+            let (socket, port_map) = udp.into_std_guarded().map_err(H3Error::UdpSocket)?;
             if datagram_buffers.is_some() {
                 configure_quic_datagram_socket(&socket);
             }
-            (socket, Some(peer))
+            (socket, Some(peer), port_map)
         }
         None => {
             let bind_addr = unspecified_bind_addr(remote_addr);
@@ -1582,7 +1582,7 @@ pub(crate) async fn connect_quic_transport_with_datagrams(
             }
             protect_quic_socket(&socket, config.socket_protector.as_deref())?;
             socket.set_nonblocking(true).map_err(H3Error::UdpSocket)?;
-            (socket, None)
+            (socket, None, None)
         }
     };
 
@@ -1631,6 +1631,10 @@ pub(crate) async fn connect_quic_transport_with_datagrams(
                 .map_err(H3Error::Endpoint)?
         }
     };
+    // Hold the port-mapping owner on the same socket wrapper Quinn owns:
+    // dropping the endpoint then removes the mapping, including when a QUIC
+    // connection closes on a network change.
+    let socket = crate::realm::quic::guard_port_map(socket, port_map);
     // XHTTP and DoQ open an endpoint for every connection; Hysteria keeps one
     // endpoint, and quinn's batch, for all of its traffic.
     let socket = if datagram_buffers.is_none() {

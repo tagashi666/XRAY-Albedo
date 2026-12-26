@@ -89,11 +89,28 @@ oracle and CI pins now name the new tag and commit.
   `cargo fmt --all -- --check` pass.
 - Full workspace tests ran locally with all code suites passing; two
   xray-ffi mobile artifact checks require LF checkouts and fail only on a
-  Windows CRLF working copy. Full real-Xray live interop gates beyond the
-  recorded config-verdict corpora were not completed.
+  Windows CRLF working copy. The Stage 1 follow-up live gates for TURN, XMC,
+  ChromeParrot, XDRIVE, XDNS DoH and realm were run against the pinned
+  Xray-core v26.12.22 checkout (`check-turn-interop.sh`,
+  `check-xmc-interop.sh`, `check-chrome-parrot-interop.sh`,
+  `check-xdrive-interop.sh`, `check-xdns-interop.sh`,
+  `check-realm-interop.sh`); see `docs/parity-matrix.md` for their evidence.
+  The wider optional/ignored protocol live matrix remains as documented in
+  `docs/verification.md`.
 
 ## Upstream v26.12.22 behaviour ported in this sync
 
+- **VLESS encryption's 0-RTT ticket** (#7692) runs out on the wall clock, as
+  the server's copy does. The monotonic clock stops while a phone sleeps, so
+  the first connection after a long sleep offered a ticket the server had
+  dropped, and failed. The client keeps the monotonic limit as well.
+- **Vision** (#7452) follows the inner TLS records across writes and ends its
+  padding on the last record boundary in a write. An upload whose writes never
+  end on a boundary used to stay padded and encrypted twice to its end.
+- **`random`** (#7432) draws from the five browsers that send an
+  X25519MLKEM768 key share, on plain TLS as REALITY already did.
+- **ALPS** (#7539): a hello that offers `http/1.1` alone goes without the
+  `application_settings` extension `0x44cd`.
 - Strict config validation now matches Xray-core v26.12.22 by default:
   Shadowsocks `settings.servers`, VLESS/VMess `settings.vnext`,
   Trojan/HTTP/SOCKS `settings.servers`, and outbound `proxySettings` are
@@ -114,9 +131,11 @@ oracle and CI pins now name the new tag and commit.
   record-end and back-to-back-record cases). Chromium TLS/QUIC/uTLS defaults
   are verified against pinned v26.12.22: every plain-TLS ClientHello in the
   fingerprint table is compared with the pinned uTLS oracle (random aliases
-  against the modern pool; 360 profiles remain the documented refusal), and
-  ChromeParrot first flight/QUIC defaults pass the regenerated pinned oracle
-  and live interop. The v26.12.22 decimal bandwidth
+  against the modern pool; all three 360 profiles included), and ChromeParrot
+  first flight/QUIC defaults pass the regenerated pinned oracle and live
+  interop. Every legacy TLS 1.2 suite Go's crypto/tls implements is negotiated
+  through the vendored shaped-rustls static-RSA patch and
+  `xray-transport/src/tls12_legacy.rs`. The v26.12.22 decimal bandwidth
   units, `scMaxEachPostBytes` range checks, TUN `guid` validation, top-level
   `mux` ignoring, MASQUE AnyIP address defaults, browser masquerade header
   defaults and TCP `proxy-protocol` / XDNS `alphabet` runtime support are

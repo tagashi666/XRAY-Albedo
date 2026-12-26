@@ -54,7 +54,9 @@ pub(crate) fn shaping_profile(
     let Some(fingerprint) = fingerprint else {
         return Ok(None);
     };
-    if fingerprint == xray_utls::UNSAFE_TLS_FINGERPRINT {
+    if fingerprint == xray_utls::UNSAFE_TLS_FINGERPRINT
+        || fingerprint.eq_ignore_ascii_case(xray_utls::HELLOGOLANG_TLS_FINGERPRINT)
+    {
         return Ok(None);
     }
 

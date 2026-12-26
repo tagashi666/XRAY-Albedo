@@ -1847,13 +1847,15 @@ impl Parser<'_> {
         // `curvePreferences` could not hold the key exchange to a group. So
         // there they are refused, where ignoring them would weaken what the
         // configuration asks for.
-        let unshaped = settings
-            .get("fingerprint")
-            .and_then(Value::as_str)
-            .is_some_and(|fingerprint| fingerprint.eq_ignore_ascii_case("unsafe"));
+        let raw_fingerprint = settings.get("fingerprint").and_then(Value::as_str);
+        let unshaped = raw_fingerprint.is_some_and(|fingerprint| {
+            xray_utls::normalize_tls_fingerprint(fingerprint)
+                == Some(xray_utls::UNSAFE_TLS_FINGERPRINT)
+        });
+        let unshaped_name = raw_fingerprint.unwrap_or("unsafe");
         let refused = |key: &str| {
             format!(
-                "tls `{key}` is not supported with fingerprint `unsafe`: Xray-core applies it to that handshake, and the rustls handshake here would not"
+                "tls `{key}` is not supported with fingerprint `{unshaped_name}`: Xray-core applies it to that handshake, and the rustls handshake here would not"
             )
         };
         for key in ["minVersion", "maxVersion", "cipherSuites"] {

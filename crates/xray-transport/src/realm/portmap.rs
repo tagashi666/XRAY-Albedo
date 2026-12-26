@@ -1147,6 +1147,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_port_map_runtime_removes_the_upnp_mapping() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let actions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_actions = Arc::clone(&actions);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Some((head, _)) = read_http(&mut stream).await else {
+                    continue;
+                };
+                let action = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("soapaction")
+                            .then(|| value.trim().trim_matches('"').to_owned())
+                    })
+                    .unwrap_or_default();
+                let short = action.rsplit('#').next().unwrap_or("").to_owned();
+                seen_actions.lock().unwrap().push(short.clone());
+                let inner = match short.as_str() {
+                    "GetExternalIPAddress" => {
+                        "<NewExternalIPAddress>203.0.113.7</NewExternalIPAddress>"
+                    }
+                    "GetNATRSIPStatus" => "<NewNATEnabled>1</NewNATEnabled>",
+                    _ => "",
+                };
+                let envelope = format!("<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:{short}Response>{inner}</u:{short}Response></s:Body></s:Envelope>");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{envelope}",
+                    envelope.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let url =
+            xray_proxy::go_url::parse(&format!("http://127.0.0.1:{port}/ctl/IPConn")).unwrap();
+        let gateway = UpnpGateway {
+            service_type: "urn:schemas-upnp-org:service:WANIPConnection:1".to_owned(),
+            control_url: url,
+            gateway_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            kind: "UPNP (IG1-IP1)",
+            ports: Mutex::new(HashMap::new()),
+        };
+        let mapper = PortMapper {
+            gateway: Gateway::Upnp(Box::new(gateway)),
+            internal_port: 40000,
+            config: PortMapConfig {
+                timeout: Duration::from_secs(2),
+                lifetime: Duration::from_secs(600),
+            },
+            external: Mutex::new(None),
+        };
+        mapper.renew().await.unwrap();
+        let runtime = crate::realm::PortMapRuntime::start(Arc::new(mapper));
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let udp = crate::realm::RealmUdp {
+            socket,
+            dual_stack: false,
+            port_map: Mutex::new(Some(runtime)),
+        };
+        let (raw_socket, guard) = udp.into_std_guarded().unwrap();
+        let guard = guard.expect("the UDP socket carries its port-map guard");
+        let raw = {
+            use quinn::Runtime as _;
+            quinn::TokioRuntime.wrap_udp_socket(raw_socket).unwrap()
+        };
+        let wrapped = crate::realm::quic::guard_port_map(raw, Some(guard));
+        drop(wrapped);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if actions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|action| action == "DeletePortMapping")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping the guard must send DeletePortMapping");
+        assert!(actions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|action| action == "AddPortMapping"));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn unusable_external_address_is_refused() {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = server.local_addr().unwrap().port();

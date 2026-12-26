@@ -20,7 +20,9 @@ use tokio::{
 
 use super::{resolver::Resolver, XdnsEnv, XdnsError};
 use crate::xdrive::{
-    parse_http_date, Http1Hosts, ServiceClient, ServiceDialer, ServiceRequest, ServiceUrl,
+    parse_http_date,
+    redirect::{follow, new_request_url, Followed},
+    Http1Hosts, ServiceClient, ServiceDialer, ServiceUrl,
 };
 use crate::DnsQueryStrategy;
 
@@ -32,7 +34,7 @@ const USER_AGENT: &str = "User-Agent";
 
 struct DohShared {
     client: Arc<ServiceClient>,
-    url: Option<ServiceUrl>,
+    url: Option<xray_proxy::go_url::Url>,
     addr: Mutex<SocketAddr>,
     cooldown: Mutex<Option<SystemTime>>,
     send: mpsc::UnboundedSender<Vec<u8>>,
@@ -96,7 +98,7 @@ impl DohResolver {
         let Some(tls) = tls else {
             return Err(failed("empty tls config"));
         };
-        let parsed = xray_proxy::go_url::parse(&url).ok();
+        let parsed = new_request_url(&url).ok();
         let service_url = parsed
             .as_ref()
             .and_then(|url| ServiceUrl::from_go(url).ok());
@@ -138,7 +140,7 @@ impl DohResolver {
         let (send, receive) = mpsc::unbounded_channel::<Vec<u8>>();
         let shared = Arc::new(DohShared {
             client,
-            url: service_url,
+            url: parsed,
             addr: Mutex::new(addr),
             cooldown: Mutex::new(None),
             send,
@@ -193,14 +195,20 @@ async fn doh_request(shared: &DohShared, query: Vec<u8>) -> Option<Vec<u8>> {
         ),
         (USER_AGENT.to_owned(), String::new()),
     ];
-    let request = ServiceRequest {
+    let initial = Followed {
         method: Method::POST,
         url,
         headers,
         body: Bytes::from(query),
         max_body: MAX_RESPONSE,
     };
-    let response = match shared.client.send(&request).await {
+    let client = Arc::clone(&shared.client);
+    let response = match follow(initial, move |request| {
+        let client = Arc::clone(&client);
+        async move { client.send(&request).await }
+    })
+    .await
+    {
         Ok(response) => response,
         Err(_) => return None,
     };

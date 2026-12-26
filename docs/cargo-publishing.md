@@ -7,11 +7,18 @@ depend on unpublished path-only crates.
 
 ## Current blocker
 
+> **Local patch:** the workspace currently vendors `vendor/shaped-rustls`
+> through `[patch.crates-io]` for the TLS 1.2 static-RSA legacy suites, so
+> publishing requires that patch to land in a `shaped-rustls` release and the
+> patch entry to be removed first.
+
 The transport layer uses the `shaped-rustls` fork of rustls. Its ClientHello
 customization API is required for the documented TLS and REALITY fingerprint
-behavior and is not present in upstream `rustls`. The workspace depends on it
-under its own package name, from crates.io, so rustls no longer stands in the
-way ([shaped-rustls.md](shaped-rustls.md)).
+behavior and is not present in upstream `rustls`. The workspace normally takes it under its own package name from crates.io
+([shaped-rustls.md](shaped-rustls.md)). The current local patch in
+`vendor/shaped-rustls` means that for publishing the static-RSA legacy
+client patch must be released upstream and the `[patch.crates-io]` entry in
+the root manifest removed first.
 
 The workspace also builds on its own copies of h2, h3, smoltcp, GotaTun,
 quinn, quinn-proto and h3-quinn, kept in `vendor/` with local changes, and
@@ -21,9 +28,11 @@ calls APIs that exist only in those copies
 Each of the seven is a package of its own, `xray-h2`, `xray-h3`,
 `xray-h3-quinn`, `xray-quinn`, `xray-quinn-proto`, `xray-smoltcp` and
 `xray-gotatun`, which the workspace names by path and version, and the root
-manifest has no `[patch.crates-io]` section. All seven are on crates.io, and
-CI holds each copy in `vendor/` to the package of its version, so they no
-longer stand in the way.
+manifest has a `[patch.crates-io]` section only for the local
+`shaped-rustls` patch; the seven `xray-*` packages are on crates.io, and CI
+holds each copy in `vendor/` to the package of its version, so those no
+longer stand in the way. Removing the `shaped-rustls` patch entry remains a
+publishing precondition.
 
 blake3 was one of those copies, for one added method: key derivation with a
 byte context. `xray-vless-encryption` now computes the context key itself and
@@ -42,10 +51,11 @@ The safe path is:
 1. publish the fork under an unambiguous package name, preserving its
    upstream licenses and fork disclosure. Done: `shaped-rustls` 0.23.4600 on
    crates.io is the fork's revision `474a31b7` (rustls 0.23.46);
-2. depend on that package by its own name. Done:
-   `rustls = { package = "shaped-rustls", version = "0.23.4600", ... }`, a
-   registry dependency with no `[patch.crates-io]` entry and no vendored
-   copy. No Tokio adapter has to be published with it: the client
+2. depend on that package by its own name. Done for the shaping API:
+   `rustls = { package = "shaped-rustls", version = "0.23.4600", ... }`; the
+   current workspace adds the local `[patch.crates-io]` entry for the
+   static-RSA legacy client patch, which must be released/upstreamed and the
+   entry removed before publication. No Tokio adapter has to be published with it: the client
    side of TLS is `crates/xray-transport/src/tls_stream.rs`, over
    `rustls::ClientConnection`, so on the TCP path no crates.io package sits
    between the workspace's code and the fork. `tokio-rustls` is only a

@@ -171,22 +171,28 @@ fn client_side_tls_knobs_are_type_checked_and_ignored_with_warnings() {
 #[test]
 fn the_unsafe_fingerprint_refuses_the_tls_knobs_xray_core_applies_to_it() {
     let base = "$.outbounds[0].streamSettings.tlsSettings";
-    for (key, value) in [
-        ("minVersion", json!("1.3")),
-        ("maxVersion", json!("1.2")),
-        (
-            "cipherSuites",
-            json!("TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"),
-        ),
-        ("curvePreferences", json!(["X25519MLKEM768"])),
-        ("curvePreferences", json!("X25519")),
-    ] {
-        let raw = tls_profile(json!({
-            "serverName": "proxy.example",
-            "fingerprint": "unsafe",
-            key: value
-        }));
-        assert_eq!(error_paths(&raw), [format!("{base}.{key}")], "{key}");
+    for fingerprint in ["unsafe", "hellogolang"] {
+        for (key, value) in [
+            ("minVersion", json!("1.3")),
+            ("maxVersion", json!("1.2")),
+            (
+                "cipherSuites",
+                json!("TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"),
+            ),
+            ("curvePreferences", json!(["X25519MLKEM768"])),
+            ("curvePreferences", json!("X25519")),
+        ] {
+            let raw = tls_profile(json!({
+                "serverName": "proxy.example",
+                "fingerprint": fingerprint,
+                key: value
+            }));
+            assert_eq!(
+                error_paths(&raw),
+                [format!("{base}.{key}")],
+                "{fingerprint} {key}"
+            );
+        }
     }
 
     // What says nothing still says nothing, and the fields no handshake

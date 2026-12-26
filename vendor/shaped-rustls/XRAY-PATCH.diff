@@ -1,0 +1,589 @@
+diff -ruN a/.cargo-ok b/.cargo-ok
+--- a/.cargo-ok	2026-12-22 18:33:39.969598775 +0300
++++ b/.cargo-ok	1970-01-01 03:00:00.000000000 +0300
+@@ -1 +0,0 @@
+-{"v":1}
+\ No newline at end of file
+diff -ruN a/src/builder.rs b/src/builder.rs
+--- a/src/builder.rs	2006-07-24 05:21:28.000000000 +0400
++++ b/src/builder.rs	2026-12-26 18:57:02.897355600 +0300
+@@ -242,7 +242,9 @@
+             let cs_kx = cs.key_exchange_algorithms();
+             if cs_kx
+                 .iter()
+-                .any(|kx| supported_kx_algos.contains(kx))
++                .any(|kx| {
++                    supported_kx_algos.contains(kx) || *kx == crate::crypto::KeyExchangeAlgorithm::RSA
++                })
+             {
+                 continue;
+             }
+diff -ruN a/src/client/tls12.rs b/src/client/tls12.rs
+--- a/src/client/tls12.rs	2006-07-24 05:21:28.000000000 +0400
++++ b/src/client/tls12.rs	2026-12-26 18:57:03.070693500 +0300
+@@ -265,6 +265,21 @@
+             }))
+         } else {
+             let server_cert = ServerCertDetails::new(server_cert_chain, vec![]);
++            if self.suite.kx == KeyExchangeAlgorithm::RSA {
++                return Ok(Box::new(ExpectServerDoneOrCertReq {
++                    config: self.config,
++                    resuming_session: self.resuming_session,
++                    session_id: self.session_id,
++                    server_name: self.server_name,
++                    randoms: self.randoms,
++                    using_ems: self.using_ems,
++                    transcript: self.transcript,
++                    suite: self.suite,
++                    server_cert,
++                    server_kx: None,
++                    must_issue_new_ticket: self.must_issue_new_ticket,
++                }));
++            }
+ 
+             Ok(Box::new(ExpectServerKx {
+                 config: self.config,
+@@ -308,6 +323,34 @@
+     where
+         Self: 'm,
+     {
++        if self.suite.kx == KeyExchangeAlgorithm::RSA
++            && matches!(
++                &m.payload,
++                MessagePayload::Handshake {
++                    parsed: HandshakeMessagePayload(
++                        HandshakePayload::ServerHelloDone
++                            | HandshakePayload::CertificateRequest(_)
++                    ),
++                    ..
++                }
++            )
++        {
++            return Box::new(ExpectServerDoneOrCertReq {
++                config: self.config,
++                resuming_session: self.resuming_session,
++                session_id: self.session_id,
++                server_name: self.server_name,
++                randoms: self.randoms,
++                using_ems: self.using_ems,
++                transcript: self.transcript,
++                suite: self.suite,
++                server_cert: ServerCertDetails::new(self.server_cert_chain, vec![]),
++                server_kx: None,
++                must_issue_new_ticket: self.must_issue_new_ticket,
++            })
++            .handle(cx, m);
++        }
++
+         match m.payload {
+             MessagePayload::Handshake {
+                 parsed: HandshakeMessagePayload(HandshakePayload::ServerKeyExchange(..)),
+@@ -404,6 +447,21 @@
+         );
+ 
+         let server_cert = ServerCertDetails::new(self.server_cert_chain, server_cert_ocsp_response);
++        if self.suite.kx == KeyExchangeAlgorithm::RSA {
++            return Ok(Box::new(ExpectServerDoneOrCertReq {
++                config: self.config,
++                resuming_session: self.resuming_session,
++                session_id: self.session_id,
++                server_name: self.server_name,
++                randoms: self.randoms,
++                using_ems: self.using_ems,
++                transcript: self.transcript,
++                suite: self.suite,
++                server_cert,
++                server_kx: None,
++                must_issue_new_ticket: self.must_issue_new_ticket,
++            }));
++        }
+ 
+         Ok(Box::new(ExpectServerKx {
+             config: self.config,
+@@ -500,7 +558,7 @@
+             transcript: self.transcript,
+             suite: self.suite,
+             server_cert: self.server_cert,
+-            server_kx,
++            server_kx: Some(server_kx),
+             must_issue_new_ticket: self.must_issue_new_ticket,
+         }))
+     }
+@@ -551,6 +609,7 @@
+         KeyExchangeAlgorithm::DHE => ClientKeyExchangeParams::Dh(ClientDhParams {
+             public: PayloadU16::new(pub_key.to_vec()),
+         }),
++        KeyExchangeAlgorithm::RSA => unreachable!("RSA key exchange has no ephemeral key"),
+     }
+     .encode(&mut buf);
+     let pubkey = Payload::new(buf);
+@@ -566,6 +625,94 @@
+     common.send_msg(ckx, false);
+ }
+ 
++fn emit_rsa_client_kx(
++    transcript: &mut HandshakeHash,
++    common: &mut CommonState,
++    encrypted: &[u8],
++) {
++    let mut buf = Vec::with_capacity(2 + encrypted.len());
++    buf.extend_from_slice(&(encrypted.len() as u16).to_be_bytes());
++    buf.extend_from_slice(encrypted);
++    let ckx = Message {
++        version: ProtocolVersion::TLSv1_2,
++        payload: MessagePayload::handshake(HandshakeMessagePayload(
++            HandshakePayload::ClientKeyExchange(Payload::new(buf)),
++        )),
++    };
++    transcript.add_message(&ckx);
++    common.send_msg(ckx, false);
++}
++
++fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
++    let (&tag, rest) = input.split_first()?;
++    let (&first, rest) = rest.split_first()?;
++    let (len, rest) = if first & 0x80 == 0 {
++        (usize::from(first), rest)
++    } else {
++        let count = usize::from(first & 0x7f);
++        if count == 0 || count > 4 || rest.len() < count {
++            return None;
++        }
++        let mut len = 0usize;
++        for byte in &rest[..count] {
++            len = (len << 8) | usize::from(*byte);
++        }
++        (len, &rest[count..])
++    };
++    if rest.len() < len {
++        return None;
++    }
++    Some((tag, &rest[..len], &rest[len..]))
++}
++
++fn rsa_public_key_spki(cert: &[u8]) -> Option<&[u8]> {
++    let (tag, cert_body, _) = read_der_tlv(cert)?;
++    if tag != 0x30 {
++        return None;
++    }
++    let (tag, tbs, _) = read_der_tlv(cert_body)?;
++    if tag != 0x30 {
++        return None;
++    }
++    let mut rest = tbs;
++    let (tag, _, next) = read_der_tlv(rest)?;
++    if tag == 0xa0 {
++        rest = next;
++    }
++    for _ in 0..5 {
++        let (_, _, next) = read_der_tlv(rest)?;
++        rest = next;
++    }
++    let (tag, _, after) = read_der_tlv(rest)?;
++    if tag != 0x30 {
++        return None;
++    }
++    let consumed = rest.len() - after.len();
++    Some(&rest[..consumed])
++}
++
++#[cfg(feature = "aws_lc_rs")]
++fn rsa_encrypt_premaster(cert: &[u8], premaster: &[u8; 48]) -> Result<Vec<u8>, Error> {
++    let spki = rsa_public_key_spki(cert)
++        .ok_or_else(|| Error::General("server certificate has no RSA public key".to_owned()))?;
++    let public = aws_lc_rs::rsa::PublicEncryptingKey::from_der(spki)
++        .map_err(|_| Error::General("server certificate is not an RSA key".to_owned()))?;
++    let key = aws_lc_rs::rsa::Pkcs1PublicEncryptingKey::new(public)
++        .map_err(|_| Error::General("invalid RSA public key".to_owned()))?;
++    let mut output = vec![0u8; key.ciphertext_size()];
++    let encrypted = key
++        .encrypt(premaster, &mut output)
++        .map_err(|_| Error::General("RSA premaster encryption failed".to_owned()))?;
++    Ok(encrypted.to_vec())
++}
++
++#[cfg(not(feature = "aws_lc_rs"))]
++fn rsa_encrypt_premaster(_cert: &[u8], _premaster: &[u8; 48]) -> Result<Vec<u8>, Error> {
++    Err(Error::General(
++        "RSA key exchange requires the aws_lc_rs backend".to_owned(),
++    ))
++}
++
+ fn emit_certverify(
+     transcript: &mut HandshakeHash,
+     signer: &dyn Signer,
+@@ -647,7 +794,7 @@
+     transcript: HandshakeHash,
+     suite: &'static Tls12CipherSuite,
+     server_cert: ServerCertDetails<'a>,
+-    server_kx: ServerKxDetails,
++    server_kx: Option<ServerKxDetails>,
+     must_issue_new_ticket: bool,
+ }
+ 
+@@ -729,7 +876,7 @@
+     transcript: HandshakeHash,
+     suite: &'static Tls12CipherSuite,
+     server_cert: ServerCertDetails<'a>,
+-    server_kx: ServerKxDetails,
++    server_kx: Option<ServerKxDetails>,
+     must_issue_new_ticket: bool,
+ }
+ 
+@@ -820,7 +967,7 @@
+     transcript: HandshakeHash,
+     suite: &'static Tls12CipherSuite,
+     server_cert: ServerCertDetails<'a>,
+-    server_kx: ServerKxDetails,
++    server_kx: Option<ServerKxDetails>,
+     client_auth: Option<ClientAuthDetails>,
+     must_issue_new_ticket: bool,
+ }
+@@ -894,12 +1041,25 @@
+                     .send_cert_verify_error_alert(err)
+             })?;
+ 
++        let is_rsa = suite.kx == KeyExchangeAlgorithm::RSA;
++        let rsa_leaf = if is_rsa {
++            Some(end_entity.as_ref().to_vec())
++        } else {
++            None
++        };
++
+         // 2.
+         // Build up the contents of the signed message.
+         // It's ClientHello.random || ServerHello.random || ServerKeyExchange.params
+-        let sig_verified = {
++        let sig_verified = if is_rsa {
++            verify::HandshakeSignatureValid::assertion()
++        } else {
++            let server_kx = st
++                .server_kx
++                .as_ref()
++                .ok_or(Error::General("RSA missing key exchange".to_owned()))?;
+             // Check the signature is compatible with the ciphersuite.
+-            let sig = &st.server_kx.kx_sig;
++            let sig = &server_kx.kx_sig;
+             let Some(sig_alg) = sig.scheme.algorithm() else {
+                 return Err(cx.common.send_fatal_alert(
+                     AlertDescription::IllegalParameter,
+@@ -910,7 +1070,7 @@
+             let mut message = Vec::new();
+             message.extend_from_slice(&st.randoms.client);
+             message.extend_from_slice(&st.randoms.server);
+-            message.extend_from_slice(&st.server_kx.kx_params);
++            message.extend_from_slice(&server_kx.kx_params);
+ 
+             if !SupportedCipherSuite::from(suite).usable_for_signature_algorithm(sig_alg) {
+                 warn!(
+@@ -943,64 +1103,100 @@
+             emit_certificate(&mut st.transcript, certs, cx.common);
+         }
+ 
+-        // 4a.
+-        let kx_params = tls12::decode_kx_params::<ServerKeyExchangeParams>(
+-            st.suite.kx,
+-            cx.common,
+-            &st.server_kx.kx_params,
+-        )?;
+-        let maybe_skxg = match &kx_params {
+-            ServerKeyExchangeParams::Ecdh(ecdh) => st
+-                .config
+-                .find_kx_group(ecdh.curve_params.named_group, ProtocolVersion::TLSv1_2),
+-            ServerKeyExchangeParams::Dh(dh) => {
+-                let ffdhe_group = dh.as_ffdhe_group();
+-
+-                st.config
+-                    .provider
+-                    .kx_groups
+-                    .iter()
+-                    .find(|kxg| kxg.ffdhe_group() == Some(ffdhe_group))
+-                    .copied()
++        // 4.
++        let mut transcript = st.transcript;
++        let secrets = if is_rsa {
++            let mut premaster = [0u8; 48];
++            premaster[0] = 0x03;
++            premaster[1] = 0x03;
++            st.config
++                .provider
++                .secure_random
++                .fill(&mut premaster[2..])
++                .map_err(|_| {
++                    cx.common.send_fatal_alert(
++                        AlertDescription::InternalError,
++                        Error::General("no random material for RSA key exchange".to_owned()),
++                    )
++                })?;
++            let encrypted = rsa_encrypt_premaster(
++                rsa_leaf
++                    .as_deref()
++                    .ok_or(Error::General("missing server certificate".to_owned()))?,
++                &premaster,
++            )
++            .map_err(|err| {
++                cx.common
++                    .send_fatal_alert(AlertDescription::InternalError, err)
++            })?;
++            emit_rsa_client_kx(&mut transcript, cx.common, &encrypted);
++            let ems_seed = st.using_ems.then(|| transcript.current_hash());
++            if let Some(ClientAuthDetails::Verify { signer, .. }) = &st.client_auth {
++                emit_certverify(&mut transcript, signer.as_ref(), cx.common)?;
+             }
+-        };
+-        let Some(skxg) = maybe_skxg else {
+-            return Err(cx.common.send_fatal_alert(
+-                AlertDescription::IllegalParameter,
+-                PeerMisbehaved::SelectedUnofferedKxGroup,
+-            ));
+-        };
+-        cx.common.kx_state = KxState::Start(skxg);
+-        let kx = skxg.start()?;
++            ConnectionSecrets::from_premaster(&premaster, ems_seed, st.randoms, suite)
++        } else {
++            let server_kx = st
++                .server_kx
++                .as_ref()
++                .ok_or(Error::General("RSA missing key exchange".to_owned()))?;
++            // 4a.
++            let kx_params = tls12::decode_kx_params::<ServerKeyExchangeParams>(
++                st.suite.kx,
++                cx.common,
++                &server_kx.kx_params,
++            )?;
++            let maybe_skxg = match &kx_params {
++                ServerKeyExchangeParams::Ecdh(ecdh) => st
++                    .config
++                    .find_kx_group(ecdh.curve_params.named_group, ProtocolVersion::TLSv1_2),
++                ServerKeyExchangeParams::Dh(dh) => {
++                    let ffdhe_group = dh.as_ffdhe_group();
++
++                    st.config
++                        .provider
++                        .kx_groups
++                        .iter()
++                        .find(|kxg| kxg.ffdhe_group() == Some(ffdhe_group))
++                        .copied()
++                }
++            };
++            let Some(skxg) = maybe_skxg else {
++                return Err(cx.common.send_fatal_alert(
++                    AlertDescription::IllegalParameter,
++                    PeerMisbehaved::SelectedUnofferedKxGroup,
++                ));
++            };
++            cx.common.kx_state = KxState::Start(skxg);
++            let kx = skxg.start()?;
+ 
+-        // 4b.
+-        let mut transcript = st.transcript;
+-        emit_client_kx(&mut transcript, st.suite.kx, cx.common, kx.pub_key());
+-        // Note: EMS handshake hash only runs up to ClientKeyExchange.
+-        let ems_seed = st
+-            .using_ems
+-            .then(|| transcript.current_hash());
+-
+-        // 4c.
+-        if let Some(ClientAuthDetails::Verify { signer, .. }) = &st.client_auth {
+-            emit_certverify(&mut transcript, signer.as_ref(), cx.common)?;
+-        }
+-
+-        // 4d. Derive secrets.
+-        // An alert at this point will be sent in plaintext.  That must happen
+-        // prior to the CCS, or else the peer will try to decrypt it.
+-        let secrets = ConnectionSecrets::from_key_exchange(
+-            kx,
+-            kx_params.pub_key(),
+-            ems_seed,
+-            st.randoms,
+-            suite,
+-        )
+-        .map_err(|err| {
+-            cx.common
+-                .send_fatal_alert(AlertDescription::IllegalParameter, err)
+-        })?;
+-        cx.common.kx_state.complete();
++            // 4b.
++            emit_client_kx(&mut transcript, st.suite.kx, cx.common, kx.pub_key());
++            // Note: EMS handshake hash only runs up to ClientKeyExchange.
++            let ems_seed = st.using_ems.then(|| transcript.current_hash());
++
++            // 4c.
++            if let Some(ClientAuthDetails::Verify { signer, .. }) = &st.client_auth {
++                emit_certverify(&mut transcript, signer.as_ref(), cx.common)?;
++            }
++
++            // 4d. Derive secrets.
++            // An alert at this point will be sent in plaintext.  That must happen
++            // prior to the CCS, or else the peer will try to decrypt it.
++            let secrets = ConnectionSecrets::from_key_exchange(
++                kx,
++                kx_params.pub_key(),
++                ems_seed,
++                st.randoms,
++                suite,
++            )
++            .map_err(|err| {
++                cx.common
++                    .send_fatal_alert(AlertDescription::IllegalParameter, err)
++            })?;
++            cx.common.kx_state.complete();
++            secrets
++        };
+ 
+         // 4e. CCS. We are definitely going to switch on encryption.
+         emit_ccs(cx.common);
+diff -ruN a/src/crypto/aws_lc_rs/mod.rs b/src/crypto/aws_lc_rs/mod.rs
+--- a/src/crypto/aws_lc_rs/mod.rs	2006-07-24 05:21:28.000000000 +0400
++++ b/src/crypto/aws_lc_rs/mod.rs	2026-12-26 18:57:03.198106000 +0300
+@@ -142,6 +142,9 @@
+     tls12::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+ ];
+ 
++#[cfg(feature = "tls12")]
++pub use self::tls12::{AES128_GCM, AES256_GCM, GcmAlgorithm};
++
+ /// All defined cipher suites supported by aws-lc-rs appear in this module.
+ pub mod cipher_suite {
+     #[cfg(feature = "tls12")]
+diff -ruN a/src/crypto/aws_lc_rs/tls12.rs b/src/crypto/aws_lc_rs/tls12.rs
+--- a/src/crypto/aws_lc_rs/tls12.rs	2006-07-24 05:21:28.000000000 +0400
++++ b/src/crypto/aws_lc_rs/tls12.rs	2026-12-26 18:57:03.281164600 +0300
+@@ -118,10 +118,13 @@
+     SignatureScheme::RSA_PKCS1_SHA256,
+ ];
+ 
+-pub(crate) static AES128_GCM: GcmAlgorithm = GcmAlgorithm(&aead::AES_128_GCM);
+-pub(crate) static AES256_GCM: GcmAlgorithm = GcmAlgorithm(&aead::AES_256_GCM);
++/// AES-128-GCM TLS 1.2 record cipher, exposed for legacy static-RSA suites.
++pub static AES128_GCM: GcmAlgorithm = GcmAlgorithm(&aead::AES_128_GCM);
++/// AES-256-GCM TLS 1.2 record cipher, exposed for legacy static-RSA suites.
++pub static AES256_GCM: GcmAlgorithm = GcmAlgorithm(&aead::AES_256_GCM);
+ 
+-pub(crate) struct GcmAlgorithm(&'static aead::Algorithm);
++/// AES-GCM TLS 1.2 record cipher.
++pub struct GcmAlgorithm(&'static aead::Algorithm);
+ 
+ impl Tls12AeadAlgorithm for GcmAlgorithm {
+     fn decrypter(&self, dec_key: AeadKey, dec_iv: &[u8]) -> Box<dyn MessageDecrypter> {
+diff -ruN a/src/crypto/tls12.rs b/src/crypto/tls12.rs
+--- a/src/crypto/tls12.rs	2006-07-24 05:21:28.000000000 +0400
++++ b/src/crypto/tls12.rs	2026-12-26 18:57:03.473370700 +0300
+@@ -64,6 +64,15 @@
+     /// The caller guarantees that `secret`, `label`, and `seed` are non-empty.
+     fn for_secret(&self, output: &mut [u8], secret: &[u8], label: &[u8], seed: &[u8]);
+ 
++    /// Computes the TLS 1.2 handshake key block for `key expansion`.
++    ///
++    /// The default is the standard PRF; providers with a
++    /// `rustls`-specific key block layout may override this without changing
++    /// [`Prf::for_secret`], which is also used by exported keying material.
++    fn for_key_block(&self, output: &mut [u8], secret: &[u8], seed: &[u8]) {
++        self.for_secret(output, secret, b"key expansion", seed);
++    }
++
+     /// Return `true` if this is backed by a FIPS-approved implementation.
+     fn fips(&self) -> bool {
+         false
+diff -ruN a/src/msgs/handshake.rs b/src/msgs/handshake.rs
+--- a/src/msgs/handshake.rs	2006-07-24 05:21:28.000000000 +0400
++++ b/src/msgs/handshake.rs	2026-12-26 18:57:03.789315700 +0300
+@@ -2156,6 +2156,8 @@
+     DHE,
+     /// Key exchange performed via elliptic curve Diffie-Hellman.
+     ECDHE,
++    /// Static RSA key exchange (TLS 1.2 legacy suites).
++    RSA,
+ }
+ 
+ pub(crate) static ALL_KEY_EXCHANGE_ALGORITHMS: &[KeyExchangeAlgorithm] =
+@@ -2228,6 +2230,7 @@
+         Ok(match algo {
+             ECDHE => Self::Ecdh(ClientEcdhParams::read(r)?),
+             DHE => Self::Dh(ClientDhParams::read(r)?),
++            RSA => return Err(InvalidMessage::MissingKeyExchange),
+         })
+     }
+ }
+@@ -2368,6 +2371,9 @@
+         match kx.group().key_exchange_algorithm() {
+             KeyExchangeAlgorithm::DHE => Self::Dh(ServerDhParams::new(kx)),
+             KeyExchangeAlgorithm::ECDHE => Self::Ecdh(ServerEcdhParams::new(kx)),
++            KeyExchangeAlgorithm::RSA => {
++                unreachable!("RSA key exchange has no group key exchange")
++            }
+         }
+     }
+ 
+@@ -2394,6 +2400,7 @@
+         Ok(match algo {
+             ECDHE => Self::Ecdh(ServerEcdhParams::read(r)?),
+             DHE => Self::Dh(ServerDhParams::read(r)?),
++            RSA => return Err(InvalidMessage::MissingKeyExchange),
+         })
+     }
+ }
+diff -ruN a/src/server/hs.rs b/src/server/hs.rs
+--- a/src/server/hs.rs	2006-07-24 05:21:28.000000000 +0400
++++ b/src/server/hs.rs	2026-12-26 18:57:03.962401500 +0300
+@@ -579,6 +579,7 @@
+                 KeyExchangeAlgorithm::ECDHE => {
+                     ecdhe_possible |= supported.is_some();
+                 }
++                KeyExchangeAlgorithm::RSA => {}
+             }
+ 
+             supported_groups.push(supported);
+diff -ruN a/src/tls12/mod.rs b/src/tls12/mod.rs
+--- a/src/tls12/mod.rs	2006-07-24 05:21:28.000000000 +0400
++++ b/src/tls12/mod.rs	2026-12-26 18:57:04.079405300 +0300
+@@ -137,6 +137,33 @@
+         Ok(ret)
+     }
+ 
++    pub(crate) fn from_premaster(
++        premaster: &[u8; 48],
++        ems_seed: Option<hash::Output>,
++        randoms: ConnectionRandoms,
++        suite: &'static Tls12CipherSuite,
++    ) -> Self {
++        let mut ret = Self {
++            randoms,
++            suite,
++            master_secret: [0u8; 48],
++        };
++        let (label, seed) = match ems_seed {
++            Some(seed) => ("extended master secret", Seed::Ems(seed)),
++            None => (
++                "master secret",
++                Seed::Randoms(join_randoms(&ret.randoms.client, &ret.randoms.server)),
++            ),
++        };
++        ret.suite.prf_provider.for_secret(
++            &mut ret.master_secret,
++            premaster,
++            label.as_bytes(),
++            seed.as_ref(),
++        );
++        ret
++    }
++
+     pub(crate) fn new_resume(
+         randoms: ConnectionRandoms,
+         suite: &'static Tls12CipherSuite,
+@@ -200,12 +227,9 @@
+         // NOTE: opposite order to above for no good reason.
+         // Don't design security protocols on drugs, kids.
+         let randoms = join_randoms(&self.randoms.server, &self.randoms.client);
+-        self.suite.prf_provider.for_secret(
+-            &mut out,
+-            &self.master_secret,
+-            b"key expansion",
+-            &randoms,
+-        );
++        self.suite
++            .prf_provider
++            .for_key_block(&mut out, &self.master_secret, &randoms);
+ 
+         out
+     }

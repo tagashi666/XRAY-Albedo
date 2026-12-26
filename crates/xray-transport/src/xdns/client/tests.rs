@@ -368,6 +368,61 @@ async fn doh_over_http1_posts_dns_messages_and_returns_the_answer() {
 }
 
 #[tokio::test]
+async fn doh_follows_go_http_client_redirects() {
+    let tls = doh_tls(&["http/1.1"]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let requests = std::sync::Arc::clone(&seen);
+    let acceptor = tls.acceptor.clone();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(socket).await.unwrap();
+        let mut query = Vec::new();
+        while let Some((head, body)) = read_http_request(&mut stream).await {
+            requests.lock().unwrap().push(head.clone());
+            if head.starts_with("POST /dns-query HTTP/1.1") {
+                query = body;
+                let redirect =
+                    b"HTTP/1.1 302 Found\r\nLocation: /resolved\r\nContent-Length: 0\r\n\r\n";
+                if stream.write_all(redirect).await.is_err() {
+                    break;
+                }
+            } else if head.starts_with("GET /resolved HTTP/1.1") {
+                let answer = message::txt_answer(&query, &message::frame(&[b"redirected"]));
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
+                    answer.len()
+                );
+                if stream.write_all(response.as_bytes()).await.is_err()
+                    || stream.write_all(&answer).await.is_err()
+                {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    });
+    let url = format!("https://127.0.0.1:{}/dns-query", address.port());
+    let config = config(vec![doh_resolver(url, &tls, &["http/1.1"])], 255);
+    let client = XdnsClient::connect(&config, None).await.unwrap();
+    client.send(b"ping").unwrap();
+    let packet = timeout(WAIT, client.recv()).await.unwrap().unwrap();
+    assert_eq!(packet.data, b"redirected");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen[0].starts_with("POST /dns-query HTTP/1.1\r\n"));
+    assert!(seen[1].starts_with("GET /resolved HTTP/1.1\r\n"));
+    assert!(
+        !seen[1].to_ascii_lowercase().contains("content-type:"),
+        "Go drops body headers when 302 changes the method: {}",
+        seen[1]
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn doh_over_http2_posts_dns_messages_and_returns_the_answer() {
     let tls = doh_tls(&["h2"]);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
