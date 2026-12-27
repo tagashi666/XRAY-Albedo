@@ -813,6 +813,28 @@ public struct XrayClientProfile: Codable, Equatable, Identifiable, Sendable {
         return colonCount > 1 ? "[\(upstream)]" : upstream
     }
 
+    // New imports keep one VLESS user directly in settings. Preserve the
+    // structure of profiles saved by older clients when editing their flow.
+    private static func visitVlessUsers(
+        in settings: inout [String: Any],
+        _ visit: (inout [String: Any]) throws -> Void
+    ) rethrows {
+        if settings["address"] is String {
+            guard settings["id"] is String else { return }
+            try visit(&settings)
+            return
+        }
+        guard var servers = settings["vnext"] as? [[String: Any]] else { return }
+        for index in servers.indices {
+            guard var users = servers[index]["users"] as? [[String: Any]] else { continue }
+            for userIndex in users.indices {
+                try visit(&users[userIndex])
+            }
+            servers[index]["users"] = users
+        }
+        settings["vnext"] = servers
+    }
+
     private static func realityVisionFlowMode(in configJSON: String) -> XrayRealityVisionFlowMode? {
         guard let data = configJSON.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -823,29 +845,17 @@ public struct XrayClientProfile: Codable, Equatable, Identifiable, Sendable {
 
         var selectedMode: XrayRealityVisionFlowMode?
         for outbound in outbounds where isRawRealityVlessOutbound(outbound) {
-            guard let settings = outbound["settings"] as? [String: Any],
-                  let vnext = settings["vnext"] as? [[String: Any]]
-            else {
-                continue
-            }
-
-            for server in vnext {
-                guard let users = server["users"] as? [[String: Any]] else {
-                    continue
+            guard var settings = outbound["settings"] as? [String: Any] else { continue }
+            var invalid = false
+            visitVlessUsers(in: &settings) { user in
+                guard let mode = XrayRealityVisionFlowMode(flowValue: user["flow"] as? String),
+                      selectedMode == nil || selectedMode == mode else {
+                    invalid = true
+                    return
                 }
-
-                for user in users {
-                    guard let mode = XrayRealityVisionFlowMode(
-                        flowValue: user["flow"] as? String
-                    ) else {
-                        return nil
-                    }
-                    if let selectedMode, selectedMode != mode {
-                        return nil
-                    }
-                    selectedMode = mode
-                }
+                selectedMode = mode
             }
+            if invalid { return nil }
         }
 
         return selectedMode
@@ -905,26 +915,17 @@ public struct XrayClientProfile: Codable, Equatable, Identifiable, Sendable {
         var didChange = false
         for outboundIndex in outbounds.indices {
             guard isRawRealityVlessOutbound(outbounds[outboundIndex]),
-                  var settings = outbounds[outboundIndex]["settings"] as? [String: Any],
-                  var vnext = settings["vnext"] as? [[String: Any]]
+                  var settings = outbounds[outboundIndex]["settings"] as? [String: Any]
             else {
                 continue
             }
 
-            for serverIndex in vnext.indices {
-                guard var users = vnext[serverIndex]["users"] as? [[String: Any]] else {
-                    continue
-                }
-
-                for userIndex in users.indices where (users[userIndex]["flow"] as? String)?.isEmpty ?? true {
-                    users[userIndex]["flow"] = Self.defaultRealityVisionFlow
+            visitVlessUsers(in: &settings) { user in
+                if (user["flow"] as? String)?.isEmpty ?? true {
+                    user["flow"] = Self.defaultRealityVisionFlow
                     didChange = true
                 }
-
-                vnext[serverIndex]["users"] = users
             }
-
-            settings["vnext"] = vnext
             outbounds[outboundIndex]["settings"] = settings
         }
 
@@ -958,44 +959,25 @@ public struct XrayClientProfile: Codable, Equatable, Identifiable, Sendable {
         var didChange = false
         for outboundIndex in outbounds.indices {
             guard isRawRealityVlessOutbound(outbounds[outboundIndex]),
-                  var settings = outbounds[outboundIndex]["settings"] as? [String: Any],
-                  var vnext = settings["vnext"] as? [[String: Any]]
+                  var settings = outbounds[outboundIndex]["settings"] as? [String: Any]
             else {
                 continue
             }
 
-            var didChangeOutbound = false
-            for serverIndex in vnext.indices {
-                guard var users = vnext[serverIndex]["users"] as? [[String: Any]] else {
-                    continue
+            try visitVlessUsers(in: &settings) { user in
+                didFindRealityVlessUser = true
+                let rawFlow = user["flow"]
+                let flowValue = rawFlow as? String
+                if let rawFlow, flowValue == nil {
+                    throw XrayRealityVisionFlowError.unsupportedFlow(String(describing: rawFlow))
                 }
-
-                for userIndex in users.indices {
-                    didFindRealityVlessUser = true
-                    let rawFlow = users[userIndex]["flow"]
-                    let flowValue = rawFlow as? String
-                    if let rawFlow, flowValue == nil {
-                        throw XrayRealityVisionFlowError.unsupportedFlow(String(describing: rawFlow))
-                    }
-                    guard XrayRealityVisionFlowMode(flowValue: flowValue) != nil else {
-                        throw XrayRealityVisionFlowError.unsupportedFlow(flowValue ?? "")
-                    }
-                    guard flowValue != mode.rawValue else {
-                        continue
-                    }
-
-                    users[userIndex]["flow"] = mode.rawValue
-                    didChange = true
-                    didChangeOutbound = true
+                guard XrayRealityVisionFlowMode(flowValue: flowValue) != nil else {
+                    throw XrayRealityVisionFlowError.unsupportedFlow(flowValue ?? "")
                 }
-
-                vnext[serverIndex]["users"] = users
+                guard flowValue != mode.rawValue else { return }
+                user["flow"] = mode.rawValue
+                didChange = true
             }
-
-            guard didChangeOutbound else {
-                continue
-            }
-            settings["vnext"] = vnext
             outbounds[outboundIndex]["settings"] = settings
         }
 

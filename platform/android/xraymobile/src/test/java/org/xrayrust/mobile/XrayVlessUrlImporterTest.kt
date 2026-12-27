@@ -45,13 +45,14 @@ class XrayVlessUrlImporterTest {
         val outbounds = root.getJSONArray("outbounds")
         assertEquals(2, outbounds.length())
         val proxy = outbounds.getJSONObject(0)
-        val server = proxy.getJSONObject("settings").getJSONArray("vnext").getJSONObject(0)
-        assertEquals("203.0.113.10", server.getString("address"))
-        assertEquals(32134, server.getInt("port"))
-        val user = server.getJSONArray("users").getJSONObject(0)
-        assertEquals(TEST_USER_ID, user.getString("id"))
-        assertEquals("none", user.getString("encryption"))
-        assertEquals("xtls-rprx-vision", user.getString("flow"))
+        val settings = proxy.getJSONObject("settings")
+        assertFalse(settings.has("vnext"))
+        assertFalse(settings.has("users"))
+        assertEquals("203.0.113.10", settings.getString("address"))
+        assertEquals(32134, settings.getInt("port"))
+        assertEquals(TEST_USER_ID, settings.getString("id"))
+        assertEquals("none", settings.getString("encryption"))
+        assertEquals("xtls-rprx-vision", settings.getString("flow"))
 
         val stream = proxy.getJSONObject("streamSettings")
         assertEquals("tcp", stream.getString("network"))
@@ -93,7 +94,7 @@ class XrayVlessUrlImporterTest {
         assertEquals("packet-up", xhttp.getString("mode"))
         assertFalse(xhttp.getJSONObject("extra").getBoolean("noGRPCHeader"))
         assertEquals(16, xhttp.getJSONObject("extra").getJSONObject("xmux").getInt("maxConnections"))
-        assertFalse(firstUser(profile).has("flow"))
+        assertFalse(vlessSettings(profile).has("flow"))
     }
 
     @Test
@@ -128,7 +129,7 @@ class XrayVlessUrlImporterTest {
         assertEquals("hellochrome_120", tls.getString("fingerprint"))
         assertEquals(listOf("h2", "http/1.1"), tls.getJSONArray("alpn").strings())
         assertTrue(tls.getBoolean("allowInsecure"))
-        assertNull(firstUser(profile).opt("flow"))
+        assertNull(vlessSettings(profile).opt("flow"))
     }
 
     @Test
@@ -149,7 +150,7 @@ class XrayVlessUrlImporterTest {
         assertEquals("/crawl", reality.getString("spiderX"))
         assertEquals("post-quantum-key", reality.getString("mldsa65Verify"))
         assertFalse(stream.has("tlsSettings"))
-        assertFalse(firstUser(profile).has("flow"))
+        assertFalse(vlessSettings(profile).has("flow"))
     }
 
     @Test
@@ -162,7 +163,7 @@ class XrayVlessUrlImporterTest {
 
         assertEquals("example-reality", profile.name)
         assertEquals("tcp", proxy(profile).getJSONObject("streamSettings").getString("network"))
-        assertEquals("xtls-rprx-vision-udp443", firstUser(profile).getString("flow"))
+        assertEquals("xtls-rprx-vision-udp443", vlessSettings(profile).getString("flow"))
     }
 
     @Test
@@ -175,11 +176,7 @@ class XrayVlessUrlImporterTest {
         assertEquals("2001:db8::10", profile.serverAddress)
         assertEquals(
             "2001:db8::10",
-            proxy(profile)
-                .getJSONObject("settings")
-                .getJSONArray("vnext")
-                .getJSONObject(0)
-                .getString("address"),
+            vlessSettings(profile).getString("address"),
         )
     }
 
@@ -236,7 +233,7 @@ class XrayVlessUrlImporterTest {
         assertEquals(listOf("h2", "http/1.1"), tls.getJSONArray("alpn").strings())
         assertFalse(tls.getBoolean("allowInsecure"))
         assertFalse(stream.has("realitySettings"))
-        assertEquals("xtls-rprx-vision", firstUser(vision).getString("flow"))
+        assertEquals("xtls-rprx-vision", vlessSettings(vision).getString("flow"))
 
         val plain = XrayVlessUrlImporter.profile(
             "vless://$TEST_USER_ID@origin.example:443?type=raw&security=tls",
@@ -245,7 +242,7 @@ class XrayVlessUrlImporterTest {
         assertEquals("tcp", plainStream.getString("network"))
         assertEquals("origin.example", plainStream.getJSONObject("tlsSettings").getString("serverName"))
         assertEquals("chrome", plainStream.getJSONObject("tlsSettings").getString("fingerprint"))
-        assertFalse(firstUser(plain).has("flow"))
+        assertFalse(vlessSettings(plain).has("flow"))
     }
 
     @Test
@@ -269,7 +266,7 @@ class XrayVlessUrlImporterTest {
             assertEquals(type, listOf("http/1.1"), stream.getJSONObject("tlsSettings").getJSONArray("alpn").strings())
             assertEquals(type, "cdn.example", settings.getString("host"))
             assertEquals(type, "/ws?ed=2048", settings.getString("path"))
-            assertFalse(type, firstUser(profile).has("flow"))
+            assertFalse(type, vlessSettings(profile).has("flow"))
         }
 
         val bare = proxy(
@@ -575,12 +572,7 @@ class XrayVlessUrlImporterTest {
         .getJSONArray("outbounds")
         .getJSONObject(0)
 
-    private fun firstUser(profile: XrayImportedProfile): JSONObject = proxy(profile)
-        .getJSONObject("settings")
-        .getJSONArray("vnext")
-        .getJSONObject(0)
-        .getJSONArray("users")
-        .getJSONObject(0)
+    private fun vlessSettings(profile: XrayImportedProfile): JSONObject = proxy(profile).getJSONObject("settings")
 
     private fun org.json.JSONArray.strings(): List<String> =
         List(length()) { index -> getString(index) }

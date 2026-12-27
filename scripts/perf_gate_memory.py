@@ -333,9 +333,9 @@ def idle_config():
             {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}]}}
 
 
-def idle(binary, work, env=None):
+def idle(binary, work, env=None, *, config=None):
     """M-idle: the typical client, 5 s after the path first carried a byte."""
-    with Stand(binary, work, config=idle_config(), env=env) as stand:
+    with Stand(binary, work, config=idle_config() if config is None else config, env=env) as stand:
         time.sleep(IDLE_SECONDS)
         stand.alive()
         return {"footprint_kib": footprint_kib(stand.pid), "live_heap_kib": live_heap_kib(stand.pid)}

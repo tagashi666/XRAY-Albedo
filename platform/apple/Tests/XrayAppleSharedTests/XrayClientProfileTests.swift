@@ -245,6 +245,32 @@ final class XrayClientProfileTests: XCTestCase {
         XCTAssertEqual(profile.realityVisionFlowMode, .blockUDP443)
     }
 
+    func testLegacyRealityVisionFlowStillUpdatesSavedUsers() throws {
+        var profile = try XrayVlessURLImporter.profile(from: Self.sampleVlessURL)
+        profile.configJSON = """
+        {"outbounds":[{"protocol":"vless","streamSettings":{"security":"reality","network":"tcp"},
+          "settings":{"vnext":[{"address":"example.org","port":443,"users":[
+            {"id":"11111111-1111-4111-8111-111111111111","encryption":"none"}
+          ]}]}}]}
+        """
+        let migrated = profile.addingDefaultRealityVisionFlowIfMissing()
+        XCTAssertEqual(migrated.realityVisionFlowMode, .blockUDP443)
+        let updated = try migrated.updatingRealityVisionFlowMode(.allowUDP443)
+        XCTAssertEqual(updated.realityVisionFlowMode, .allowUDP443)
+        XCTAssertTrue(updated.configJSON.contains(#""vnext""#))
+    }
+
+    func testFlatRealityVisionFlowRejectsInvalidUpdates() throws {
+        var profile = try XrayVlessURLImporter.profile(from: Self.sampleVlessURL)
+        profile.configJSON = profile.configJSON.replacingOccurrences(
+            of: "xtls-rprx-vision", with: "unsupported-flow"
+        )
+        XCTAssertNil(profile.realityVisionFlowMode)
+        XCTAssertThrowsError(try profile.updatingRealityVisionFlowMode(.allowUDP443)) { error in
+            XCTAssertEqual(error as? XrayRealityVisionFlowError, .unsupportedFlow("unsupported-flow"))
+        }
+    }
+
     func testUpdatingRealityVisionFlowModeAllowsUDP443() throws {
         let profile = try XrayVlessURLImporter.profile(
             from: Self.sampleVlessURL,
@@ -814,14 +840,14 @@ final class XrayClientProfileTests: XCTestCase {
         XCTAssertFalse(profile.configJSON.contains("captive.apple.com"))
 
         let settings = try XCTUnwrap(outbounds[0]["settings"] as? [String: Any])
-        let vnext = try XCTUnwrap(settings["vnext"] as? [[String: Any]])
-        XCTAssertEqual(vnext.first?["address"] as? String, "203.0.113.10")
-        XCTAssertEqual(vnext.first?["port"] as? Int, 32134)
+        XCTAssertNil(settings["vnext"])
+        XCTAssertNotNil(settings["id"] as? String)
+        XCTAssertEqual(settings["address"] as? String, "203.0.113.10")
+        XCTAssertEqual(settings["port"] as? Int, 32134)
 
-        let users = try XCTUnwrap(vnext.first?["users"] as? [[String: Any]])
-        XCTAssertEqual(users.first?["id"] as? String, "11111111-1111-4111-8111-111111111111")
-        XCTAssertEqual(users.first?["encryption"] as? String, "none")
-        XCTAssertEqual(users.first?["flow"] as? String, "xtls-rprx-vision")
+        XCTAssertEqual(settings["id"] as? String, "11111111-1111-4111-8111-111111111111")
+        XCTAssertEqual(settings["encryption"] as? String, "none")
+        XCTAssertEqual(settings["flow"] as? String, "xtls-rprx-vision")
 
         let stream = try XCTUnwrap(outbounds[0]["streamSettings"] as? [String: Any])
         XCTAssertEqual(stream["network"] as? String, "tcp")
@@ -886,9 +912,9 @@ final class XrayClientProfileTests: XCTestCase {
         XCTAssertEqual(xmux["maxConnections"] as? Int, 16)
 
         let settings = try XCTUnwrap(outbounds[0]["settings"] as? [String: Any])
-        let vnext = try XCTUnwrap(settings["vnext"] as? [[String: Any]])
-        let users = try XCTUnwrap(vnext[0]["users"] as? [[String: Any]])
-        XCTAssertNil(users[0]["flow"])
+        XCTAssertNil(settings["vnext"])
+        XCTAssertNotNil(settings["id"] as? String)
+        XCTAssertNil(settings["flow"])
     }
 
     func testVlessURLImporterAcceptsSingleEncodedXHTTPExtra() throws {
@@ -968,9 +994,9 @@ final class XrayClientProfileTests: XCTestCase {
         XCTAssertEqual(xmux["maxConnections"] as? Int, 4)
 
         let settings = try XCTUnwrap(outbounds[0]["settings"] as? [String: Any])
-        let vnext = try XCTUnwrap(settings["vnext"] as? [[String: Any]])
-        let users = try XCTUnwrap(vnext[0]["users"] as? [[String: Any]])
-        XCTAssertNil(users[0]["flow"])
+        XCTAssertNil(settings["vnext"])
+        XCTAssertNotNil(settings["id"] as? String)
+        XCTAssertNil(settings["flow"])
     }
 
     func testVlessURLImporterCanonicalizesSplitHTTPTLSAndMaterializesDefaults() throws {
@@ -1054,9 +1080,9 @@ final class XrayClientProfileTests: XCTestCase {
         XCTAssertEqual(decodedExtra["xPaddingBytes"] as? String, "100-200")
 
         let settings = try XCTUnwrap(outbounds[0]["settings"] as? [String: Any])
-        let vnext = try XCTUnwrap(settings["vnext"] as? [[String: Any]])
-        let users = try XCTUnwrap(vnext[0]["users"] as? [[String: Any]])
-        XCTAssertNil(users[0]["flow"])
+        XCTAssertNil(settings["vnext"])
+        XCTAssertNotNil(settings["id"] as? String)
+        XCTAssertNil(settings["flow"])
         XCTAssertNil(reality["alpn"])
     }
 
@@ -1494,9 +1520,9 @@ final class XrayClientProfileTests: XCTestCase {
         )
         let outbounds = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
         let settings = try XCTUnwrap(outbounds[0]["settings"] as? [String: Any])
-        let vnext = try XCTUnwrap(settings["vnext"] as? [[String: Any]])
-        let users = try XCTUnwrap(vnext.first?["users"] as? [[String: Any]])
-        XCTAssertEqual(users.first?["flow"] as? String, "xtls-rprx-vision-udp443")
+        XCTAssertNil(settings["vnext"])
+        XCTAssertNotNil(settings["id"] as? String)
+        XCTAssertEqual(settings["flow"] as? String, "xtls-rprx-vision-udp443")
     }
 
     func testVlessURLImporterPreservesMissingRealityFlow() throws {
@@ -1515,9 +1541,9 @@ final class XrayClientProfileTests: XCTestCase {
         )
         let outbounds = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
         let settings = try XCTUnwrap(outbounds[0]["settings"] as? [String: Any])
-        let vnext = try XCTUnwrap(settings["vnext"] as? [[String: Any]])
-        let users = try XCTUnwrap(vnext.first?["users"] as? [[String: Any]])
-        XCTAssertNil(users.first?["flow"])
+        XCTAssertNil(settings["vnext"])
+        XCTAssertNotNil(settings["id"] as? String)
+        XCTAssertNil(settings["flow"])
     }
 
     func testImportedConfigEnablesSniffingAndPinsDnsToIPv4() throws {
@@ -1658,9 +1684,9 @@ final class XrayClientProfileTests: XCTestCase {
         )
         let outbounds = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
         let settings = try XCTUnwrap(outbounds[0]["settings"] as? [String: Any])
-        let vnext = try XCTUnwrap(settings["vnext"] as? [[String: Any]])
-        let users = try XCTUnwrap(vnext.first?["users"] as? [[String: Any]])
-        return users.first?["flow"] as? String
+        XCTAssertNil(settings["vnext"])
+        XCTAssertNotNil(settings["id"] as? String)
+        return settings["flow"] as? String
     }
 
     private static func firstRealityFingerprint(in configJSON: String) throws -> String? {
@@ -1680,11 +1706,7 @@ final class XrayClientProfileTests: XCTestCase {
         var mutableRoot = root
         var outbounds = try XCTUnwrap(mutableRoot["outbounds"] as? [[String: Any]])
         var settings = try XCTUnwrap(outbounds[0]["settings"] as? [String: Any])
-        var vnext = try XCTUnwrap(settings["vnext"] as? [[String: Any]])
-        var users = try XCTUnwrap(vnext[0]["users"] as? [[String: Any]])
-        users[0].removeValue(forKey: "flow")
-        vnext[0]["users"] = users
-        settings["vnext"] = vnext
+        settings.removeValue(forKey: "flow")
         outbounds[0]["settings"] = settings
         mutableRoot["outbounds"] = outbounds
 
@@ -1850,7 +1872,8 @@ final class XrayClientProfileTests: XCTestCase {
 
     private static func importedUser(_ profile: XrayClientProfile) throws -> [String: Any] {
         let settings = try XCTUnwrap(importedOutbound(profile)["settings"] as? [String: Any])
-        let server = try XCTUnwrap((settings["vnext"] as? [[String: Any]])?.first)
-        return try XCTUnwrap((server["users"] as? [[String: Any]])?.first)
+        XCTAssertNil(settings["vnext"])
+        XCTAssertNotNil(settings["id"] as? String)
+        return settings
     }
 }

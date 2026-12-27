@@ -17,6 +17,8 @@ then the entries below: `python3 scripts/changelog.py unreleased`.
 
 ## 0.13.0 - 2026-12-27
 
+- Android and Apple VLESS link import now writes flat outbound settings.
+  Reimport links for profiles saved with the older `settings.vnext` shape.
 - Added loopback gRPC handler and routing management, account updates for
   SOCKS and HTTP, and live selector overrides. Added tests for occupied ports,
   rejected changes, concurrent updates, revocation and tunnel continuity.

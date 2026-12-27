@@ -2314,10 +2314,15 @@ open class XrayPacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         let settings = outbound["settings"] as? [String: Any]
-        let vnext = settings?["vnext"] as? [[String: Any]]
-        let firstServer = vnext?.first
-        let users = firstServer?["users"] as? [[String: Any]]
-        let flow = users?.first?["flow"] as? String ?? "none"
+        let user: [String: Any]?
+        if settings?["address"] is String {
+            user = settings
+        } else {
+            let servers = settings?["vnext"] as? [[String: Any]]
+            let users = servers?.first?["users"] as? [[String: Any]]
+            user = users?.first
+        }
+        let flow = user?["flow"] as? String ?? "none"
         let streamSettings = outbound["streamSettings"] as? [String: Any]
         let network = streamSettings?["network"] as? String ?? "unknown"
         let security = streamSettings?["security"] as? String ?? "unknown"

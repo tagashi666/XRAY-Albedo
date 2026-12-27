@@ -736,11 +736,7 @@ final class XrayClientViewModelTests: XCTestCase {
         var root = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         var outbounds = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
         var settings = try XCTUnwrap(outbounds[0]["settings"] as? [String: Any])
-        var vnext = try XCTUnwrap(settings["vnext"] as? [[String: Any]])
-        var users = try XCTUnwrap(vnext[0]["users"] as? [[String: Any]])
-        users[0].removeValue(forKey: "flow")
-        vnext[0]["users"] = users
-        settings["vnext"] = vnext
+        settings.removeValue(forKey: "flow")
         outbounds[0]["settings"] = settings
         root["outbounds"] = outbounds
 
@@ -757,9 +753,8 @@ final class XrayClientViewModelTests: XCTestCase {
         )
         let outbounds = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
         let settings = try XCTUnwrap(outbounds[0]["settings"] as? [String: Any])
-        let vnext = try XCTUnwrap(settings["vnext"] as? [[String: Any]])
-        let users = try XCTUnwrap(vnext.first?["users"] as? [[String: Any]])
-        return users.first?["flow"] as? String
+        XCTAssertNil(settings["vnext"])
+        return settings["flow"] as? String
     }
 
     private static func firstRealityFingerprint(in configJSON: String) throws -> String? {

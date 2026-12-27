@@ -13,6 +13,9 @@ Packaging is local. Tagging and publication are separate steps.
 - Statistics, log rotation and health reporting work over loopback gRPC
   alongside the Unix control socket. Management requires a trusted local
   machine. See [configuration and access](albedo-management.md).
+- Android and Apple now import VLESS links with the address, port and user
+  fields directly in `settings`. If a saved profile contains `settings.vnext`,
+  reimport its link before connecting. Existing profiles are not rewritten.
 - Merged config dumps, JSON and binary conversion, XDrive, mKCP, FinalMask
   and DNS settings use the pinned schemas. [Configuration tooling](config-tooling.md)
   lists exceptions, including live Lua dispatch and separate upstream caches.

@@ -2077,6 +2077,20 @@ final class XrayPacketTunnelProviderTests: XCTestCase {
         XCTAssertEqual(resolved?.dnsConfiguration, .custom(["198.51.100.53"]))
     }
 
+    func testConfigSummaryReadsFlatVlessFlowWithoutCredentials() {
+        let summary = XrayPacketTunnelProvider.configSummary(
+            """
+            {"outbounds":[{"protocol":"vless","settings":{
+              "address":"203.0.113.10","port":443,"id":"secret-id","encryption":"secret-encryption",
+              "flow":"xtls-rprx-vision-udp443"
+            }}]}
+            """
+        )
+        XCTAssertTrue(summary.contains("flow=xtls-rprx-vision-udp443"))
+        XCTAssertFalse(summary.contains("secret"))
+        XCTAssertFalse(summary.contains("203.0.113.10"))
+    }
+
     func testConfigSummaryIncludesRoutingSurfaceWithoutSecrets() {
         let summary = XrayPacketTunnelProvider.configSummary(
             """

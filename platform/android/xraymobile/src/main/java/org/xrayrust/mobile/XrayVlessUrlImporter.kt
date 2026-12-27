@@ -582,22 +582,24 @@ object XrayVlessUrlImporter {
         val profileName: String,
     ) {
         fun mobileConfigJson(): String {
-            val user = JSONObject()
+            val settings = JSONObject()
+                .put("address", host)
+                .put("port", port)
                 .put("id", userId)
                 .put("encryption", encryption)
             val streamSettings = when (val selected = transport) {
                 is Transport.Raw -> {
-                    selected.flow?.let { user.put("flow", it) }
+                    selected.flow?.let { settings.put("flow", it) }
                     selected.security.toJson().put("network", "tcp")
                 }
 
                 is Transport.Xhttp -> {
-                    selected.flow?.let { user.put("flow", it) }
+                    selected.flow?.let { settings.put("flow", it) }
                     selected.parameters.toStreamSettingsJson()
                 }
 
                 is Transport.Framed -> {
-                    selected.flow?.let { user.put("flow", it) }
+                    selected.flow?.let { settings.put("flow", it) }
                     selected.toStreamSettingsJson()
                 }
             }
@@ -624,18 +626,7 @@ object XrayVlessUrlImporter {
             val proxy = JSONObject()
                 .put("tag", "proxy")
                 .put("protocol", "vless")
-                .put(
-                    "settings",
-                    JSONObject().put(
-                        "vnext",
-                        JSONArray().put(
-                            JSONObject()
-                                .put("address", host)
-                                .put("port", port)
-                                .put("users", JSONArray().put(user)),
-                        ),
-                    ),
-                )
+                .put("settings", settings)
                 .put("streamSettings", streamSettings)
             val direct = JSONObject()
                 .put("tag", "direct")

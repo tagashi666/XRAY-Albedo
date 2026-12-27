@@ -318,8 +318,8 @@ pub(crate) async fn detect_protocol(
 
 /// Logs in over `inner`, a carrier whose remote end is `remote`, as one of
 /// the profiles chosen at random, and returns the carrier for the proxied
-/// bytes. With no configured protocol version this uses the newest row; the
-/// dialer calls [`connect_with_protocol`] with a probed version instead.
+/// bytes. If no version is configured, this function uses the newest
+/// supported protocol version. The dialer can use a probed version.
 pub async fn connect(
     inner: BoxedTransportStream,
     config: &XmcConfig,

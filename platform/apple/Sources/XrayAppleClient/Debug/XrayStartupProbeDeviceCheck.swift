@@ -65,10 +65,17 @@ final class XrayStartupProbeDeviceCheck {
                       let outbounds = root["outbounds"] as? [[String: Any]], outbounds.count == 1,
                       let outbound = outbounds.first, outbound["protocol"] as? String == "vless",
                       let stream = outbound["streamSettings"] as? [String: Any], stream["security"] as? String == "reality",
-                      let settings = outbound["settings"] as? [String: Any],
-                      let servers = settings["vnext"] as? [[String: Any]], let server = servers.first,
-                      let users = server["users"] as? [[String: Any]],
-                      users.first?["flow"] as? String == "xtls-rprx-vision" else { throw Failure.fixture }
+                      let settings = outbound["settings"] as? [String: Any] else { throw Failure.fixture }
+                let user: [String: Any]
+                if settings["address"] is String {
+                    user = settings
+                } else {
+                    guard let servers = settings["vnext"] as? [[String: Any]],
+                          let users = servers.first?["users"] as? [[String: Any]],
+                          let first = users.first else { throw Failure.fixture }
+                    user = first
+                }
+                guard user["flow"] as? String == "xtls-rprx-vision" else { throw Failure.fixture }
                 emit(["event": "transport", "protocol": "vless", "security": "reality", "flow": "xtls-rprx-vision"])
             } else {
                 emit(["event": "transport", "protocol": "freedom"])

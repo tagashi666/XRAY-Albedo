@@ -398,19 +398,21 @@ private struct VlessEndpoint {
     }
 
     func mobileConfigJSON() throws -> String {
-        var user: [String: Any] = [
+        var settings: [String: Any] = [
+            "address": host,
+            "port": port,
             "id": userID,
             "encryption": encryption,
         ]
         var streamSettings: [String: Any]
         switch transport {
         case let .raw(security, flow):
-            if let flow { user["flow"] = flow }
+            if let flow { settings["flow"] = flow }
             var raw = Self.securitySettings(security)
             raw["network"] = Self.canonicalNetwork
             streamSettings = raw
         case let .xhttp(xhttp, flow):
-            if let flow { user["flow"] = flow }
+            if let flow { settings["flow"] = flow }
             var xhttpSettings: [String: Any] = [
                 "host": xhttp.host,
                 "path": xhttp.path,
@@ -426,7 +428,7 @@ private struct VlessEndpoint {
             xhttpStreamSettings.merge(Self.securitySettings(xhttp.security)) { _, new in new }
             streamSettings = xhttpStreamSettings
         case let .framed(framed, flow):
-            if let flow { user["flow"] = flow }
+            if let flow { settings["flow"] = flow }
             var framedStreamSettings = Self.securitySettings(framed.security)
             framedStreamSettings["network"] = framed.carrier.network
             if !framed.settings.isEmpty {
@@ -467,15 +469,7 @@ private struct VlessEndpoint {
                 [
                     "tag": "proxy",
                     "protocol": "vless",
-                    "settings": [
-                        "vnext": [
-                            [
-                                "address": host,
-                                "port": port,
-                                "users": [user],
-                            ],
-                        ],
-                    ],
+                    "settings": settings,
                     "streamSettings": streamSettings,
                 ],
                 [

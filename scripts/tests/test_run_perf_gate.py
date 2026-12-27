@@ -76,6 +76,32 @@ class Order(unittest.TestCase):
                 self.assertEqual(sorted(RUN.order_for(engines, index, round_)), sorted(engines))
 
 
+class EngineConfig(unittest.TestCase):
+    def test_vless_fixture_uses_the_same_address_and_user_across_versions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            _, configs = RUN.write_server(Path(temp))
+        for name in ("vless-reality", "xhttp-h1", "xhttp-h2", "xhttp-h3", *RUN.EXTRA, *RUN.MEMORY_EXTRA, "idle"):
+            with self.subTest(name=name):
+                config = RUN.memory.idle_config() if name == "idle" else configs[name]
+                original = json.loads(json.dumps(config))
+                server, = original["outbounds"][0]["settings"]["vnext"]
+                user, = server["users"]
+                for engine in RUN.ENGINES:
+                    actual = RUN.engine_config(config, engine)
+                    expected = json.loads(json.dumps(original))
+                    if engine in ("cand", "copy"):
+                        expected["outbounds"][0]["settings"] = {
+                            "address": server["address"], "port": server["port"], **user}
+                    self.assertEqual(actual, expected)
+                self.assertEqual(config, original)
+
+    def test_more_than_one_user_is_not_silently_discarded(self):
+        config = RUN.memory.idle_config()
+        config["outbounds"][0]["settings"]["vnext"][0]["users"].append({"id": "second"})
+        with self.assertRaises(ValueError):
+            RUN.engine_config(config, "cand")
+
+
 class MemoryCases(unittest.TestCase):
     def test_cases_cover_every_m_row(self):
         cases = RUN.m_cases(ROWS, 1000, False)

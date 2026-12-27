@@ -210,10 +210,16 @@ async fn xdns_carries_xhttp_h3() {
         }),
         XhttpMode::StreamOne,
     );
+    // The pinned server discards a packet if it cannot fit in one answer.
+    // An A answer carries at most 764 bytes, below QUIC's 1200-byte minimum
+    // Initial datagram. Exercise A with mKCP above and keep the three record
+    // types that can return a whole QUIC datagram here.
+    let mut mask = xdns(&[xray.addr.to_string()], json!({}));
+    mask["settings"]["domains"][0]["types"] = json!([5, 16, 28]);
     let raw = json!({"outbounds":[{"protocol":"freedom","streamSettings":{
         "network":"xhttp","security":"tls",
         "tlsSettings":{"serverName":"example.com","alpn":["h3"]},
-        "finalmask":{"udp":[xdns(&[xray.addr.to_string()], json!({}))]}}}]});
+        "finalmask":{"udp":[mask]}}}]});
     config.outbounds[0].stream.udp_xdns = parse_xray_json_legacy(&raw.to_string())
         .unwrap()
         .config
@@ -221,12 +227,8 @@ async fn xdns_carries_xhttp_h3() {
         .stream
         .udp_xdns
         .clone();
-    // Xray-core's server drops a downlink packet that does not fit the answer
-    // to the query it meets, and an A answer holds at most 764 bytes, short
-    // of a full QUIC packet. QUIC resends it through the polls, whose delay
-    // doubles from half a second, so the echo can stall for over a second
-    // once the upload is handed over. The one-second half-close timers, as
-    // in Xray-core, then close the flow mid-echo: about one run in ten.
+    // After upload, only polls carry the echo. Their delay doubles from
+    // half a second and can exceed the default one-second half-close timer.
     config.policy.levels.insert(
         0,
         xray_config::PolicyLevelConfig {

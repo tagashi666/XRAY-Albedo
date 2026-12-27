@@ -249,15 +249,34 @@ def m_cases(rows, held_flows, smoke):
     return cases
 
 
+def engine_config(config, engine):
+    """Keep the original fixture for older clients, including the v0.9 anchor
+    which requires vnext. Only the candidate and its A/A copy require flat VLESS."""
+    client = comparison.role_config(config, engine)
+    if engine in ("cand", "copy"):
+        for outbound in client["outbounds"]:
+            settings = outbound.get("settings", {})
+            if outbound["protocol"] != "vless" or "vnext" not in settings:
+                continue
+            # Refuse ambiguous fixtures instead of silently choosing a peer.
+            server, = settings["vnext"]
+            user, = server["users"]
+            if set(settings) != {"vnext"} or set(server) != {"address", "port", "users"} or (
+                    {"address", "port"} & user.keys()):
+                raise ValueError("unexpected nested VLESS settings in performance fixture")
+            outbound["settings"] = {"address": server["address"], "port": server["port"], **user}
+    return client
+
+
 def m_run(case, binary, work, configs, address, engine):
     """One memory scenario on one engine: {row id: value}. The engine runs
     its own outbounds where a profile has them (WireGuard's key per engine),
     as in the T runs."""
     outbounds = None
     if case.get("protocol") not in (None, "freedom"):
-        outbounds = comparison.role_config(configs[case["protocol"]], engine)["outbounds"]
+        outbounds = engine_config(configs[case["protocol"]], engine)["outbounds"]
     if case["scenario"] == "idle":
-        result = memory.idle(binary, work, env=case["env"])
+        result = memory.idle(binary, work, env=case["env"], config=engine_config(memory.idle_config(), engine))
         values = {case["rows"][0]: result["footprint_kib"]}
     elif case["scenario"] == "held":
         result = memory.held(binary, work, outbounds, case["counts"], address, env=case["env"])
@@ -533,7 +552,7 @@ def main():
                                                         "payload_size")}
                         request.update(binary=str(paths[engine]), output=str(out / name), warmup=True,
                                        counters=True, client_preface=case["traffic"] not in ("tcp-latency", "udp"),
-                                       config=comparison.role_config(configs[case["protocol"]], engine))
+                                       config=engine_config(configs[case["protocol"]], engine))
                         bench.save(out / (name + ".json"), request)
                         run = comparison.measured_execute([str(harness), "protocol-run", str(out / (name + ".json"))],
                                                           out / (name + ".log"))
