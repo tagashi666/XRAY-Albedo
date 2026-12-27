@@ -779,6 +779,36 @@ jobs:
             --profile minimal \
             --component rust-src
 
+      - name: Install Apple binding tools and check SDK headers
+        run: |
+          # aws-lc-sys provides macOS bindings, but generates iOS and tvOS
+          # bindings with the external CLI, including on simulator targets.
+          rustup component add --toolchain 1.96.0 rustfmt
+          rustup component add --toolchain nightly-2026-05-22 rustfmt
+          cargo install bindgen-cli --version '=0.72.1' --locked
+          clang_path="$(xcrun --find clang)"
+          export CLANG_PATH="$clang_path"
+          export LIBCLANG_PATH="$(dirname "$clang_path")/../lib"
+          test -f "$LIBCLANG_PATH/libclang.dylib"
+          echo "CLANG_PATH=$CLANG_PATH" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=$LIBCLANG_PATH" >> "$GITHUB_ENV"
+          printf '%s\n' '#include <TargetConditionals.h>' '#include <stdint.h>' \
+            'typedef uintptr_t apple_word;' > "$RUNNER_TEMP/apple.h"
+          check_bindings() {
+            local target="$1" sdk="$2" triple="$3" sysroot args
+            sysroot="$(xcrun --sdk "$sdk" --show-sdk-path)"
+            args="BINDGEN_EXTRA_CLANG_ARGS_${target//-/_}=--target=$triple -isysroot '$sysroot'"
+            env "TARGET=$target" "$args" bindgen "$RUNNER_TEMP/apple.h" \
+              --output "$RUNNER_TEMP/$target.rs"
+            echo "$args" >> "$GITHUB_ENV"
+          }
+          check_bindings aarch64-apple-ios iphoneos arm64-apple-ios15.0
+          check_bindings aarch64-apple-ios-sim iphonesimulator arm64-apple-ios15.0-simulator
+          check_bindings x86_64-apple-ios iphonesimulator x86_64-apple-ios15.0-simulator
+          check_bindings aarch64-apple-tvos appletvos arm64-apple-tvos14.0
+          check_bindings aarch64-apple-tvos-sim appletvsimulator arm64-apple-tvos14.0-simulator
+          check_bindings x86_64-apple-tvos appletvsimulator x86_64-apple-tvos14.0-simulator
+
       - name: Build Apple XCFramework
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/apple-cargo

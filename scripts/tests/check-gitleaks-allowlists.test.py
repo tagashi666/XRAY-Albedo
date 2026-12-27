@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise evidence exceptions with Gitleaks, including positive leak controls."""
 
+import base64
 import json
 import hashlib
 import os
@@ -24,6 +25,30 @@ ARCHIVE_ALLOWLIST = "Nine verified file digests in the v0.7 automated evidence i
 
 
 class EvidenceAllowlists(unittest.TestCase):
+    def test_stage3_cli_exceptions_are_narrow(self):
+        base = "crates/xray-cli/"
+        source = base + "src/config_pb/stream.rs"
+        protocols = base + "tests/fixtures/stage3/protocols.json"
+        streams = base + "tests/fixtures/stage3/streams.json"
+        cases = {path: (ROOT / path).read_text() for path in (source, protocols, streams)}
+        sample = json.loads(cases[protocols])["outbounds"][5]["settings"]["password"]
+        self.assertEqual(base64.b64decode(sample, validate=True), bytes(range(16)))
+        reality = json.loads(cases[streams])["outbounds"][1]["streamSettings"]["realitySettings"]
+        public = reality["password"]
+        self.assertEqual(len(base64.urlsafe_b64decode(public + "=")), 32)
+        self.assertEqual(self.scan(cases), set())
+
+        # Changing the path or value must restore the generic rule.
+        outside = {"other/" + path: content for path, content in cases.items()}
+        self.assertEqual(self.scan(outside), {(path, "generic-api-key") for path in outside})
+        synthetic = "ABcdeF01234" + "GHijk56789lMno"
+        changed = {
+            source: cases[source].replace("mldsa65Verify", synthetic),
+            protocols: cases[protocols].replace(sample, synthetic),
+            streams: cases[streams].replace(public, synthetic),
+        }
+        self.assertEqual(self.scan(changed), {(path, "generic-api-key") for path in changed})
+
     def test_v0120_evidence_exceptions_are_narrow(self):
         base = "docs/device-results/2026-12-17-v0120-candidate/"
         feature = base + "performance-features/build-manifest.json"

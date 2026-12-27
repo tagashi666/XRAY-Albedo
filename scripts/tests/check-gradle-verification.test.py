@@ -22,7 +22,8 @@ DIGEST = hashlib.sha256(ARTIFACT).hexdigest()
 
 
 @contextmanager
-def repository(*, interrupted=None, artifact=ARTIFACT, sidecar=None, algorithm="sha256", missing_status=404):
+def repository(*, interrupted=None, artifact=ARTIFACT, sidecar=None, algorithm="sha256",
+               missing_status=404, throttled=None):
     requests = Counter()
     bodies = {
         "/artifact.jar": artifact,
@@ -34,6 +35,9 @@ def repository(*, interrupted=None, artifact=ARTIFACT, sidecar=None, algorithm="
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             requests[self.path] += 1
+            if self.path == throttled and requests[self.path] <= 2:
+                self.send_error(429)
+                return
             body = bodies.get(self.path)
             if body is None:
                 self.send_error(missing_status)
@@ -102,6 +106,21 @@ class GradleVerificationTests(unittest.TestCase):
         with repository(algorithm=None, missing_status=403) as (url, _requests):
             with self.assertRaisesRegex(VERIFIER.VerificationError, r"127\.0\.0\.1 checksum download failed: sha256 HTTP 403"):
                 VERIFIER.verify_remote_url(url, DIGEST, "fixture")
+
+    def test_rate_limit_retries_same_sidecar_or_artifact_after_curl_exhaustion(self):
+        for path in ("/artifact.jar.sha256", "/artifact.jar"):
+            with self.subTest(path=path), repository(throttled=path) as (url, requests), \
+                    patch.object(VERIFIER, "RATE_LIMIT_DELAYS", (.01,)):
+                VERIFIER.verify_remote_url(url, DIGEST, "fixture")
+                self.assertEqual(requests[path], 3)
+                self.assertEqual(requests["/artifact.jar.sha1"], 0)
+
+    def test_persistent_rate_limit_fails_without_checksum_downgrade(self):
+        with repository(algorithm=None, missing_status=429) as (url, requests), \
+                patch.object(VERIFIER, "RATE_LIMIT_DELAYS", (.01,)):
+            with self.assertRaisesRegex(VERIFIER.VerificationError, "sha256 HTTP 429"):
+                VERIFIER.verify_remote_url(url, DIGEST, "fixture")
+            self.assertEqual(requests, {"/artifact.jar.sha256": 4})
 
     def test_online_checks_every_item_once_including_the_last_partial_batch(self):
         items = list(range(29))

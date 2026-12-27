@@ -12,6 +12,8 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 
@@ -29,6 +31,12 @@ VERIFIED_ORIGIN = "Canonical Maven repository (published sidecar verified)"
 SHA1 = re.compile(r"^[0-9a-f]{40}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 MD5 = re.compile(r"^[0-9a-f]{32}$")
+
+# A hosted runner can share a Maven egress IP with other builds. After curl
+# exhausts its short retries, pause all workers using the affected repository.
+RATE_LIMIT_DELAYS = (30, 60, 120)
+_retry_after: dict[str, float] = {}
+_retry_lock = threading.Lock()
 
 
 class VerificationError(Exception):
@@ -78,12 +86,25 @@ def verify_remote(item: tuple[tuple[str, ...], str, str]) -> str:
 def download(url: str, destination: pathlib.Path) -> subprocess.CompletedProcess:
     # curl can truncate its --output file before retrying a partial transfer.
     # A stdout pipe cannot retract bytes already consumed by the verifier.
-    return subprocess.run(
-        [*curl_arguments(url), "--output", str(destination), "--write-out", "%{http_code}"],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    host = urllib.parse.urlsplit(url).netloc
+    for delay in (*RATE_LIMIT_DELAYS, None):
+        while True:
+            with _retry_lock:
+                remaining = _retry_after.get(host, 0) - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(remaining)
+        result = subprocess.run(
+            [*curl_arguments(url), "--output", str(destination), "--write-out", "%{http_code}"],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if result.returncode != 22 or result.stdout.strip() != b"429" or delay is None:
+            return result
+        with _retry_lock:
+            _retry_after[host] = max(_retry_after.get(host, 0), time.monotonic() + delay)
+        print(f"{host}: HTTP 429, waiting at least {delay}s before retrying", file=sys.stderr)
 
 
 def verify_remote_url(url: str, expected_sha256: str, label: str) -> None:
@@ -112,6 +133,11 @@ def verify_remote_url(url: str, expected_sha256: str, label: str) -> None:
                 # can be normal, but a rejected or interrupted request is
                 # evidence of a failed download, not a missing checksum.
                 status = sidecar_result.stdout.decode("ascii", errors="replace").strip()
+                if status == "429":
+                    # The whole repository is throttled. Do not retry the same
+                    # artifact again under progressively weaker checksum names.
+                    host = urllib.parse.urlsplit(url).hostname
+                    raise VerificationError(f"{label}: {host} checksum download failed: {algorithm} HTTP 429")
                 if sidecar_result.returncode != 22 or status not in ("404", "410"):
                     request_errors.append(
                         f"{algorithm} HTTP {status or 'unknown'} (curl {sidecar_result.returncode})"
@@ -195,7 +221,7 @@ def parse_metadata(path: pathlib.Path, allow_generated: bool):
     return items
 
 
-def verify_online(items, workers: int = 12) -> None:
+def verify_online(items, workers: int = 4) -> None:
     # Submitting the whole list makes the executor drain hundreds of
     # queued downloads on exit even after a verification has failed.
     remaining = iter(items)

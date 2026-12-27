@@ -1687,11 +1687,12 @@ mod tests {
     #[test]
     fn a_profile_with_no_implemented_suite_builds_no_plan() {
         static UNIMPLEMENTED_SUITES: &[u16] = &[0x0004];
-        let unnegotiable: &'static UtlsClientHelloProfile =
-            Box::leak(Box::new(UtlsClientHelloProfile {
+        static UNNEGOTIABLE: std::sync::LazyLock<UtlsClientHelloProfile> =
+            std::sync::LazyLock::new(|| UtlsClientHelloProfile {
                 cipher_suites: UNIMPLEMENTED_SUITES,
                 ..*profile("hello360_7_5")
-            }));
+            });
+        let unnegotiable = &*UNNEGOTIABLE;
         let error = with_context(unnegotiable, |context| {
             apply_utls_profile(
                 ClientHelloPlan::new(),

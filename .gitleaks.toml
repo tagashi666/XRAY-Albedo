@@ -3,6 +3,34 @@ title = "xray-rust secret scanning"
 [extend]
 useDefault = true
 
+# Stage 3 CLI protobuf conversion fixtures. The Rust condition compares a
+# field name. The Shadowsocks sample encodes bytes 0 through 15. In the
+# REALITY client profile, "password" maps to the publicKey protobuf field
+# (see config_pb/stream.rs, reality). Scope each exception to its own line.
+[[allowlists]]
+description = "CLI REALITY optional field name comparison"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = ['''^crates/xray-cli/src/config_pb/stream\.rs$''']
+regexes = ['''^\s*if key == "mldsa65Verify" && raw\.is_empty\(\) \{\s*$''']
+
+[[allowlists]]
+description = "CLI Shadowsocks 2022 sequential test bytes"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = ['''^crates/xray-cli/tests/fixtures/stage3/protocols\.json$''']
+regexes = ['''^\s*"password": "AAECAwQFBgcICQoLDA0ODw=="\s*$''']
+
+[[allowlists]]
+description = "CLI REALITY client public key fixture"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = ['''^crates/xray-cli/tests/fixtures/stage3/streams\.json$''']
+regexes = ['''^\s*"password": "EStOL5Jhxxfczdi6KpXjgY2qfPQO2kRlEoU_4lARG2w",\s*$''']
+
 # The 0.12.0 feature harness hashes its executables before generating test keys.
 # Match only the recorded SHA-256 values and the literal UDP case filter.
 [[allowlists]]

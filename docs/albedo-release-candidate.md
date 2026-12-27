@@ -59,7 +59,7 @@ native mobile testing need separate evidence.
 
 ## Local evidence
 
-The pre-version-bump Linux CLI was built with Rust 1.96 under Ubuntu 24.04 on WSL2. Its
+The 0.13.0 Linux CLI was built with Rust 1.96 under Ubuntu 24.04 on WSL2. Its
 release checks covered 43 commands and subcommands, 243 comparison cases,
 28 byte-identical dumps, 17 input-source checks and 14 binary fixture groups.
 The Xray CLI exercised the running Rust API and the Rust CLI exercised
@@ -83,21 +83,21 @@ Other builds were running, so these results describe this run only.
 
 | Engine and protocol | MiB/s | Setup, ms | CPU, % of one core | Peak RSS, KiB |
 |---|---:|---:|---:|---:|
-| Albedo TCP | 196.57 | 9.49 | 36.3 | 14236 |
-| Xray TCP | 219.14 | 9.61 | 57.2 | 33976 |
-| Albedo UDP | 6.91 | 6.61 | 42.0 | 16832 |
-| Xray UDP | 5.81 | 6.82 | 103.2 | 35720 |
+| Albedo TCP | 307.71 | 7.71 | 38.7 | 14608 |
+| Xray TCP | 321.72 | 8.66 | 64.6 | 34264 |
+| Albedo UDP | 8.70 | 6.08 | 40.5 | 17520 |
+| Xray UDP | 10.11 | 5.79 | 106.4 | 35700 |
 
 A separate run used 96 clients and 12 waves of 12 TCP or 24 UDP exchanges.
 Albedo verified 905969664 TCP bytes and 33177600 UDP bytes, with zero
-net descriptor growth for both. The Go UDP warmup timed out at this load.
+net descriptor growth for both. The Go UDP run timed out after eight waves at this load.
 Before the fix, Albedo dropped initial datagrams when 64 pending opens
 were occupied. Idle associations may now wait up to 100 ms for a permit,
 with at most 64 such waiters per process. Established flows keep immediate
 admission and the limit on concurrent opens remains 64.
 
 The simulated TUN echoed 100 packets of 512 bytes for each protocol with
-the release CLI. Median TCP and UDP latencies were 554 and 2745 microseconds.
+the release CLI. Median TCP and UDP latencies were 356 and 2477 microseconds.
 The Go Linux TUN did not accept the same inherited socket as a device.
 There is no head-to-head TUN result. The workload harness used a debug build.
 

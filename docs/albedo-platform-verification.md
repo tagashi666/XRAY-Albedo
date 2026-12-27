@@ -22,7 +22,7 @@ The raw Windows EOF check remains active for both configurations.
 See [the patch list](../vendor/gotatun/XRAY-PATCH.md).
 
 The Windows x64 check verified all 53 C exports, ABI 1.20 and capability
-mask 0x1ffffffff on the first release build. Repeat this check whenever
+mask 0x1ffffffff on the pre-version-bump build. Repeat this check whenever
 the CLI or core changes.
 
 ## Android ARM64
