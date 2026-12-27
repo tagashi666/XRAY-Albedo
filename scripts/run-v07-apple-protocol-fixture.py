@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Temporary echo fixture for the DEBUG-only Swift v0.7 device probe.
 
-Requires Xray-core v26.11.9, openssl, and either Go (to inspect its clean build
+By default requires Xray-core v26.11.9, openssl, and either Go (to inspect its clean build
 identity) or an explicitly pinned binary SHA-256. Hash pinning alone does not
 verify upstream provenance. Creates a new private directory containing ephemeral
 credentials; removes those credentials when stopped. Never changes host routes.
@@ -39,6 +39,7 @@ from urllib.parse import quote, urlencode
 
 ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = "676eaf66f8f05d4d558ee7a74b4736623d3feeb9"
+ALBEDO_REFERENCE = "cb0b20ee851d7fd68a903756b0c6ae3cd6486349"  # Xray-core v26.12.22
 V08_PROTOCOLS = ("trojan", "shadowsocks2022", "vmess")
 V09_PROTOCOLS = ("socks", "http", "https", "shadowsocks-aead")
 SHADOWSOCKS_AEAD_METHOD = "aes-256-gcm"
@@ -93,15 +94,42 @@ def openssl(*args):
     return subprocess.check_output(["openssl", *args], stderr=subprocess.DEVNULL)
 
 
-def verify_reference(binary, expected_sha256=None):
+def verify_reference(binary, expected_sha256=None, *, albedo=False):
     if expected_sha256:
         if hashlib.sha256(binary.read_bytes()).hexdigest() != expected_sha256:
             raise ValueError("reference binary SHA-256 does not match the expected identity")
-        return
+        if not albedo:
+            return
+    reference = ALBEDO_REFERENCE if albedo else REFERENCE
+    version = "v26.12.22" if albedo else "v26.11.9"
     info = subprocess.check_output(["go", "version", "-m", str(binary)], text=True)
     fields = [line.strip() for line in info.splitlines()]
-    if f"build\tvcs.revision={REFERENCE}" not in fields or "build\tvcs.modified=false" not in fields:
-        raise ValueError("reference must have the exact, clean v26.11.9 build identity")
+    if f"build\tvcs.revision={reference}" not in fields or "build\tvcs.modified=false" not in fields:
+        raise ValueError(f"reference must have the exact, clean {version} build identity")
+
+
+def prepare_albedo_profiles(path):
+    """Adapt only generated positive cases, after a suite has assembled its parts."""
+    envelope = json.loads(path.read_text())
+    for case in envelope["cases"]:
+        config = json.loads(case["configJSON"])
+        for outbound in config["outbounds"]:
+            settings = outbound.get("settings", {})
+            if outbound["protocol"] != "vless" or "vnext" not in settings:
+                continue
+            # The legacy generators emit a single endpoint and user. Reject
+            # future ambiguous shapes instead of choosing one or losing fields.
+            if set(settings) != {"vnext"} or len(settings["vnext"]) != 1:
+                raise ValueError("expected one legacy VLESS endpoint")
+            endpoint = settings["vnext"][0]
+            if set(endpoint) != {"address", "port", "users"} or len(endpoint["users"]) != 1:
+                raise ValueError("expected one legacy VLESS user")
+            user = endpoint["users"][0]
+            if {"address", "port", "vnext", "users"}.intersection(user):
+                raise ValueError("ambiguous VLESS user fields")
+            outbound["settings"] = {"address": endpoint["address"], "port": endpoint["port"], **user}
+            case["configJSON"] = json.dumps(config)
+    path.write_text(json.dumps(envelope, indent=2) + "\n")
 
 
 class Echo(asyncio.DatagramProtocol):
@@ -1105,6 +1133,8 @@ async def serve(args):
                        protocol=args.protocol, port=args.port, mode=args.mode, probe_host=probe_host,
                        **({"direct_targets": True} if direct_targets else {}),
                        **({"services": services} if services else {}))
+        if getattr(args, "albedo", False):
+            prepare_albedo_profiles(args.output / "v07-probe.json")
         if (args.output / WIREGUARD_WATCH).exists():
             relay = json.loads((args.output / WIREGUARD_WATCH).read_text())
             sources_log = (args.output / WIREGUARD_SOURCES).open("a")
@@ -1186,7 +1216,9 @@ def main():
                                                *V011_PROTOCOLS), default="both")
     parser.add_argument("--port", type=int, help="explicit carrier port; requires a single protocol")
     parser.add_argument("--mode", choices=("smoke", "transitions", "lock-wake", "transitions-reset", "lifecycle", "resources", "udp-sweep"), default="smoke")
-    parser.add_argument("--reference-sha256", help="expected binary SHA-256, instead of a clean Go VCS stamp check")
+    parser.add_argument("--albedo", action="store_true",
+                        help="use strict Albedo client profiles and require a clean Xray-core v26.12.22 Go stamp")
+    parser.add_argument("--reference-sha256", help="binary SHA-256 instead of the Go stamp, or in addition with --albedo")
     parser.add_argument("--direct-targets", action="store_true",
                         help="bind pre-provisioned synthetic loopback targets without Freedom redirect")
     parser.add_argument("--xdrive-standin", type=Path,
@@ -1209,7 +1241,7 @@ def main():
         parser.error("reference SHA-256 must be 64 lowercase hex characters")
     args.output = args.output.absolute()
     args.reference_binary = args.reference_binary.resolve(strict=True)
-    verify_reference(args.reference_binary, args.reference_sha256)
+    verify_reference(args.reference_binary, args.reference_sha256, albedo=args.albedo)
     if args.vless_encryption:
         VLESS_ENCRYPTION_BINARY = args.reference_binary
     os.umask(0o077)

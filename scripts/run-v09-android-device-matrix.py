@@ -81,7 +81,8 @@ def network_transitions(case_id):
 
 
 class Device:
-    def __init__(self, serial, adb, suffix, events):
+    def __init__(self, serial, adb, suffix, events, *, probe_only=False):
+        self.probe_only = probe_only
         self.serial, self.adb, self.events = serial, adb, events
         self.host = "org.xrayrust.devicehost" + suffix
         self.probe = "org.xrayrust.deviceprobe" + suffix
@@ -99,6 +100,8 @@ class Device:
         return self.run("shell", shlex.join(args), **kwargs)
 
     def command(self, package, name, extras=()):
+        if self.probe_only and package == self.host and name in ("connect", "rapid-stop"):
+            extras = (*extras, "--ez", "probe-only", "true")
         return self.shell("am", "start", "-W", "-n", package + "/" + self.components[package],
                           "--es", "command", name, *extras)
 
@@ -147,9 +150,12 @@ class Device:
 
     def start(self, backend):
         self.command(self.host, "connect", ("--es", "tun-backend", backend))
-        value = self.wait(self.host, lambda s: s.get("state") in ("running", "failed", "fatal"))
+        value = self.wait(self.host, lambda s: s.get("state") in ("running", "failed", "fatal"),
+                          timeout=120 if self.probe_only else 15)
         if value.get("state") != "running":
             raise RuntimeError("VPN did not start: " + json.dumps(value))
+        if self.probe_only and value.get("detail") != "probe-only":
+            raise RuntimeError("Device Gate did not confirm probe-only mode")
         return value
 
     def stop(self):
@@ -429,7 +435,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture", type=Path, required=True, help="the fixture's private v07-probe.json")
     parser.add_argument("--work-dir", type=Path, required=True, help="new directory for events and logcat")
-    parser.add_argument("--package-suffix", default=".v09", help="deviceGateApplicationIdSuffix of both apps")
+    packages = parser.add_mutually_exclusive_group()
+    packages.add_argument("--package-suffix", default=".v09", help="deviceGateApplicationIdSuffix of both apps")
+    packages.add_argument("--albedo", action="store_true",
+                          help="use the .albedo debug pair, tunnelling only the Device Probe UID")
     parser.add_argument("--case", action="append", help="limit to these caseIds, in fixture order")
     parser.add_argument("--warmup-seconds", type=float, default=10,
                         help="minimum age of the fixture's v07-probe.json before the first case")
@@ -454,7 +463,9 @@ def main():
     if any(case.get("idleRestartSeconds") for case in cases) and args.wireguard_sources is None:
         parser.error("a case with idleRestartSeconds needs --wireguard-sources")
     args.work_dir.mkdir(parents=True, exist_ok=False)
-    device = Device(serial, os.environ.get("ADB", "adb"), args.package_suffix, args.work_dir / "events.jsonl")
+    suffix = ".albedo" if args.albedo else args.package_suffix
+    device = Device(serial, os.environ.get("ADB", "adb"), suffix, args.work_dir / "events.jsonl",
+                    probe_only=args.albedo)
     device.grant_notifications()
     # REALITY's first decoy handshake is slow: a matrix started right after
     # the fixture is ready times out the first vless-reality probe.
