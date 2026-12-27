@@ -756,7 +756,9 @@ jobs:
     # Fork CI: the Intel macOS 15 image avoids the arm64 hosted-runner
     # capacity queue; the job still cross-compiles the arm64 targets.
     runs-on: macos-15-intel
-    timeout-minutes: 90
+    # The eight sequential release targets took over 90 minutes on Intel.
+    # Leave room for Swift tests, link checks and both simulator builds.
+    timeout-minutes: 150
     env:
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
     steps:
