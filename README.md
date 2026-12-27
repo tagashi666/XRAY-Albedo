@@ -2,6 +2,8 @@
 
 **Русский** · [English](README.en.md)
 
+> **Тестеру Android и iPhone** — [скачать сборки, подключить VPN и пройти проверку](TESTING.md) · [бланк отчёта](docs/mobile-report.md)
+
 **Клиентское ядро на Rust с Xray-совместимым JSON-конфигом и SDK для iOS, tvOS,
 macOS и Android.**
 

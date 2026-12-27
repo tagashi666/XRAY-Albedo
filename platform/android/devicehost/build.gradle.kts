@@ -11,8 +11,13 @@ android {
         minSdk = 24
         targetSdk = 35
         manifestPlaceholders["deviceProbePackage"] = "org.xrayrust.deviceprobe"
+        manifestPlaceholders["hostLabel"] = "Xray Device Gate"
         versionCode = 1
-        versionName = "0.5.0-device-gate"
+        versionName = if (providers.gradleProperty("deviceGateApplicationIdSuffix").orNull == ".manual") {
+            "0.13.0-manual"
+        } else {
+            "0.5.0-device-gate"
+        }
     }
 
     buildTypes {
@@ -24,6 +29,13 @@ android {
                 }
                 applicationIdSuffix = suffix
                 manifestPlaceholders["deviceProbePackage"] = "org.xrayrust.deviceprobe$suffix"
+                if (suffix == ".manual") {
+                    manifestPlaceholders["hostLabel"] = "XRAY Albedo"
+                    // Sign with the disposable CI debug certificate, without
+                    // granting adb run-as access to the profile store.
+                    isDebuggable = false
+                    signingConfig = signingConfigs.getByName("debug")
+                }
             }
         }
     }

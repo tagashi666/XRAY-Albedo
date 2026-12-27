@@ -2,6 +2,8 @@
 
 [Русский](README.md) · **English**
 
+> **Android and iPhone testers** — [download the test kits and run the device checks (RU)](TESTING.md) · [report template](docs/mobile-report.md)
+
 **A Rust client core with an Xray-compatible JSON configuration and SDKs for
 iOS, tvOS, macOS and Android.**
 

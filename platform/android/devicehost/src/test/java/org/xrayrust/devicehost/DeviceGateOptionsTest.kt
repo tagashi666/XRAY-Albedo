@@ -52,4 +52,21 @@ class DeviceGateOptionsTest {
         assertFalse(error.message.orEmpty().contains("private-input"))
         assertThrows(IllegalArgumentException::class.java) { DeviceGateOptions.profileFormat("vmess") }
     }
+
+    @Test fun manualReportIncludesOnlyKnownStateAndNumericCounters() {
+        val report = manualReport(
+            35, "vless://private-input@example.invalid", 2, 0, 3, 1,
+            ManualSample(XrayTunBackend.PacketPump, 100, 92, 1),
+        )
+        assertEquals(
+            "XRAY Albedo · Android API 35\nstate=unknown starts=2 fatalTunErrors=0\n" +
+                "rebinds=3 networkErrors=1\nbackend=packet-pump\ntunIn=100 tunOut=92 dropped=1",
+            report,
+        )
+        assertEquals(
+            "XRAY Albedo · Android API 24\nstate=failed starts=0 fatalTunErrors=0\n" +
+                "rebinds=0 networkErrors=0\nsample=unavailable",
+            manualReport(24, "failed", 0, 0, 0, 0, null),
+        )
+    }
 }

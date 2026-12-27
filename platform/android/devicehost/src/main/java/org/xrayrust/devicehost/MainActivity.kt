@@ -14,6 +14,8 @@ import android.os.Looper
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -29,6 +31,9 @@ import java.io.File
 import java.io.RandomAccessFile
 
 class MainActivity : Activity() {
+    private val manual get() = packageName == MANUAL_PACKAGE
+    private lateinit var importButton: Button
+    private lateinit var deleteButton: Button
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var profileInput: EditText
     private lateinit var statusText: TextView
@@ -52,7 +57,14 @@ class MainActivity : Activity() {
         )
         requestedProbeOnly = savedInstanceState?.getBoolean("probe-only", false) ?: false
         requestedAdmission = savedInstanceState?.getBoolean("tun-admission", false) ?: false
-        setContentView(buildContentView())
+        if (manual) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            // A killed VPN process cannot still have a running tunnel.
+            if (ManualSample.latest == null && DeviceGateStatus.read(this).state in setOf("running", "starting")) {
+                DeviceGateStatus.write(this, state = "stopped")
+            }
+        }
+        setContentView(if (manual) manualView() else buildContentView())
         requestNotificationPermission()
         handleAutomationCommand(intent)
     }
@@ -90,9 +102,74 @@ class MainActivity : Activity() {
             if (resultCode == RESULT_OK) {
                 startVpnService()
             } else {
-                showToast("VPN permission was not granted")
+                showToast(if (manual) "Подключение отменено" else "VPN permission was not granted")
             }
         }
+    }
+
+    private fun manualView(): View {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(40), dp(20), dp(48))
+        }
+        fun textBlock(label: String, size: Float) = TextView(this).apply {
+            text = label
+            textSize = size
+            setTextColor(0xff172033.toInt())
+        }
+        content.addView(textBlock("XRAY Albedo", 26f), matchWrap())
+        content.addView(textBlock(
+            "Тестовый VPN для приложений телефона. Используйте отдельную тестовую ссылку от доверенного оператора.",
+            15f,
+        ), matchWrap(top = 8))
+        statusText = textBlock("", 16f).apply {
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setBackgroundColor(0xffe8eef8.toInt())
+        }
+        content.addView(statusText, matchWrap(top = 16))
+        profileInput = EditText(this).apply {
+            hint = "Ссылка на профиль"
+            isSingleLine = true
+            isSaveEnabled = false
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+                imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            }
+        }
+        content.addView(profileInput, matchWrap(top = 12))
+        importButton = button("Сохранить профиль на телефоне") { importProfile() }
+        content.addView(importButton)
+        connectButton = button("Подключить · FileDescriptor") { requestVpnConsentAndConnect() }
+        content.addView(connectButton)
+        packetPumpButton = button("Подключить · PacketPump") {
+            requestVpnConsentAndConnect(XrayTunBackend.PacketPump)
+        }
+        content.addView(packetPumpButton)
+        disconnectButton = button("Отключить VPN") {
+            sendServiceAction(DeviceGateVpnService.ACTION_STOP, foreground = false)
+        }
+        content.addView(disconnectButton)
+        content.addView(button("Скопировать отчёт без адресов и ключей") {
+            val status = DeviceGateStatus.read(this)
+            val report = manualReport(
+                Build.VERSION.SDK_INT, status.state, status.runtimeGeneration, status.fatalTunErrors,
+                status.networkRebinds, status.networkChangeErrors, ManualSample.latest,
+            )
+            getSystemService(ClipboardManager::class.java).setPrimaryClip(
+                ClipData.newPlainText("XRAY Albedo", report),
+            )
+            showToast("Отчёт скопирован. Перед отправкой проверьте текст.")
+        })
+        deleteButton = button("Удалить профиль") {
+            EncryptedProfileStore(this).clear()
+            profileInput.text.clear()
+            DeviceGateStatus.write(this, state = "stopped")
+            renderStatus()
+        }
+        content.addView(deleteButton)
+        return ScrollView(this).apply { addView(content) }
     }
 
     private fun buildContentView(): View {
@@ -173,20 +250,27 @@ class MainActivity : Activity() {
     private fun importProfile() {
         val rawUrl = profileInput.text.toString()
         if (rawUrl.isBlank()) {
-            showToast("Paste a supported share link first")
+            showToast(if (manual) "Вставьте тестовую ссылку" else "Paste a supported share link first")
             return
         }
         try {
             importRawProfile(rawUrl)
             profileInput.text.clear()
-            clearClipboard()
-            showToast("Profile imported and encrypted")
+            runCatching {
+                val clipboard = getSystemService(ClipboardManager::class.java)
+                if (!manual || clipboard.primaryClip?.getItemAt(0)?.text?.toString()?.trim() == rawUrl.trim()) {
+                    clearClipboard()
+                }
+            }
+            showToast(if (manual) "Профиль сохранён в зашифрованном виде" else "Profile imported and encrypted")
             renderStatus()
         } catch (error: XrayVlessUrlImportException) {
+            if (manual) return showToast("Проверьте ссылку VLESS. Профиль не изменён.")
             val parameter = error.parameter?.let { " ($it)" } ?: ""
             showToast("Profile rejected: ${error.code}$parameter")
         } catch (error: Throwable) {
-            showToast("Profile import/storage failed: ${error.javaClass.simpleName}")
+            showToast(if (manual) "Не удалось сохранить профиль. Проверьте формат ссылки." else
+                "Profile import/storage failed: ${error.javaClass.simpleName}")
         }
     }
 
@@ -333,6 +417,9 @@ class MainActivity : Activity() {
     }
 
     private fun handleAutomationCommand(intent: Intent?) {
+        // The launcher is public. In the tester APK only local taps may
+        // request VPN actions, even if a different app supplies intent extras.
+        if (manual) return
         val command = intent?.getStringExtra(EXTRA_COMMAND)
         if (command == COMMAND_CONNECT || command == COMMAND_RAPID_STOP) {
             requestedProbeOnly = intent?.getBooleanExtra("probe-only", false) ?: false
@@ -372,6 +459,31 @@ class MainActivity : Activity() {
 
     private fun renderStatus() {
         val status = DeviceGateStatus.read(this)
+        if (manual) {
+            val active = status.state in setOf("running", "starting")
+            val state = when (status.state) {
+                "running" -> "VPN подключён"
+                "starting" -> "Подключение…"
+                "failed", "fatal" -> "Ошибка VPN"
+                "revoked" -> "Разрешение отозвано"
+                else -> "VPN отключён"
+            }
+            statusText.text = buildString {
+                append(state)
+                append(if (status.hasProfile) " · профиль сохранён" else " · нет профиля")
+                ManualSample.latest?.let {
+                    append("\n${it.backend} · TUN in ${it.inbound} / out ${it.outbound}")
+                }
+                append("\nЗапусков ${status.runtimeGeneration} · сбоев TUN ${status.fatalTunErrors}")
+            }
+            profileInput.isEnabled = !active
+            importButton.isEnabled = !active
+            connectButton.isEnabled = !active && status.hasProfile
+            packetPumpButton.isEnabled = connectButton.isEnabled
+            disconnectButton.isEnabled = active
+            deleteButton.isEnabled = !active && status.hasProfile
+            return
+        }
         val detail = status.detail.takeIf { it.isNotBlank() }
             ?.let { getString(R.string.device_gate_detail, it) }
             ?: ""

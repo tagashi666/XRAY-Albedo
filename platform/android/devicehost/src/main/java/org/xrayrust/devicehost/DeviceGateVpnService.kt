@@ -172,8 +172,9 @@ class DeviceGateVpnService : XrayVpnService() {
             return
         }
         selectedBackend = backend
-        probeOnly = intent.getBooleanExtra("probe-only", false)
-        admissionEnabled = intent.getBooleanExtra("tun-admission", false)
+        probeOnly = packageName != MANUAL_PACKAGE && intent.getBooleanExtra("probe-only", false)
+        admissionEnabled = packageName != MANUAL_PACKAGE && intent.getBooleanExtra("tun-admission", false)
+        if (packageName == MANUAL_PACKAGE) ManualSample.latest = ManualSample(backend)
         admissionAllowed.set(0)
         admissionDenied.set(0)
         startForeground(NOTIFICATION_ID, notification("VPN starting"))
@@ -234,6 +235,7 @@ class DeviceGateVpnService : XrayVpnService() {
     }
 
     private fun stopAndFinish() {
+        if (packageName == MANUAL_PACKAGE) runCatching { emitSample() }
         runCatching { stopXrayTunnel() }
             .onFailure { error ->
                 Log.e(
@@ -288,6 +290,14 @@ class DeviceGateVpnService : XrayVpnService() {
         runtime.tunStats?.let { lastStats = it }
         val status = DeviceGateStatus.read(this)
         val stats = runtime.tunStats ?: lastStats
+        if (packageName == MANUAL_PACKAGE) {
+            if (runtime.running && runtime.tunStats != null) {
+                ManualSample.latest = ManualSample(
+                    selectedBackend, stats.inboundPackets, stats.outboundPackets, stats.droppedPackets,
+                )
+            }
+            return
+        }
         val sample = JSONObject()
             .put("tunBackend", DeviceGateOptions.backendName(selectedBackend))
             .put("probeOnly", probeOnly)
@@ -394,7 +404,7 @@ class DeviceGateVpnService : XrayVpnService() {
         }
         return builder
             .setSmallIcon(android.R.drawable.stat_sys_warning)
-            .setContentTitle("Xray Device Gate")
+            .setContentTitle(if (packageName == MANUAL_PACKAGE) "XRAY Albedo" else "Xray Device Gate")
             .setContentText(text)
             .setContentIntent(contentIntent)
             .setOngoing(true)

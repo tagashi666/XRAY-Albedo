@@ -15,7 +15,7 @@
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@drawable/ic_device_gate"
-        android:label="Xray Device Gate"
+        android:label="${hostLabel}"
         android:supportsRtl="true"
         android:theme="@style/Theme.XrayDeviceGate"
         android:usesCleartextTraffic="false">

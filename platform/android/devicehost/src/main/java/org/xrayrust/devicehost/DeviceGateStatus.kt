@@ -8,6 +8,8 @@ internal data class DeviceGateStatus(
     val hasProfile: Boolean,
     val runtimeGeneration: Long,
     val fatalTunErrors: Long,
+    val networkRebinds: Long,
+    val networkChangeErrors: Long,
 ) {
     companion object {
         private const val PREFERENCES = "device-gate-status"
@@ -27,6 +29,8 @@ internal data class DeviceGateStatus(
                 hasProfile = EncryptedProfileStore(context).exists(),
                 runtimeGeneration = preferences.getLong(RUNTIME_GENERATION, 0),
                 fatalTunErrors = preferences.getLong(FATAL_TUN_ERRORS, 0),
+                networkRebinds = preferences.getLong(NETWORK_REBINDS, 0),
+                networkChangeErrors = preferences.getLong(NETWORK_CHANGE_ERRORS, 0),
             )
         }
 

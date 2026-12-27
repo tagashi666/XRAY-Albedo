@@ -1,5 +1,8 @@
 # Apple integration
 
+For a physical iPhone, see the [device setup and test guide in Russian](../../docs/testing-iphone.md).
+It covers the prebuilt archive and an arm64-only build from source.
+
 This directory contains a local Swift Package and an Xcode reference app for
 iOS, tvOS, and macOS. It embeds the Rust core through the C ABI and a locally
 built static XCFramework.
