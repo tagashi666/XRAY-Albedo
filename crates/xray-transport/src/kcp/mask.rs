@@ -317,6 +317,29 @@ pub(super) struct Masks {
 }
 
 impl Masks {
+    /// Space for one mKCP datagram under the configured outer masks.
+    /// Noise emits separate packets. A variable-width encoding has no
+    /// fixed prefix and stays on the bounded fragmentation path.
+    pub(super) fn payload_limit(&self, outer_limit: usize) -> Option<usize> {
+        self.layers.iter().try_fold(outer_limit, |limit, layer| {
+            let overhead = match layer {
+                Layer::Legacy(group) => {
+                    group.size()
+                        + TAG
+                            * group
+                                .0
+                                .iter()
+                                .filter(|header| matches!(header, Legacy::Aes(_)))
+                                .count()
+                }
+                Layer::Header(header) => header.prefix_len(),
+                Layer::Noise(_) => 0,
+                Layer::Sudoku(_) => return None,
+            };
+            limit.checked_sub(overhead)
+        })
+    }
+
     pub(super) fn new(masks: &[KcpMask], noise: Option<&UdpNoiseConfig>) -> io::Result<Self> {
         let mut layers = Vec::new();
         let mut seen_noise = false;

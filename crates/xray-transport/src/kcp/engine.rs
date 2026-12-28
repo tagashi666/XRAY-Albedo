@@ -566,6 +566,15 @@ pub(super) enum WriteBlocked {
 }
 
 impl Engine {
+    /// Cap outgoing data and ACK datagrams only. Keep the configured MTU
+    /// for the peer's receive window, capacity calculation and memory budget.
+    pub(super) fn limit_uplink_mtu(&mut self, limit: u32) {
+        if limit >= 21 {
+            self.mss = self.mss.min(limit - DATA_OVERHEAD);
+            self.receiving.acks.mtu = self.receiving.acks.mtu.min(limit);
+        }
+    }
+
     pub(super) fn new(conv: u16, config: Config) -> Self {
         Self {
             conv,

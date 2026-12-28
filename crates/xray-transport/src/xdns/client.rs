@@ -10,6 +10,7 @@ use super::{
 use crate::SocketProtector;
 use rand::{Rng, RngCore};
 use std::{
+    collections::VecDeque,
     io,
     net::SocketAddr,
     sync::{
@@ -48,6 +49,32 @@ pub struct XdnsClient {
     shared: Arc<Shared>,
     received: Mutex<mpsc::Receiver<Packet>>,
     tasks: Vec<JoinHandle<()>>,
+    kcp_fragments: Mutex<FragmentWindow>,
+}
+
+// The pinned server identifies incomplete datagrams by client ID and a
+// single byte. It keeps parts for 4 s after the last new part. A busy
+// connection must not wrap that byte and splice stale data into a new
+// mKCP segment. Allow one extra second for delivery. QUIC has its own
+// packet integrity checks and does not use this mKCP-specific window.
+#[derive(Default)]
+struct FragmentWindow(VecDeque<Instant>);
+
+impl FragmentWindow {
+    fn admit(&mut self, now: Instant) -> bool {
+        while self
+            .0
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= Duration::from_secs(5))
+        {
+            self.0.pop_front();
+        }
+        if self.0.len() >= 256 {
+            return false;
+        }
+        self.0.push_back(now);
+        true
+    }
 }
 
 impl std::fmt::Debug for XdnsClient {
@@ -146,7 +173,31 @@ impl XdnsClient {
             shared,
             received: Mutex::new(received),
             tasks,
+            kcp_fragments: Mutex::default(),
         })
+    }
+
+    /// Largest payload that always fits the 12-byte unfragmented format.
+    pub(crate) fn single_query_limit(&self) -> usize {
+        self.shared
+            .domains
+            .iter()
+            .map(|d| d.capacity() - 12)
+            .min()
+            .expect("validated XDNS domains")
+    }
+
+    pub(crate) fn send_kcp(&self, packet: &[u8]) -> io::Result<()> {
+        if packet.len() > self.single_query_limit() {
+            // Variable-size masks or a very short DNS name may genuinely
+            // need fragments. Let mKCP retransmit instead of reusing a live ID.
+            let mut window = self.kcp_fragments.lock().unwrap_or_else(|e| e.into_inner());
+            if !window.admit(Instant::now()) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            return self.send(packet);
+        }
+        self.send(packet)
     }
 
     /// `WriteTo`: the packet, then `extraPoll` polls. A packet that is

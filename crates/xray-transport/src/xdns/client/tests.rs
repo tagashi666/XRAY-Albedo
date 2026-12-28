@@ -10,6 +10,20 @@ use tokio::{
 
 const WAIT: Duration = Duration::from_secs(5);
 
+#[test]
+fn kcp_fragment_id_wrap_waits_for_the_oldest_incomplete_packet_to_expire() {
+    let mut window = FragmentWindow::default();
+    let start = Instant::now();
+    assert!(window.admit(start));
+    for _ in 1..256 {
+        assert!(window.admit(start + Duration::from_secs(1)));
+    }
+    assert!(!window.admit(start + Duration::from_millis(4999)));
+    assert!(window.admit(start + Duration::from_secs(5)));
+    assert!(!window.admit(start + Duration::from_secs(5)));
+    assert!(window.admit(start + Duration::from_secs(6)));
+}
+
 fn domain(len_limit: i32) -> XdnsDomain {
     XdnsDomain {
         name: "t.example.com".into(),

@@ -125,7 +125,9 @@ pub(super) async fn exercise(config: Value, datagram: bool) -> std::io::Result<(
             },
             async { reader.read_exact(&mut response).await.map(|_| ()) }
         )?;
-        assert_eq!(response, payload);
+        if let Some(first) = response.iter().zip(&payload).position(|(a, b)| a != b) {
+            panic!("TCP echo mismatch at byte {first} of {}", payload.len());
+        }
         if datagram {
             let echo = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             let target = Target::new(
@@ -144,6 +146,7 @@ pub(super) async fn exercise(config: Value, datagram: bool) -> std::io::Result<(
                 socks(proxy, 3, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
             let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             for size in [1, 1200, 4096] {
+                eprintln!("checking UDP echo of {size} bytes");
                 let bytes = vec![0xa5; size];
                 udp.send_to(&encode_socks5_udp_datagram(&target, &bytes).unwrap(), relay)
                     .await?;

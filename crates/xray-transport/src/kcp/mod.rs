@@ -379,7 +379,7 @@ impl KcpSocket {
     async fn send_to(&self, datagram: &[u8], peer: SocketAddr) -> io::Result<()> {
         match self {
             Self::Udp(socket) => socket.send_to(datagram, peer).await.map(drop),
-            Self::Xdns(client) => client.send(datagram),
+            Self::Xdns(client) => client.send_kcp(datagram),
             Self::Realm(socket) => socket.send_to(datagram, peer).await.map(drop),
             Self::Xicmp(client) => client.send(datagram),
             Self::Turn(conn) => conn.send(datagram).await.map(drop),
@@ -514,12 +514,18 @@ impl KcpStream {
         } else {
             None
         };
+        let mut engine = Engine::new(conv, config);
+        if let KcpSocket::Xdns(client) = &socket {
+            if let Some(mtu) = masks.payload_limit(client.single_query_limit()) {
+                engine.limit_uplink_mtu(mtu as u32);
+            }
+        }
         let shared = Arc::new(Shared {
             _engine_bytes: engine_bytes,
             budget,
             since: Instant::now(),
             inner: Mutex::new(Inner {
-                engine: Engine::new(conv, config),
+                engine,
                 reader: None,
                 writer: None,
                 failure: None,

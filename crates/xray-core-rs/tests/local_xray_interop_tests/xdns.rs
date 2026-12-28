@@ -7,6 +7,15 @@ use serde_json::{json, Value};
 use tokio::net::UdpSocket;
 
 const DOMAIN: &str = "t.example.com";
+// At EDNS 4096 an A response with a 255-byte name fits at most
+// 3 * floor((4096 - 12 - 255 - 5 - 11) / 16) - 1 = 713 payload bytes.
+// Go drops oversized datagrams instead of fragmenting the downstream
+// response. Leave space for the length prefix and the inner masks.
+fn dns_kcp_settings() -> Value {
+    // Keep each 10 ms flight below the loopback resolver's finite queues,
+    // including the two extra polls. Match both endpoints.
+    json!({"mtu": 640, "tti": 10, "uplinkCapacity": 1})
+}
 
 fn xdns(resolvers: &[String], extra: Value) -> Value {
     let mut settings = json!({
@@ -29,7 +38,7 @@ fn profile(port: u16, masks: Value) -> Value {
     json!({"inbounds":[{"protocol":"socks","tag":"socks-in","listen":"127.0.0.1","port":0,"settings":{"udp":true}}],
         "outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":port,
             "users":[{"id":TEST_UUID,"encryption":"none"}]}]},
-            "streamSettings":{"network":"kcp","finalmask":{"udp":masks}}}]})
+            "streamSettings":{"network":"kcp","kcpSettings":dns_kcp_settings(),"finalmask":{"udp":masks}}}]})
 }
 
 async fn kcp_server(checkout: &Path, masks: Value) -> XrayServer {
@@ -41,6 +50,7 @@ async fn kcp_server(checkout: &Path, masks: Value) -> XrayServer {
             flow: None,
         },
         |config| {
+            config["inbounds"][0]["streamSettings"]["kcpSettings"] = dns_kcp_settings();
             config["inbounds"][0]["streamSettings"]["finalmask"] = json!({"udp": masks});
         },
     )
@@ -74,9 +84,10 @@ async fn tcp_relay(upstream: SocketAddr) -> (SocketAddr, Task) {
                 let answers = tokio::spawn(async move {
                     let mut buf = vec![0u8; 4096];
                     while let Ok(length) = receiving.recv(&mut buf).await {
-                        if writer.write_u16(length as u16).await.is_err()
-                            || writer.write_all(&buf[..length]).await.is_err()
-                        {
+                        let mut frame = Vec::with_capacity(length + 2);
+                        frame.extend_from_slice(&(length as u16).to_be_bytes());
+                        frame.extend_from_slice(&buf[..length]);
+                        if writer.write_all(&frame).await.is_err() {
                             return;
                         }
                     }
@@ -103,6 +114,10 @@ async fn check(server: &XrayServer, config: Value, case: &str) {
         "{case}: {result:?}; {}",
         server.logs()
     );
+    assert!(
+        !server.logs().contains("xdns: err size"),
+        "{case}: oversized XDNS datagram"
+    );
 }
 
 #[tokio::test]
@@ -112,6 +127,11 @@ async fn xdns_carries_mkcp_through_udp_and_tcp_resolvers() {
     let server = kcp_server(&checkout, json!([server_xdns()])).await;
     let port = server.addr.port();
     let udp = format!("127.0.0.1:{port}");
+    // Pin the smallest response type first. Mixed requests can hide drops
+    // because a retransmission happens to pick a larger response type.
+    let mut a_only = xdns(std::slice::from_ref(&udp), json!({}));
+    a_only["settings"]["domains"][0]["types"] = json!([1]);
+    check(&server, profile(port, json!([a_only])), "mKCP, A only").await;
     check(
         &server,
         profile(port, json!([xdns(std::slice::from_ref(&udp), json!({}))])),

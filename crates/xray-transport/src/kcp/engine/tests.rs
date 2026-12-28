@@ -13,6 +13,49 @@ fn config() -> Config {
 }
 
 #[test]
+fn xdns_uplink_cap_preserves_receive_limits_and_never_raises_the_mtu() {
+    let mut sender = Engine::new(7, config());
+    sender.limit_uplink_mtu(135);
+    sender.limit_uplink_mtu(640);
+    assert_eq!(sender.config.mtu, 1350);
+    assert_eq!(sender.receiving.acks.mtu, 135);
+    assert_eq!(sender.write(&[42; 4096]).unwrap(), 4096);
+    sender.flush(0);
+    // The initial peer window allows 32 packets. Its ACK unlocks the rest.
+    assert_eq!(sender.out.len(), 32);
+    assert!(sender.out.iter().all(|d| d.len() <= 135));
+    let mut peer = Engine::new(7, config());
+    deliver(&mut sender, &mut peer, 1);
+    peer.flush(2);
+    deliver(&mut peer, &mut sender, 3);
+    sender.flush(4);
+    assert!(sender.out.iter().all(|d| d.len() <= 135));
+    deliver(&mut sender, &mut peer, 5);
+    assert_eq!(read_all(&mut peer).unwrap(), [42; 4096]);
+    // Incoming packets may still be full size. The reverse ACKs must
+    // split even if all the numbers are already available at one flush.
+    let full = vec![17; 32 * (1350 - DATA_OVERHEAD as usize)];
+    assert_eq!(peer.write(&full).unwrap(), full.len());
+    peer.flush(11);
+    deliver(&mut peer, &mut sender, 12);
+    assert_eq!(read_all(&mut sender).unwrap(), full);
+    sender.flush(22);
+    assert!(sender.out.iter().all(|d| d.len() <= 135));
+    let segments = deliver(&mut sender, &mut peer, 23);
+    let counts = segments
+        .iter()
+        .filter_map(|s| match s {
+            Segment::Ack(ack) => Some(ack.numbers.len()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(counts, [29, 3]);
+    assert!(peer.sending.window.is_empty());
+    sender.limit_uplink_mtu(10);
+    assert_eq!(sender.mss, 135 - DATA_OVERHEAD);
+}
+
+#[test]
 fn mobile_send_reservations_follow_bytes_until_ack_even_after_retransmit() {
     for budget in [Budget::mobile(), Budget::low_memory()] {
         for count in [24, 48] {

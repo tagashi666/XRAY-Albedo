@@ -885,9 +885,9 @@ over any supported carrier and security (raw, WebSocket, HTTPUpgrade, gRPC,
 XHTTP; none, TLS or REALITY). UDP follows the handler's order:
 `xudpProxyUDP443` first, then the XUDP pool, then the TCP pool; only a flow no
 pool takes uses the protocol's native UDP path. The v26.11.9 Vision/XHTTP
-UDP-only Mux restrictions were removed in v26.12.22. An XDRIVE VLESS outbound
-without `settings.multiplex` receives Xray's default 128-child pool and
-rejects `xudpProxyUDP443: "skip"`. Share links carry no Mux settings, so the
+UDP-only Mux restrictions were removed in v26.12.22. An ordinary XDRIVE VLESS
+outbound always uses a TCP pool and rejects `xudpProxyUDP443: "skip"`.
+Reverse opens its own tunnel. Share links carry no Mux settings, so the
 importer is unchanged.
 
 The shared Rust importer, protocol capability discovery introduced in C ABI 1.8,
@@ -3048,6 +3048,20 @@ custom channels, custom/default padding and status probing.
 
 ### xdns mask
 
+Match the mKCP MTU on both peers to the smallest DNS response type in
+use. At EDNS 4096, type A and a 255-byte question name, the server can
+fit 713 bytes before the datagram length and inner masks. The local
+interop fixture uses MTU 640 at each end. With MTU 1350 the Go server can
+drop an oversized response and log `xdns: err size 1350`.
+
+For mKCP uplink the client sizes data and ACK segments to fit one question
+when the domain and fixed-width masks allow it. The configured MTU still
+governs the windows and receive budget. If the masks need fragmentation,
+the client limits fragmented mKCP datagrams to 256 per five seconds to
+reduce reuse of the server's one-byte reassembly ID. This can reduce
+throughput on short domains and variable-size masks. Delayed or reordered
+fragments beyond the time window remain a limitation. QUIC is unchanged.
+
 `xdns` carries a UDP carrier in DNS: mKCP, Hysteria or XHTTP with exact `h3`
 ALPN. The server answers as the domain's authoritative DNS server, so its
 inbound listens where the domain's NS records point, and the client sends
@@ -3267,12 +3281,12 @@ JSON template describes.
  "mux": {"enabled": true}}
 ```
 
-The outbound must be VLESS with `encryption` (`xray vlessenc` makes a
-pair), without `flow` or `testpre`, and Mux must be on with no negative
-`concurrency` or `xudpConcurrency` and no `xudpProxyUDP443: "skip"`: every
-TCP and UDP connection rides Mux.Cool, as Xray-core requires. VLESS
-`reverse`, which Xray-core lets open its own Mux instead, is refused here,
-as on every VLESS outbound.
+The outbound requires VLESS with `encryption`, an empty `flow` and zero
+`testpre`. For ordinary outbounds the runtime always creates a TCP pool,
+even when only an XUDP pool is configured. Each enabled pool admits at
+least 128 concurrent children and allows 65,535 openings per parent.
+VLESS `reverse` opens its own multiplexed connection. That configuration
+allows `xudpProxyUDP443: "skip"` and needs no implicit pool.
 
 `xdriveSettings` is read as Xray-core's `XDriveConfig.Build` reads it:
 
@@ -4379,6 +4393,21 @@ Not supported yet:
 
 ## Routing
 
+The runtime rejects active `process`, `vlessRoute`, `webhook` and
+`routing.script` settings. Use the spelling shown here for routing fields.
+Recognized fields with different capitalization are rejected with a JSON
+path to prevent the loss of a route condition. Unrelated metadata is ignored.
+These checks also apply when replacing the routing policy.
+
+Inbound protocol names are case insensitive. Use the documented capitalization
+of inbound account, DNS and FakeDNS keys. Misspelled case can otherwise turn
+off authentication or skip the selected resolver.
+
+Strict CLI startup and `run -test` require `observatory` or `burstObservatory`
+for `leastPing`, `leastLoad`, or any balancer with a nonempty `fallbackTag`.
+This dependency is checked on the complete CLI configuration. The SDK can
+also load partial policy documents and accept manual health measurements.
+
 Supported routing configuration:
 
 - `domainStrategy`: `AsIs`, `IPIfNonMatch`, or `IPOnDemand` (since `0.6.0-dev.0`),
@@ -4537,13 +4566,24 @@ Both treat unknown health as eligible and, when the balancer has a
 they pick among every candidate, the unhealthy ones too, as Xray-core's two
 strategies consult the observatory only when one is set. `leastPing` requires a successful observation and deterministically
 chooses the lowest delay, using lexicographic candidate order to break ties.
-`leastLoad` retains the latest 16 probe outcomes per outbound and orders healthy
-candidates by RTT deviation, average RTT, failures, sample count, and tag.
-Under `burstObservatory` every strategy reads Xray's burst statistics instead:
-the window is the latest `pingConfig.sampling` pings no older than two sampling
-periods, an outbound is alive while that window holds one success, and its
-delay, which `leastPing` and `maxRTT` compare, is the window's average. It
-accepts `expected` from 0 through 16, `maxRTT` up to the 5-second probe timeout,
+
+With the classic `observatory`, `leastLoad` ranks healthy candidates by the
+latest RTT adjusted for cost, then by unweighted RTT and tag. The same
+adjusted RTT must fall strictly below a baseline to qualify under that
+baseline. A first observation of 95 ms therefore misses a 5 ms baseline at
+unit cost. Classic observations have no failure ratio, so `tolerance` has
+no effect. The classic observer takes precedence if both are configured.
+
+With `burstObservatory` alone, the window holds the latest
+`pingConfig.sampling` pings no older than two sampling periods. One success
+in the window keeps the outbound alive. Its average RTT drives `leastPing`
+and `maxRTT`. Here `leastLoad` uses RTT deviation for ranking and baselines,
+filters by the window's failure ratio when `tolerance` is positive, and
+breaks ties by average RTT, failures, sample count and tag. The lower-level
+router retains its 16-sample window for manually supplied observations
+when no observer is configured.
+
+`leastLoad` accepts `expected` from 0 through 16, `maxRTT` up to the 5-second probe timeout,
 `tolerance` from 0 through 1, at most 16 positive duration `baselines`, and at
 most 64 `costs`. A cost matches an outbound tag in declaration order: a literal
 substring (absent or false `regexp`), or Rust's bounded `regex` engine when
@@ -4553,9 +4593,9 @@ matching cost decides. A
 positive `value` up to 1000 is its multiplier; an absent, null or non-positive
 `value` selects Xray's automatic weight, the first decimal number in the
 matched text (`\d+(\.\d+)?`, the literal pattern or the regex match), or 1
-when none parses, with zero applying no multiplier. The cost multiplier is applied to
-the squared deviation, which is ordering-equivalent to Xray's
-`deviation * sqrt(cost)`. New flows are randomly distributed inside the
+when none parses, with zero applying no multiplier. The core compares
+squared scores multiplied by cost, which gives the same order as multiplying
+the RTT or deviation by `sqrt(cost)`. New flows are randomly distributed inside the
 resulting bounded top-N. Explicit values above 1000 remain refused by the
 bounded mobile profile.
 
@@ -4635,11 +4675,11 @@ whose observed members is healthy, all of them are probed again, 15 seconds
 at the earliest after the last such pass finished, and twice the previous
 wait, up to `probeInterval`, after a pass in which every probe failed. Reports
 only bring probes forward: the scheduled round is not moved and its results
-are recorded as they are, and re-probes use the same concurrency bound. The 16-sample window
-that `leastLoad` reads for `tolerance`, the average and the deviation counts
-scheduled probes only: a re-probe sets the health state, the last delay and
-the failure count, but adds no sample to it. Startup and on-demand probes
-report nothing.
+are recorded as they are, and re-probes use the same concurrency bound.
+A recorded re-probe updates the health state, latest delay and failure count.
+Classic `leastLoad` uses the updated delay immediately. Only scheduled
+probes enter the 16-sample history. Startup and on-demand probes report
+nothing.
 
 Unlike Xray-core, the observer also skips the scheduled probe of an observed
 member of a balancer when no flow was routed through any of its balancers since
@@ -4653,7 +4693,7 @@ finish, flows are routed by the results from before the skip. Those probes are
 re-probes: that first flow often comes as a phone wakes, when its network may
 not carry traffic yet, so one that fails on an outbound that is not unhealthy
 is recorded only when the probe 10 seconds later fails too, and none adds a
-`leastLoad` sample. Failure re-probes and their follow-ups run whether or not
+sample to the history. Failure re-probes and their follow-ups run whether or not
 the balancer was used. While no observed outbound is due, the observer sets no
 timer at all: only a flow through a balancer, a reported failure or a
 follow-up wakes it, and the interval starts again after the probes that flow
@@ -4896,7 +4936,9 @@ object's `address`, in any case) with the pools of root `fakeDns`:
   server lists `domains` or is `localhost`, which takes local names first.
   Plain means it has no `domains`, `skipFallback`, `expectIPs`, `unexpectedIPs`
   or `queryStrategy` other than `UseIP`. Without an IPv4 pool (a `fakeDns`
-  with none, or `UseIPv6` without `fakeDns`) it stays off with a warning.
+  with none, or `UseIPv6` without `fakeDns`) strict mode rejects the
+  configuration. Explicit legacy mode warns and skips the fake resolver,
+  which may send names to the next real upstream.
   For application A queries, a later `fakedns` matching the name applies its
   address family and IP filters before fallback. If `finalQuery`,
   `disableFallback` or `disableFallbackIfMatch` cuts off the plain client and
