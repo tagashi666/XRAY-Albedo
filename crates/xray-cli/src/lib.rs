@@ -556,6 +556,7 @@ fn load_config_with_options_and_diagnostics(
     }
     .map_err(|error| CliError::ConfigParse(format_diagnostics(&error.diagnostics)))?;
 
+    merge::validate_observer(&parsed.config, options)?;
     Ok((parsed.config, parsed.diagnostics))
 }
 

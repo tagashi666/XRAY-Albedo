@@ -1,7 +1,7 @@
 //! Xray HandlerService and RoutingService command-line client.
 use super::{client, client_message};
 use crate::{
-    config_pb::{msg, pack},
+    config_pb::{msg, pack, validate_local_auth_keys, vmess_account},
     convert::{fail, POOL},
     CliError,
 };
@@ -237,22 +237,25 @@ fn account(protocol: &str, settings: &Json, user: &Json) -> Result<Value, CliErr
                     .map_err(|_| fail("invalid UUID"))?
                     .to_string()
             };
-            let mut fields = json!({"id":id});
-            if protocol == "vless" {
-                let flow = user["flow"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| settings["flow"].as_str())
-                    .unwrap_or_default();
-                if !matches!(flow, "" | "xtls-rprx-vision")
-                    || !user["reverse"].is_null()
-                    || !user["encryption"].as_str().unwrap_or_default().is_empty()
-                {
-                    return Err(fail("unsupported VLESS inbound user settings"));
-                }
-                fields["flow"] = json!(flow);
+            if protocol == "vmess" {
+                return pack(vmess_account(
+                    id,
+                    user.get("security"),
+                    user.get("experiments"),
+                )?);
             }
-            (protocol, fields)
+            let flow = user["flow"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| settings["flow"].as_str())
+                .unwrap_or_default();
+            if !matches!(flow, "" | "xtls-rprx-vision")
+                || !user["reverse"].is_null()
+                || !user["encryption"].as_str().unwrap_or_default().is_empty()
+            {
+                return Err(fail("unsupported VLESS inbound user settings"));
+            }
+            (protocol, json!({"id":id,"flow":flow}))
         }
         _ => return Err(fail("unsupported inbound account protocol")),
     };
@@ -264,9 +267,12 @@ fn account(protocol: &str, settings: &Json, user: &Json) -> Result<Value, CliErr
 
 fn add_users(inbound: &Json, requests: &mut Vec<Request>) -> Result<(), CliError> {
     let tag = string(inbound, "tag")?;
-    let protocol = string(inbound, "protocol")?;
+    let protocol = string(inbound, "protocol")?.to_ascii_lowercase();
     let settings = &inbound["settings"];
     let local = matches!(protocol.as_str(), "http" | "socks" | "mixed");
+    if local {
+        validate_local_auth_keys(settings)?;
+    }
     let users = if local && !settings["accounts"].is_null() {
         &settings["accounts"]
     } else if !local && !settings["clients"].is_null() {
@@ -592,6 +598,58 @@ mod tests {
     }
 
     #[test]
+    fn vmess_add_user_rejects_non_string_options_before_sending() {
+        for (field, invalid) in [("security", json!(false)), ("experiments", json!(["x"]))] {
+            let mut user = json!({"email":"alice","id":"example"});
+            user[field] = invalid;
+            let inbound = json!({"tag":"test","protocol":"vmess","settings":{"clients":[user]}});
+            let mut requests = Vec::new();
+            assert!(add_users(&inbound, &mut requests).is_err(), "{field}");
+            assert!(requests.is_empty());
+        }
+    }
+
+    #[test]
+    fn mixed_case_protocols_preserve_accounts_for_conversion_and_user_updates() {
+        for (protocol, canonical) in [("SOCKS", "socks"), ("Mixed", "socks"), ("HTTP", "http")] {
+            let mut inbound = json!({"tag":"local", "protocol":protocol, "port":1080,
+                "settings":{"accounts":[{"user":"alice","pass":"demo"}]}});
+            if canonical == "socks" {
+                inbound["settings"]["auth"] = json!("password");
+            }
+            let mut requests = Vec::new();
+            add_users(&inbound, &mut requests).unwrap();
+            let body = render(&requests[0].body, true, 0).unwrap();
+            let account = &body["operation"]["user"]["account"];
+            assert_eq!(
+                account["_TypedMessage_"],
+                format!("xray.proxy.{canonical}.Account")
+            );
+            assert_eq!(account["username"], "alice");
+            assert_eq!(account["password"], "demo");
+            let handler = crate::config_pb::handler(inbound.clone(), None).unwrap();
+            inbound["protocol"] = json!(canonical);
+            assert_eq!(handler, crate::config_pb::handler(inbound, None).unwrap());
+        }
+    }
+
+    #[test]
+    fn conversion_and_user_updates_reject_ambiguous_account_keys() {
+        for settings in [
+            json!({"Auth":"password","accounts":[{"user":"alice","pass":"pw"}]}),
+            json!({"auth":"password","Accounts":[{"user":"alice","pass":"pw"}]}),
+            json!({"auth":"password","users":[{"user":"alice","Pass":"pw"}]}),
+            json!({"accounts":[{"user":"alice","pass":"pw"}],"Accounts":[]}),
+        ] {
+            let inbound = json!({"tag":"local","protocol":"SOCKS","port":1080,"settings":settings});
+            let mut requests = Vec::new();
+            assert!(add_users(&inbound, &mut requests).is_err());
+            assert!(requests.is_empty());
+            assert!(crate::config_pb::encode(json!({"inbounds":[inbound]})).is_err());
+        }
+    }
+
+    #[test]
     fn accounts_use_pinned_user_and_operation_descriptors() {
         let user = json!({"email":"alice","user":"alice","level":2,"id":"example","password":"demo","auth":"demo","pass":"demo","method":"aes-128-gcm"});
         for (protocol, kind) in [
@@ -600,6 +658,7 @@ mod tests {
             ("socks", "socks"),
             ("vless", "vless"),
             ("vmess", "vmess"),
+            ("VMess", "vmess"),
             ("trojan", "trojan"),
             ("hysteria", "hysteria.account"),
             ("masque", "masque"),

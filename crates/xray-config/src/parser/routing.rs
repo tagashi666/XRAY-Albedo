@@ -20,6 +20,28 @@ const MAX_LEAST_LOAD_COSTS: usize = 64;
 const MAX_LEAST_LOAD_COST: f64 = 1_000.0;
 
 impl Parser<'_> {
+    // These are effective fields of the pinned Xray router, not extensions.
+    // Never install a partially understood rule, including on hot reload.
+    fn reject_unsupported_routing(&mut self, value: &Value, path: &str, fields: &[&str]) {
+        let Some(object) = value.as_object() else {
+            return;
+        };
+        for (key, value) in object {
+            if value.is_null()
+                || !fields.iter().any(|field| field.eq_ignore_ascii_case(key))
+                || (key.eq_ignore_ascii_case("script") && value.as_str() == Some(""))
+                || (key.eq_ignore_ascii_case("process")
+                    && value.as_array().is_some_and(Vec::is_empty))
+            {
+                continue;
+            }
+            self.error(
+                super::child_path(path, key),
+                format!("routing field `{key}` is not supported by this runtime"),
+            );
+        }
+    }
+
     pub(super) fn parse_routing(&mut self) -> RoutingConfig {
         let Some(routing) = self.root.get("routing") else {
             return RoutingConfig::default();
@@ -31,6 +53,7 @@ impl Parser<'_> {
         }
 
         self.reject_unknown_fields(routing, routing_path, &surface::ROUTING);
+        self.reject_unsupported_routing(routing, routing_path, &["script"]);
         // Xray-core dropped `domainMatcher` (hybrid or linear) and always
         // builds the same matcher now; the domain rules match the same names
         // whichever was asked for.
@@ -534,6 +557,7 @@ impl Parser<'_> {
         }
 
         self.reject_unknown_fields(rule, &rule_path, &surface::ROUTING_RULE);
+        self.reject_unsupported_routing(rule, &rule_path, &["process", "vlessRoute", "webhook"]);
 
         // Xray-core v26.10.31 does not read `type`, so any value is ignored.
         if !matches!(

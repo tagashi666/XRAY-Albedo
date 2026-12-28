@@ -3456,6 +3456,12 @@ impl OutboundSelectionOverlay {
         group: &OutboundSelectorGroup,
         settings: &RoutingLeastLoadSettings,
     ) -> Option<OutboundNodeId> {
+        // Core::start_observatory gives the classic observer precedence when
+        // both are configured. Its report has Delay but no HealthPing, so
+        // Xray's strategy_leastload.go uses the latest RTT as both the score
+        // and the average. Only a sampling window supplies a failure ratio.
+        // Keep the existing window for routers fed samples without an observer.
+        let classic = self.graph.config().observatory.is_some();
         let max_rtt_ms = settings
             .max_rtt
             .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64);
@@ -3472,19 +3478,26 @@ impl OutboundSelectionOverlay {
                     return None;
                 }
                 let delay_ms = health.delay_ms.load(Ordering::Acquire);
-                if max_rtt_ms.is_some_and(|maximum| delay_ms >= maximum) {
+                if delay_ms == u64::MAX || max_rtt_ms.is_some_and(|maximum| delay_ms >= maximum) {
                     return None;
                 }
-                let metrics = OutboundHealthWindowMetrics::decode(
-                    health.least_load_metrics.load(Ordering::Acquire),
-                );
-                if metrics.sample_count == 0 {
-                    return None;
-                }
-                if settings.tolerance_millionths > 0
-                    && u128::from(metrics.failure_count) * 1_000_000
-                        > u128::from(metrics.sample_count)
-                            * u128::from(settings.tolerance_millionths)
+                let metrics = if classic {
+                    OutboundHealthWindowMetrics {
+                        sample_count: 1,
+                        failure_count: 0,
+                        average_ms: delay_ms,
+                        deviation_ms: delay_ms,
+                    }
+                } else {
+                    OutboundHealthWindowMetrics::decode(
+                        health.least_load_metrics.load(Ordering::Acquire),
+                    )
+                };
+                if metrics.sample_count == 0
+                    || (settings.tolerance_millionths > 0
+                        && u128::from(metrics.failure_count) * 1_000_000
+                            > u128::from(metrics.sample_count)
+                                * u128::from(settings.tolerance_millionths))
                 {
                     return None;
                 }
@@ -3494,12 +3507,10 @@ impl OutboundSelectionOverlay {
                     .get(member_index)
                     .copied()
                     .unwrap_or(COST_MILLIONTHS_ONE);
-                let deviation = u128::from(metrics.deviation_ms);
-                let weighted_variance = deviation
-                    .saturating_mul(deviation)
-                    .saturating_mul(u128::from(cost));
+                let score = u128::from(metrics.deviation_ms);
+                let weighted_score = score.saturating_mul(score).saturating_mul(u128::from(cost));
                 Some((
-                    weighted_variance,
+                    weighted_score,
                     metrics.average_ms,
                     metrics.failure_count,
                     metrics.sample_count,
@@ -9387,6 +9398,65 @@ mod tests {
             )
             .unwrap();
         assert_eq!(selected.tag.as_deref(), Some("proxy-a"));
+    }
+
+    fn classic_least_load_config(settings: RoutingLeastLoadSettings) -> CoreConfig {
+        let mut config = selector_group_config(RoutingBalancerStrategy::LeastLoad(settings));
+        config.observatory = Some(xray_config::ObservatoryConfig {
+            subject_selectors: vec!["proxy-".to_owned()],
+            probe_url: "http://127.0.0.1/".to_owned(),
+            probe_interval: Duration::from_secs(30),
+            enable_concurrency: false,
+        });
+        config
+    }
+
+    #[test]
+    fn classic_least_load_compares_the_first_rtt_and_reprobes_to_the_baseline() {
+        let config = classic_least_load_config(RoutingLeastLoadSettings {
+            baselines: vec![Duration::from_millis(5)],
+            tolerance_millionths: 100_000,
+            ..Default::default()
+        });
+        let router = OutboundRouter::new(Arc::new(config));
+        let node = router.graph().node_for_tag("proxy-a").unwrap();
+        let selection = router.selection();
+
+        // A single 95 ms probe has zero variance, but exceeds the 5 ms baseline.
+        selection.record_health_success(node, Duration::from_millis(95), 1_000);
+        assert_eq!(selected_tag(&router).as_deref(), Some("direct"));
+        selection.record_health_failure(node, OutboundHealthFailure::Timeout, 2_000);
+        // Classic reports have no failure fraction. A successful re-probe
+        // immediately qualifies even though it adds no sample to the window.
+        selection.record_reprobe_success(node, Duration::from_millis(4), 3_000);
+        assert_eq!(selected_tag(&router).as_deref(), Some("proxy-a"));
+        selection.record_reprobe_success(node, Duration::from_millis(5), 4_000);
+        assert_eq!(selected_tag(&router).as_deref(), Some("direct"));
+    }
+
+    #[test]
+    fn classic_least_load_weights_the_latest_rtt_even_with_burst_configured() {
+        let mut config = classic_least_load_config(RoutingLeastLoadSettings {
+            costs: vec![xray_config::RoutingLeastLoadCost {
+                pattern: RoutingLeastLoadCostPattern::Substring("proxy-a".to_owned()),
+                value_millionths: Some(4_000_000),
+            }],
+            ..Default::default()
+        });
+        config.burst_observatory = Some(xray_config::BurstObservatoryConfig {
+            subject_selectors: vec!["proxy-".to_owned()],
+            ping: Default::default(),
+        });
+        let router = OutboundRouter::new(Arc::new(config));
+        let a = router.graph().node_for_tag("proxy-a").unwrap();
+        let b = router.graph().node_for_tag("proxy-b").unwrap();
+        let selection = router.selection();
+        selection.record_health_success(a, Duration::from_millis(30), 1_000);
+        selection.record_health_success(b, Duration::from_millis(50), 1_000);
+        // 30 * sqrt(4) > 50. The next 20 ms result reverses the order.
+        assert_eq!(selected_tag(&router).as_deref(), Some("proxy-b"));
+        selection.record_health_success(a, Duration::from_millis(20), 2_000);
+        assert_eq!(selected_tag(&router).as_deref(), Some("proxy-a"));
     }
 
     #[test]

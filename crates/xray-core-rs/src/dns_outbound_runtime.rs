@@ -1146,11 +1146,10 @@ impl DnsOutboundRuntime {
                 if let DnsMessageOutcome::Reply(response) = outcome {
                     let response_len = u16::try_from(response.len())
                         .map_err(|_| invalid_dns_tcp_data("DNS TCP response exceeds wire limit"))?;
-                    timeout(outbound.operation_timeout(), async {
-                        inbound.write_u16(response_len).await?;
-                        inbound.write_all(&response).await?;
-                        inbound.flush().await
-                    })
+                    timeout(
+                        outbound.operation_timeout(),
+                        crate::dns::write_tcp_frame(inbound, response_len, &response),
+                    )
                     .await
                     .map_err(|_| {
                         io::Error::new(io::ErrorKind::TimedOut, "DNS TCP write timed out")

@@ -88,23 +88,12 @@ fn user_account(protocol: &str, server: &mut Endpoint) -> Result<Option<DynamicM
                     ],
                 )?
             } else {
-                let kind = match string(opts, "security")?.to_ascii_lowercase().as_str() {
-                    "" | "auto" => 2,
-                    "aes-128-gcm" => 3,
-                    "chacha20-poly1305" => 4,
-                    _ => return Err(fail("unsupported VMess security for protobuf conversion")),
-                };
-                let settings = msg(
-                    "xray.common.protocol.SecurityConfig",
-                    [("type", Value::EnumNumber(kind))],
-                )?;
-                msg(
-                    "xray.proxy.vmess.Account",
-                    [
-                        ("id", Value::String(id)),
-                        ("security_settings", Value::Message(settings)),
-                        ("tests_enabled", Value::String(string(opts, "experiments")?)),
-                    ],
+                // The pinned VMess schema ignores legacy alterId.
+                opts.remove("alterId");
+                super::vmess_account(
+                    id,
+                    opts.remove("security").as_ref(),
+                    opts.remove("experiments").as_ref(),
                 )?
             }
         }

@@ -25,6 +25,31 @@ pub struct LoadedRunConfig {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+// The parser also accepts partial routing documents for SDK hot reload.
+// Check the Go router's app dependency only on complete CLI configurations.
+pub(crate) fn validate_observer(
+    config: &CoreConfig,
+    options: ParseOptions,
+) -> Result<(), CliError> {
+    if options.legacy_config || config.observatory.is_some() || config.burst_observatory.is_some() {
+        return Ok(());
+    }
+    for (index, balancer) in config.routing.balancers.iter().enumerate() {
+        if balancer.fallback_tag.is_some()
+            || matches!(
+                balancer.strategy,
+                xray_config::RoutingBalancerStrategy::LeastPing
+                    | xray_config::RoutingBalancerStrategy::LeastLoad(_)
+            )
+        {
+            return Err(CliError::ConfigParse(format!(
+                "$.routing.balancers[{index}]: this balancing strategy requires an observatory or burstObservatory"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn resolve_sources(args: &RunArgs) -> Result<Vec<ConfigSource>, CliError> {
     let mut sources = Vec::new();
     let mut stdin_seen = false;
@@ -306,6 +331,7 @@ pub async fn load(args: &RunArgs, options: ParseOptions) -> Result<LoadedRunConf
     }
     .map_err(|error| CliError::ConfigParse(crate::format_diagnostics(&error.diagnostics)))?;
 
+    validate_observer(&parsed.config, options)?;
     let mut diagnostics = parsed.diagnostics;
     diagnostics.retain(|d| !grpc.handles_warning(d.path.as_deref()));
     Ok(LoadedRunConfig {

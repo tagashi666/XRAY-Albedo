@@ -291,6 +291,37 @@ async fn run_with_shutdown_starts_and_stops_core() {
 }
 
 #[test]
+fn strict_cli_requires_observation_for_health_dependent_balancers() {
+    let path = std::env::temp_dir().join(format!("albedo-balancer-{}.json", std::process::id()));
+    for (kind, fallback, needs_observer) in [
+        ("leastLoad", "", true),
+        ("leastPing", "", true),
+        ("random", "direct", true),
+        ("roundRobin", "direct", true),
+        ("random", "", false),
+        ("roundRobin", "", false),
+    ] {
+        let doc = serde_json::json!({
+            "outbounds":[{"protocol":"freedom", "tag":"direct"}],
+            "routing":{"balancers":[{"tag":"auto", "selector":["direct"],
+                "fallbackTag":fallback, "strategy":{"type":kind}}]}
+        });
+        fs::write(&path, doc.to_string()).unwrap();
+        let strict = load_config(&path);
+        if needs_observer {
+            assert!(strict
+                .unwrap_err()
+                .to_string()
+                .contains("$.routing.balancers[0]"));
+        } else {
+            strict.unwrap();
+        }
+        load_config_with_options(&path, xray_config::ParseOptions::legacy()).unwrap();
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn load_config_is_strict_unless_legacy_is_explicitly_requested() {
     let temp_dir =
         std::env::temp_dir().join(format!("xray-cli-strict-config-{}", std::process::id()));

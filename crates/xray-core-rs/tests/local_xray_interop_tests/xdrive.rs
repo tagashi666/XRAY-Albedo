@@ -135,6 +135,7 @@ async fn start_server_with(ml_kem: bool, stream: impl FnOnce(&Path) -> Value) ->
     Session {
         server: XrayServer {
             child,
+            _origin: None,
             _temp_dir: temp_dir,
             addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
             stdout_path,
@@ -199,6 +200,7 @@ async fn xray_client(mut config: Value) -> XrayServer {
     wait_for_xray_startup(&mut child, &stdout_path, &stderr_path).await;
     XrayServer {
         child,
+        _origin: None,
         _temp_dir: temp_dir,
         addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
         stdout_path,
@@ -268,6 +270,41 @@ async fn xdrive_local_carries_tcp_and_udp_through_mux() {
         );
         sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test]
+#[ignore = "requires a pinned Xray-core; run check-xdrive-interop.sh"]
+async fn xdrive_local_keeps_tcp_mux_with_explicit_xudp_pool() {
+    let session = start_server(false).await;
+    let (tcp_port, _, _tcp, _udp) = echo_servers().await;
+    let mut profile = client_config(&session, json!({}));
+    let outbound = &mut profile["outbounds"][0];
+    outbound.as_object_mut().unwrap().remove("mux");
+    // Xray's TestXDrivePoolLimits keeps a TCP pool even with maxInnerConns
+    // omitted. The server rejects ordinary (non-Mux) TCP requests.
+    outbound["settings"]["multiplex"] = json!({
+        "xudpMaxInnerConns": 1, "maxReuseTimes": 4, "xudpMaxReuseTimes": 8
+    });
+    let configured = xray_config::parse_xray_json(&profile.to_string()).unwrap();
+    let mut client = Core::new(configured.config).unwrap();
+    client.start().await.unwrap();
+    let proxy = client.inbound_addr(Some("socks-in")).unwrap();
+    check(&session.server, "TCP with explicit XUDP pool", async {
+        // The fifth flow crosses the configured reuse limit. XDRIVE
+        // overrides that limit with 65535 on the same parent.
+        for _ in 0..5 {
+            tcp_echo(proxy, ECHO_V4, tcp_port).await?;
+        }
+        Ok(())
+    })
+    .await;
+    assert_eq!(
+        accepted_sessions(&session.server),
+        1,
+        "{}",
+        session.server.logs()
+    );
+    client.stop().await.unwrap();
 }
 
 #[tokio::test]

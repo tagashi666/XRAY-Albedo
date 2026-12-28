@@ -106,6 +106,35 @@ fn string_value(value: Option<&Json>, what: &str) -> Result<String, CliError> {
     }
 }
 
+// Both convert pb and api adu follow VMessAccount.Build in Xray-core.
+// Only the two explicit AEAD names select a cipher. All other strings,
+// including legacy "none" and "zero", select AUTO.
+pub(super) fn vmess_account(
+    id: String,
+    security: Option<&Json>,
+    experiments: Option<&Json>,
+) -> Result<DynamicMessage, CliError> {
+    let security = string_value(security, "VMess security must be a string")?;
+    let experiments = string_value(experiments, "VMess experiments must be a string")?;
+    let kind = match security.to_ascii_lowercase().as_str() {
+        "aes-128-gcm" => 3,
+        "chacha20-poly1305" => 4,
+        _ => 2,
+    };
+    let settings = msg(
+        "xray.common.protocol.SecurityConfig",
+        [("type", Value::EnumNumber(kind))],
+    )?;
+    msg(
+        "xray.proxy.vmess.Account",
+        [
+            ("id", Value::String(id)),
+            ("security_settings", Value::Message(settings)),
+            ("tests_enabled", Value::String(experiments)),
+        ],
+    )
+}
+
 fn string_object(object: &Map<String, Json>, key: &str, what: &str) -> Result<String, CliError> {
     string_value(object.get(key), what)
 }
@@ -219,6 +248,37 @@ fn port_list_message(ranges: Vec<(u16, u16)>) -> Result<DynamicMessage, CliError
         )?));
     }
     msg("xray.common.net.PortList", [("range", Value::List(items))])
+}
+
+// Handler conversion and api adu can run without the full runtime parser.
+// Go accepts differently cased keys. Never convert credentials we would
+// silently skip into an unauthenticated listener or an empty password.
+pub(super) fn validate_local_auth_keys(settings: &Json) -> Result<(), CliError> {
+    fn check(value: &Json, names: &[&str]) -> Result<(), CliError> {
+        if let Some(fields) = value.as_object() {
+            for &name in names {
+                if fields
+                    .keys()
+                    .any(|key| key != name && key.eq_ignore_ascii_case(name))
+                {
+                    return Err(fail(&format!(
+                        "use the canonical spelling `{name}` for this account field"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    check(settings, &["auth", "accounts", "users", "userLevel"])?;
+    for key in ["accounts", "users"] {
+        if let Some(entries) = settings[key].as_array() {
+            for entry in entries {
+                check(entry, &["user", "pass"])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn accounts(settings: &Map<String, Json>) -> Result<Option<Vec<(String, String)>>, CliError> {
@@ -697,7 +757,7 @@ fn build_http_inbound(object: &Map<String, Json>) -> Result<DynamicMessage, CliE
 }
 
 fn inbound(input: Inbound) -> Result<Value, CliError> {
-    let protocol = match input.protocol.as_str() {
+    let protocol = match input.protocol.to_ascii_lowercase().as_str() {
         "socks" | "mixed" => "socks",
         "http" => "http",
         "dokodemo-door" | "tunnel" => "dokodemo-door",
@@ -710,6 +770,9 @@ fn inbound(input: Inbound) -> Result<Value, CliError> {
         input.settings.clone()
     };
     let object = object(&settings, "inbound settings must be an object")?;
+    if matches!(protocol, "socks" | "http") {
+        validate_local_auth_keys(&settings)?;
+    }
     let follow_redirect = protocol == "dokodemo-door"
         && bool_object(object, "followRedirect", "followRedirect must be a boolean")?;
     let proxy = match protocol {

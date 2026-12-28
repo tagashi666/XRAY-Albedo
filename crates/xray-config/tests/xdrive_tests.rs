@@ -224,6 +224,25 @@ fn debug_hides_secrets_and_the_template() {
 }
 
 #[test]
+fn xdrive_reverse_uses_its_own_channels_but_still_rejects_testpre() {
+    let mut node = outbound(json!({"service":"local", "remoteFolder":"/x"}), json!({}));
+    node["settings"]["reverse"] = json!({"tag":"internal"});
+    node["settings"]["multiplex"] = json!({"maxInnerConns":1, "xudpProxyUDP443":"skip"});
+    let parse = |node: &Value| parse_xray_json(&json!({"outbounds":[node]}).to_string()).unwrap();
+    let explicit = parse(&node);
+    let mux = explicit.config.outbounds[0].mux.as_ref().unwrap();
+    assert_eq!(mux.concurrency, 1);
+    assert_eq!(mux.udp443, xray_config::MuxUdp443::Skip);
+    node["settings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("multiplex");
+    assert!(parse(&node).config.outbounds[0].mux.is_none());
+    node["settings"]["testpre"] = json!(2);
+    assert!(errors(node).join("\n").contains("testpre"));
+}
+
+#[test]
 fn refusals_name_xrays_reasons() {
     let local = json!({"service": "local", "remoteFolder": "/x"});
     let vless = |settings: Value, multiplex: Option<Value>| {

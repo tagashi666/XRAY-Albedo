@@ -925,8 +925,20 @@ where
 {
     let query_len = u16::try_from(query.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "dns tcp query is too large"))?;
-    stream.write_u16(query_len).await?;
-    stream.write_all(query).await?;
+    write_tcp_frame(stream, query_len, query).await
+}
+
+// Keep the two-byte prefix with the body. Two small writes can leave the
+// body waiting for a delayed ACK of just the prefix on a TCP connection.
+pub(crate) async fn write_tcp_frame<S>(stream: &mut S, len: u16, body: &[u8]) -> io::Result<()>
+where
+    S: tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    debug_assert_eq!(usize::from(len), body.len());
+    let mut frame = Vec::with_capacity(2 + body.len());
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(body);
+    stream.write_all(&frame).await?;
     stream.flush().await
 }
 
@@ -1023,11 +1035,7 @@ async fn exchange_dns_tcp_message<S>(stream: &mut S, query: &[u8]) -> io::Result
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
 {
-    let query_len = u16::try_from(query.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "dns tcp query is too large"))?;
-    stream.write_u16(query_len).await?;
-    stream.write_all(query).await?;
-    stream.flush().await?;
+    send_dns_tcp_message(stream, query).await?;
     let response_len = usize::from(stream.read_u16().await?);
     let mut response = vec![0_u8; response_len];
     stream.read_exact(&mut response).await?;
@@ -1300,6 +1308,42 @@ mod tests {
         DnsClientTransport, DnsDirectPoolConfig, DnsMessageOutcome, DnsOutboundRuntime,
     };
     use crate::OutboundRouter;
+
+    #[tokio::test]
+    async fn dns_tcp_length_and_payload_start_in_one_write() {
+        // A message-oriented recorder catches an extra write even on
+        // platforms where the TCP stack happens to coalesce both writes.
+        #[derive(Default)]
+        struct Sink(Vec<Vec<u8>>);
+        impl tokio::io::AsyncWrite for Sink {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<io::Result<usize>> {
+                self.0.push(buf.to_vec());
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let mut sink = Sink::default();
+        send_dns_tcp_message(&mut sink, b"abc").await.unwrap();
+        assert_eq!(sink.0, [b"\x00\x03abc".as_slice()]);
+        let over = vec![0; usize::from(u16::MAX) + 1];
+        assert!(send_dns_tcp_message(&mut sink, &over).await.is_err());
+        assert_eq!(sink.0.len(), 1);
+    }
 
     #[derive(Debug, Default)]
     struct CountingSocketProtector {

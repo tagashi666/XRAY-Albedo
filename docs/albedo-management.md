@@ -15,7 +15,7 @@ From another terminal, use either Xray or Albedo to list handlers. A TCP target
 selects gRPC. A Unix socket path still selects Albedo's JSON-lines protocol.
 
 ```sh
-xray-rust api lsi --server=127.0.0.1:8080 -isOnlyTags
+xray-rust api lsi --server=127.0.0.1:8080 -isOnlyTags=true
 xray-rust api lso --server=127.0.0.1:8080
 xray-rust api statsquery --server=127.0.0.1:8080 -pattern=traffic
 ```

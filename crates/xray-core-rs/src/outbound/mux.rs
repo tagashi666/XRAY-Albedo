@@ -67,8 +67,18 @@ impl Runtime {
         let Some(options) = options else {
             return Ok(None);
         };
-        let options = options.clone();
-        let _ = transport;
+        let mut options = options.clone();
+        // Xray's multiplex.NewClient always opens XDRIVE TCP flows over
+        // Mux, even if the configuration requests only an XUDP pool.
+        // Both pools keep their parent for the full range of child IDs.
+        if matches!(transport, StreamTransport::Xdrive(_)) {
+            options.concurrency = options.concurrency.max(128);
+            if options.xudp_concurrency > 0 {
+                options.xudp_concurrency = options.xudp_concurrency.max(128);
+            }
+            options.max_reuse_times = u32::from(u16::MAX);
+            options.xudp_max_reuse_times = u32::from(u16::MAX);
+        }
         Ok(Some(Self {
             tcp: (options.concurrency > 0)
                 .then(|| Pool::with_max_reuse(options.concurrency as u16, options.max_reuse_times)),
@@ -1016,6 +1026,53 @@ mod tests {
     }
     async fn unused() -> Result<BoxedTransportStream, CoreError> {
         panic!("pool should reuse the parent");
+    }
+
+    #[test]
+    fn xdrive_pool_limits_apply_to_tcp_and_enabled_xudp_only() {
+        let parsed = xray_config::parse_xray_json(
+            r#"{"outbounds":[{"protocol":"vless","settings":{
+                "address":"127.0.0.1","port":443,"id":"27848739-7e62-4138-9fd3-098a63964b6b",
+                "encryption":"mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"
+            },"streamSettings":{"network":"xdrive"}}]}"#,
+        )
+        .unwrap();
+        let transport = &parsed.config.outbounds[0].stream.transport;
+        let limits = |pool: &Pool| (pool.concurrency, pool.max_reuse_times);
+        // First row mirrors Xray-core's TestXDrivePoolLimits.
+        for (tcp, udp, expected_tcp, expected_udp) in [
+            (0, 1, 128, Some(128)),
+            (1, 0, 128, None),
+            (129, i16::MAX, 129, Some(32767)),
+        ] {
+            let settings = Some(xray_config::MuxSettings {
+                concurrency: tcp,
+                xudp_concurrency: udp,
+                udp443: xray_config::MuxUdp443::Allow,
+                max_reuse_times: 4,
+                xudp_max_reuse_times: 8,
+            });
+            let drive = Runtime::new(&settings, transport).unwrap().unwrap();
+            assert_eq!(
+                drive.tcp.as_ref().map(limits),
+                Some((expected_tcp, u16::MAX))
+            );
+            assert_eq!(
+                drive.udp.as_ref().map(limits),
+                expected_udp.map(|limit| (limit, u16::MAX))
+            );
+            let raw = Runtime::new(&settings, &StreamTransport::Raw)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                raw.tcp.as_ref().map(limits),
+                (tcp > 0).then_some((tcp as u16, 4))
+            );
+            assert_eq!(
+                raw.udp.as_ref().map(limits),
+                (udp > 0).then_some((udp as u16, 8))
+            );
+        }
     }
 
     #[test]

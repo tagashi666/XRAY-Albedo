@@ -411,24 +411,24 @@ impl Parser<'_> {
             );
             return None;
         }
-        // Xray-core v26.12.22 enables a default 128-child Mux for XDRIVE
-        // when `settings.multiplex` is absent, and rejects the skip policy.
-        let mux = match mux {
-            Some(mux) if mux.udp443 == crate::MuxUdp443::Skip => {
+        // Reverse opens its own multiplexed connection. Only ordinary
+        // XDRIVE outbounds get the default TCP pool and the skip restriction.
+        let mux = match (&vless.reverse, mux) {
+            (None, Some(mux)) if mux.udp443 == crate::MuxUdp443::Skip => {
                 self.error(
                     format!("{path}.settings"),
                     r#"the xdrive transport does not support "xudpProxyUDP443":"skip""#,
                 );
                 return None;
             }
-            Some(mux) => mux,
-            None => crate::MuxSettings {
+            (None, None) => Some(crate::MuxSettings {
                 concurrency: 128,
                 xudp_concurrency: 0,
                 udp443: crate::MuxUdp443::Reject,
                 max_reuse_times: 65_535,
                 xudp_max_reuse_times: 65_535,
-            },
+            }),
+            (_, mux) => mux,
         };
         if user.pre_connections != 0 {
             self.error(
@@ -437,7 +437,7 @@ impl Parser<'_> {
             );
             return None;
         }
-        Some(mux)
+        mux
     }
 }
 

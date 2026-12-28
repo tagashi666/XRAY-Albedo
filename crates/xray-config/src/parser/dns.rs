@@ -801,9 +801,9 @@ impl Parser<'_> {
         })
     }
 
-    /// The fake pool of root `fakeDns`, or Xray-core's automatic one. With
-    /// `split`, a pool that hands out no IPv4 address fails, where the
-    /// every-name `fakedns` is skipped with a warning.
+    /// The fake pool of root `fakeDns`, or Xray-core's automatic one. A
+    /// skipped fake resolver could send names to the next real upstream.
+    /// Only explicit legacy mode retains the old warning and fallback.
     fn fake_dns_pool(
         &mut self,
         root: Option<RootFakeDns>,
@@ -827,7 +827,7 @@ impl Parser<'_> {
                     }
                 }
                 let Some(pool) = ipv4 else {
-                    if split {
+                    if split || !self.legacy_config {
                         self.error(
                             server_path,
                             "`fakedns` needs an IPv4 fake pool: fakeDns has none, and fake addresses are IPv4 only here",
@@ -847,6 +847,13 @@ impl Parser<'_> {
                     // A split answers AAAA empty for the names it fakes
                     // and never asks the pool.
                     DnsQueryStrategy::UseIpv6 if split => XRAY_FAKE_DNS_DUAL_POOL_SIZE,
+                    DnsQueryStrategy::UseIpv6 if !self.legacy_config => {
+                        self.error(
+                            server_path,
+                            "IPv6-only FakeDNS is unsupported; refusing to forward synthetic names to a real resolver",
+                        );
+                        return None;
+                    }
                     DnsQueryStrategy::UseIpv6 => {
                         self.warning(
                             server_path,

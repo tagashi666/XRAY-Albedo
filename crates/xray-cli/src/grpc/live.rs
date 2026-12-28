@@ -39,13 +39,18 @@ fn inbound_mut<'a>(config: &'a mut Value, request: &Value) -> RpcResult<&'a mut 
         .find(|i| i["tag"] == key)
         .ok_or(MISSING)
 }
-fn credentials(inbound: &mut Value) -> RpcResult<&mut Vec<Value>> {
-    if !matches!(
-        inbound["protocol"].as_str(),
-        Some("socks" | "mixed" | "http")
-    ) {
-        return Err((12, "inbound has no account manager"));
+fn account_protocol(inbound: &Value) -> RpcResult<&'static str> {
+    // The live document retains the spelling supplied in the startup JSON.
+    let protocol = inbound["protocol"].as_str().unwrap_or_default();
+    if protocol.eq_ignore_ascii_case("http") {
+        Ok("http")
+    } else if protocol.eq_ignore_ascii_case("socks") || protocol.eq_ignore_ascii_case("mixed") {
+        Ok("socks")
+    } else {
+        Err((12, "inbound has no account manager"))
     }
+}
+fn credentials(inbound: &mut Value) -> RpcResult<&mut Vec<Value>> {
     let settings = &mut inbound["settings"];
     if settings.is_null() {
         *settings = json!({});
@@ -62,12 +67,13 @@ fn credentials(inbound: &mut Value) -> RpcResult<&mut Vec<Value>> {
 }
 fn alter(config: &mut Value, request: &Value) -> RpcResult<()> {
     let inbound = inbound_mut(config, request)?;
+    let protocol = account_protocol(inbound)?;
     let op = &request["operation"];
     match op["_TypedMessage_"].as_str() {
         Some("xray.app.proxyman.command.AddUserOperation") => {
             let user = &op["user"];
             let account = &user["account"];
-            let http = inbound["protocol"] == "http";
+            let http = protocol == "http";
             let expected = if http {
                 "xray.proxy.http.Account"
             } else {
@@ -128,12 +134,7 @@ fn read_users(root: &Value, req: &Value, count: bool) -> RpcResult<Value> {
         .iter()
         .find(|i| i["tag"] == key)
         .ok_or(MISSING)?;
-    if !matches!(
-        inbound["protocol"].as_str(),
-        Some("socks" | "mixed" | "http")
-    ) {
-        return Err((12, "inbound has no account manager"));
-    }
+    account_protocol(inbound)?;
     let s = &inbound["settings"];
     let accounts = items(if s["accounts"].is_null() {
         &s["users"]
@@ -377,6 +378,7 @@ impl State {
         .map_err(|_| FAILED)?
         .map_err(|_| INVALID)?
         .config;
+        crate::merge::validate_observer(&parsed, options).map_err(|_| INVALID)?;
         if let Some((field, index)) = added {
             let model = if field == "outbound" {
                 Some(parsed.outbounds.get(index).ok_or(INVALID)?)
@@ -428,6 +430,27 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixed_case_listener_accounts_can_be_read_added_and_removed() {
+        for (protocol, kind) in [("SOCKS", "socks"), ("Mixed", "socks"), ("HTTP", "http")] {
+            let mut cfg = json!({"inbounds":[{"tag":"proxy","protocol":protocol,
+                "settings":{"accounts":[{"user":"alice","pass":"old"}]}}]});
+            let mut req = json!({"tag":"proxy","operation":{
+                "_TypedMessage_":"xray.app.proxyman.command.AddUserOperation",
+                "user":{"email":"bob","account":{"_TypedMessage_":format!("xray.proxy.{kind}.Account"),
+                    "username":"bob","password":"demo"}}
+            }});
+            alter(&mut cfg, &req).unwrap();
+            assert_eq!(read_users(&cfg, &req, true).unwrap()["count"], 2);
+            assert_eq!(
+                cfg["inbounds"][0]["settings"]["auth"] == "password",
+                kind == "socks"
+            );
+            req["operation"] = json!({"_TypedMessage_":"xray.app.proxyman.command.RemoveUserOperation","email":"bob"});
+            alter(&mut cfg, &req).unwrap();
+            assert_eq!(read_users(&cfg, &req, true).unwrap()["count"], 1);
+        }
+    }
     #[test]
     fn duplicate_accounts_revoke_all_prior_passwords() {
         let mut cfg = json!({"inbounds":[{"tag":"proxy","protocol":"socks","settings":{"accounts":[{"user":"a","pass":"old"},{"user":"a","pass":"new"},{"user":"b","pass":"other"}]}}]});

@@ -702,7 +702,7 @@ impl Parser<'_> {
     }
 
     fn parse_policy(&mut self) -> PolicyConfig {
-        let Some(policy) = self.root.get("policy") else {
+        let Some(policy) = self.root.get("policy").filter(|v| !v.is_null()) else {
             return PolicyConfig::default();
         };
         let policy_path = "$.policy";
@@ -722,7 +722,7 @@ impl Parser<'_> {
         &mut self,
         policy: &Value,
     ) -> std::collections::BTreeMap<u32, PolicyLevelConfig> {
-        let Some(raw_levels) = policy.get("levels") else {
+        let Some(raw_levels) = policy.get("levels").filter(|v| !v.is_null()) else {
             return std::collections::BTreeMap::new();
         };
         let Some(levels) = raw_levels.as_object() else {
@@ -737,53 +737,45 @@ impl Parser<'_> {
                 self.error(&level_path, "policy level key must be a u32");
                 continue;
             };
+            if config.is_null() {
+                continue;
+            }
             if !config.is_object() {
                 self.error(level_path, "policy level config must be an object");
                 continue;
             }
             self.reject_unknown_fields(config, &level_path, &surface::POLICY_LEVEL);
+            // Go decodes null pointer fields as absent. Preserve explicit
+            // zero timeouts, which have a different meaning from absence.
+            let mut timeout = |key: &str| {
+                config.get(key).filter(|v| !v.is_null())?;
+                self.optional_u32_at(config, key, format!("{level_path}.{key}"))
+            };
+            let handshake = timeout("handshake");
+            let conn_idle = timeout("connIdle");
+            let uplink_only = timeout("uplinkOnly");
+            let downlink_only = timeout("downlinkOnly");
+            // Consumed by the CLI statistics service from the original JSON.
+            self.policy_flag(config, &level_path, "statsUserOnline");
             parsed.insert(
                 level,
                 PolicyLevelConfig {
-                    handshake: self.optional_u32_at(
-                        config,
-                        "handshake",
-                        format!("{level_path}.handshake"),
-                    ),
-                    conn_idle: self.optional_u32_at(
-                        config,
-                        "connIdle",
-                        format!("{level_path}.connIdle"),
-                    ),
-                    uplink_only: self.optional_u32_at(
-                        config,
-                        "uplinkOnly",
-                        format!("{level_path}.uplinkOnly"),
-                    ),
-                    downlink_only: self.optional_u32_at(
-                        config,
-                        "downlinkOnly",
-                        format!("{level_path}.downlinkOnly"),
-                    ),
-                    stats_user_uplink: self
-                        .optional_bool_at(
-                            config,
-                            "statsUserUplink",
-                            format!("{level_path}.statsUserUplink"),
-                        )
-                        .unwrap_or(false),
-                    stats_user_downlink: self
-                        .optional_bool_at(
-                            config,
-                            "statsUserDownlink",
-                            format!("{level_path}.statsUserDownlink"),
-                        )
-                        .unwrap_or(false),
-                    buffer_size: self.optional_i32_at(
-                        config,
-                        "bufferSize",
-                        format!("{level_path}.bufferSize"),
-                    ),
+                    handshake,
+                    conn_idle,
+                    uplink_only,
+                    downlink_only,
+                    stats_user_uplink: self.policy_flag(config, &level_path, "statsUserUplink"),
+                    stats_user_downlink: self.policy_flag(config, &level_path, "statsUserDownlink"),
+                    buffer_size: config
+                        .get("bufferSize")
+                        .filter(|v| !v.is_null())
+                        .and_then(|_| {
+                            self.optional_i32_at(
+                                config,
+                                "bufferSize",
+                                format!("{level_path}.bufferSize"),
+                            )
+                        }),
                 },
             );
         }
@@ -792,7 +784,7 @@ impl Parser<'_> {
     }
 
     fn parse_policy_system(&mut self, policy: &Value) -> PolicySystemConfig {
-        let Some(system) = policy.get("system") else {
+        let Some(system) = policy.get("system").filter(|v| !v.is_null()) else {
             return PolicySystemConfig::default();
         };
         let system_path = "$.policy.system";
@@ -804,35 +796,18 @@ impl Parser<'_> {
         self.reject_unknown_fields(system, system_path, &surface::POLICY_SYSTEM);
 
         PolicySystemConfig {
-            stats_inbound_uplink: self
-                .optional_bool_at(
-                    system,
-                    "statsInboundUplink",
-                    format!("{system_path}.statsInboundUplink"),
-                )
-                .unwrap_or(false),
-            stats_inbound_downlink: self
-                .optional_bool_at(
-                    system,
-                    "statsInboundDownlink",
-                    format!("{system_path}.statsInboundDownlink"),
-                )
-                .unwrap_or(false),
-            stats_outbound_uplink: self
-                .optional_bool_at(
-                    system,
-                    "statsOutboundUplink",
-                    format!("{system_path}.statsOutboundUplink"),
-                )
-                .unwrap_or(false),
-            stats_outbound_downlink: self
-                .optional_bool_at(
-                    system,
-                    "statsOutboundDownlink",
-                    format!("{system_path}.statsOutboundDownlink"),
-                )
-                .unwrap_or(false),
+            stats_inbound_uplink: self.policy_flag(system, system_path, "statsInboundUplink"),
+            stats_inbound_downlink: self.policy_flag(system, system_path, "statsInboundDownlink"),
+            stats_outbound_uplink: self.policy_flag(system, system_path, "statsOutboundUplink"),
+            stats_outbound_downlink: self.policy_flag(system, system_path, "statsOutboundDownlink"),
         }
+    }
+
+    fn policy_flag(&mut self, obj: &Value, path: &str, key: &str) -> bool {
+        !obj[key].is_null()
+            && self
+                .optional_bool_at(obj, key, format!("{path}.{key}"))
+                .unwrap_or_default()
     }
 
     fn parse_inbounds(&mut self) -> Vec<InboundConfig> {
@@ -849,7 +824,11 @@ impl Parser<'_> {
 
     fn parse_inbound(&mut self, inbound: &Value, index: usize) -> Option<InboundConfig> {
         let protocol_path = format!("$.inbounds[{index}].protocol");
-        let protocol = match self.string_at(inbound, "protocol") {
+        let protocol = match self
+            .string_at(inbound, "protocol")
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
             // Xray's SOCKS inbound also serves HTTP; `mixed` is its alias.
             Some("socks" | "mixed") => {
                 InboundProtocol::Socks(self.parse_socks_inbound_settings(inbound, index))
@@ -1540,6 +1519,15 @@ impl Parser<'_> {
             None
         };
         let mux = self.validate_xdrive_pair(&settings, &stream, mux, index);
+        // XDRIVE validates the original testpre even when reverse will not
+        // establish any preconnections at runtime.
+        if let OutboundSettings::Vless(vless) = &mut settings {
+            if vless.reverse.is_some() {
+                for user in &mut vless.users {
+                    user.pre_connections = 0;
+                }
+            }
+        }
         Some(OutboundConfig {
             tag: self.string_at(outbound, "tag").map(ToOwned::to_owned),
             mux,
@@ -2429,21 +2417,50 @@ impl Parser<'_> {
         base_path: &str,
         allowed: &surface::ObjectFields,
     ) {
-        // Both modes follow Go's encoding/json: unknown object keys are
-        // ignored. Removed legacy forms, wrong types and missing required
-        // fields are checked explicitly by their parsers.
-        let _ = (value, base_path, allowed);
-        return;
-        #[allow(unreachable_code)]
+        // Go ignores unknown extension keys but reads known selectors even
+        // with different casing. Dropping one here can broaden a direct rule
+        // or silently change the fallback. Require unambiguous canonical keys
+        // where this parser reads routing decisions by exact spelling.
+        let guarded = match allowed.id {
+            "ROOT" => &[
+                "routing",
+                "dns",
+                "fakeDns",
+                "fakedns",
+                "inbounds",
+                "outbounds",
+                "observatory",
+                "burstObservatory",
+                "policy",
+            ][..],
+            "INBOUND" | "TPROXY_INBOUND" | "SOCKS_SETTINGS" | "SOCKS_ACCOUNT" | "HTTP_SETTINGS"
+            | "HTTP_ACCOUNT" | "SNIFFING" | "DNS" | "DNS_SERVER" | "DNS_OUTBOUND" | "DNS_RULE"
+            | "FAKE_DNS_POOL" | "FAKE_IP" => allowed.fields,
+            "ROUTING" | "ROUTING_RULE" | "BALANCER" | "BALANCER_STRATEGY" | "LEAST_LOAD"
+            | "LEAST_LOAD_COST" => allowed.fields,
+            _ => return,
+        };
         let Some(object) = value.as_object() else {
             return;
         };
 
+        let extra: &[&str] = match allowed.id {
+            "DNS" => &["script"],
+            "DNS_SERVER" => &["disableCache", "serveStale", "serveExpiredTTL"],
+            _ => &[],
+        };
         for key in object.keys() {
-            if !allowed.fields.contains(&key.as_str()) {
+            if guarded.contains(&key.as_str()) {
+                continue;
+            }
+            if let Some(canonical) = guarded
+                .iter()
+                .chain(extra)
+                .find(|field| field.eq_ignore_ascii_case(key) && **field != key)
+            {
                 self.error(
                     child_path(base_path, key),
-                    format!("unsupported field `{key}`"),
+                    format!("use the canonical spelling `{canonical}` for this field"),
                 );
             }
         }

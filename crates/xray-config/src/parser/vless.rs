@@ -103,7 +103,7 @@ impl Parser<'_> {
             self.error(port_path, "vless server port must not be 0");
             return None;
         }
-        let (mut users, reverse) = match form {
+        let (users, reverse) = match form {
             VlessForm::Flattened(settings) => {
                 let reverse = self.parse_vless_reverse(settings, &settings_path);
                 let user = self.parse_vless_user(settings, &user_path, true);
@@ -123,12 +123,6 @@ impl Parser<'_> {
                 (parsed, None)
             }
         };
-        if reverse.is_some() {
-            // Xray-core keeps no connections ahead for a reverse outbound.
-            for user in &mut users {
-                user.pre_connections = 0;
-            }
-        }
         Some(VlessOutboundSettings {
             multiplex,
             server,

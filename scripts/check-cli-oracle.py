@@ -194,6 +194,23 @@ def binary_interop(go, rust):
             "outbounds": [{"protocol": "freedom", "tag": "direct"}],
         }))
 
+        # VMessAccount.Build defaults unrecognized security strings to AUTO
+        # and ignores alterId. Keep both mixed-case AEAD choices as controls.
+        vmess = root / "vmess-security.json"
+        vmess.write_text(json.dumps({"outbounds": [
+            {"tag": f"vmess-{i}", "protocol": "vmess", "settings": {
+                "address": "192.0.2.1", "port": 443, "id": "00112233-4455-6677-8899-aabbccddeeff",
+                **options,
+            }}
+            for i, options in enumerate((
+                {"security": "none"}, {"security": "zero"}, {"security": "unknown-cipher"},
+                {"security": "auto", "alterId": 64},
+                {"security": "AES-128-GCM"}, {"security": "ChaCha20-Poly1305"},
+            ))
+        ]}))
+        for binary in (go, rust):
+            invoke(binary, "run", "-test", "-c", vmess)
+
         (root / "resolver.lua").write_bytes((fixtures / "resolver.lua").read_bytes())
 
         def comparable(data):
@@ -204,8 +221,8 @@ def binary_interop(go, rust):
             obj["app"][3]["staticHosts"].sort(key=lambda entry: json.dumps(entry["domain"]))
             return obj
 
-        for name in ("auth", "outbounds", "routing", "dns", "streams", "balancers", "advanced-dns", "geodata", "protocols", "protocols-extended", "streams-extended", "dns-script", "dns-system"):
-            source = (root if name == "geodata" else fixtures) / f"{name}.json"
+        for name in ("auth", "outbounds", "vmess-security", "routing", "dns", "streams", "balancers", "advanced-dns", "geodata", "protocols", "protocols-extended", "streams-extended", "dns-script", "dns-system"):
+            source = (root if name in ("geodata", "vmess-security") else fixtures) / f"{name}.json"
             for binary, output in [(go, "go.pb"), (rust, "rust.pb")]:
                 invoke(binary, "convert", "pb", "-o", output, source)
             if name == "outbounds" and (root / "go.pb").read_bytes() != (root / "rust.pb").read_bytes():
@@ -277,7 +294,7 @@ def binary_interop(go, rust):
                                     cwd=cwd, input=b"", capture_output=True, timeout=10)
             if result.returncode != 23:
                 raise RuntimeError("incompatible DNS families should fail at startup")
-    print("binary config interop passed (mixed, auth, outbounds, routing, dns, streams, balancers, advanced-dns, geodata, protocols, protocols-extended, streams-extended, dns-script, dns-system)")
+    print("binary config interop passed (mixed, auth, outbounds, vmess-security, routing, dns, streams, balancers, advanced-dns, geodata, protocols, protocols-extended, streams-extended, dns-script, dns-system)")
 
 
 def main():

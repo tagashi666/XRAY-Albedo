@@ -18,10 +18,12 @@ def listener():
 
 
 def verify(root):
-    with listener() as api, listener() as inbound, listener() as extra:
+    with listener() as api, listener() as inbound, listener() as extra, listener() as vmess_port:
         address = f"{HOST}:{api.getsockname()[1]}"
         port = inbound.getsockname()[1]
         other = extra.getsockname()[1]
+        vmess = {"protocol": "vmess", "tag": "vmess", "listen": HOST,
+                 "port": vmess_port.getsockname()[1], "settings": {"clients": []}}
 
     def save(name, value):
         (root / name).write_text(json.dumps(value), encoding="utf-8")
@@ -46,7 +48,7 @@ def verify(root):
              "settings": {"decryption": "none", "clients": []}}
     config = {
         "api": {"tag": "api", "listen": address, "services": ["HandlerService", "RoutingService"]},
-        "inbounds": [users],
+        "inbounds": [users, vmess],
         "outbounds": [{"tag": "direct", "protocol": "freedom"}],
         "routing": {"balancers": [{"tag": "pool", "selector": ["direct"]}],
                     "rules": [{"ruleTag": "initial", "network": "tcp", "balancerTag": "pool"}]},
@@ -67,7 +69,7 @@ def verify(root):
             raise RuntimeError("no API listener")
 
         handlers = save("handlers.json", {
-            "inbounds": [{"protocol": "socks", "tag": "extra", "listen": HOST, "port": other}],
+            "inbounds": [{"protocol": "SOCKS", "tag": "extra", "listen": HOST, "port": other}],
             "outbounds": [{"protocol": "freedom", "tag": "added"}],
         })
         rpc("adi", handlers)
@@ -86,6 +88,18 @@ def verify(root):
         assert user["account"]["id"] == test_user["id"] and user["email"] == "alice"
         rpc("rmu", "-tag=users", "alice")
         assert int(rpc("inboundusercount", "-tag=users").get("count", 0)) == 0
+
+        # A successful AlterInbound can still silently drop VMess settings.
+        experiments = "AuthenticatedLength|NoTerminationSignal"
+        vmess["settings"]["clients"].append({
+            **test_user, "security": "chacha20-poly1305", "experiments": experiments,
+        })
+        rpc("adu", save("vmess.json", {"inbounds": [{**vmess, "protocol": "VMess"}]}))
+        account = rpc("inbounduser", "-tag=vmess", "-email=alice")["users"][0]["account"]
+        assert account["id"] == test_user["id"]
+        assert account["securitySettings"]["type"] == "CHACHA20_POLY1305", account
+        assert account.get("testsEnabled") == experiments, account
+        rpc("rmu", "-tag=vmess", "alice")
 
         rpc("bo", "-b=pool", "direct")
         assert rpc("bi", "-json", "pool")["balancer"]["override"]["target"] == "direct"
