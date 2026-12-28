@@ -1,0 +1,8 @@
+{
+  "inbounds": [
+    {"tag": "local", "protocol": "socks", "listen": "127.0.0.1", "port": 0}
+  ],
+  "outbounds": [
+    {"tag": "direct", "protocol": "freedom"}
+  ]
+}
