@@ -31,9 +31,12 @@ def main():
         raise RuntimeError(f"Found {len(symbols)} declarations, missing exports {missing}")
 
     version = (dll.xray_ffi_version_major(), dll.xray_ffi_version_minor())
-    if version[0] != 1 or version[1] < 20:
+    if version[0] != 1 or version[1] < 21:
         raise RuntimeError(f"Incompatible ABI {version}")
     dll.xray_ffi_capabilities.restype = ctypes.c_uint64
+    caps = dll.xray_ffi_capabilities()
+    if caps & (1 << 6) or not caps & (1 << 5):
+        raise RuntimeError("expected Windows TUN packet I/O without Unix fd support")
     print(f"ABI {version[0]}.{version[1]}, {len(symbols)} exports, "
           f"capabilities {dll.xray_ffi_capabilities():#x}")
 

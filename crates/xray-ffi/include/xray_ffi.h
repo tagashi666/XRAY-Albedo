@@ -563,7 +563,10 @@ XrayStatus xray_core_set_startup_probe(
 XrayStatus xray_core_preflight_startup_probe(
     XrayCoreHandle *handle,
     XrayError **error);
-/* Reconfiguring the same numeric fd transfers packet format and close policy
+/* Unix only. Check XRAY_FFI_CAPABILITY_TUN_FD before calling. Other targets
+ * return INVALID_ARGUMENT without taking ownership. Use the packet API for
+ * Wintun, never a Windows HANDLE cast to an fd.
+ * Reconfiguring the same numeric fd transfers packet format and close policy
  * without closing it. Replacing it with a different fd closes the old fd when
  * its previous policy was XRAY_TUN_FD_CLOSE_POLICY_OWNED. */
 XrayStatus xray_core_set_tun_fd(

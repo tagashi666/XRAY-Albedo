@@ -779,7 +779,11 @@ fn ffi_reports_exact_current_capabilities() {
         | XRAY_FFI_CAPABILITY_STARTUP_PROBE
         | XRAY_FFI_CAPABILITY_FILE_LOGGING
         | XRAY_FFI_CAPABILITY_TUN_PACKET_IO
-        | XRAY_FFI_CAPABILITY_TUN_FD
+        | if cfg!(unix) {
+            XRAY_FFI_CAPABILITY_TUN_FD
+        } else {
+            0
+        }
         | XRAY_FFI_CAPABILITY_TUN_BATCH_POLL
         | XRAY_FFI_CAPABILITY_TUN_RUNTIME_PROFILES
         | XRAY_FFI_CAPABILITY_DNS_BOOTSTRAP_POLICY
@@ -809,6 +813,10 @@ fn ffi_reports_exact_current_capabilities() {
         | xray_ffi::XRAY_FFI_CAPABILITY_MEMORY_PRESSURE;
 
     assert_eq!(xray_ffi::XRAY_FFI_CAPABILITY_NETWORK_CHANGE, 1 << 32);
+    assert_eq!(
+        xray_ffi_capabilities() & XRAY_FFI_CAPABILITY_TUN_FD != 0,
+        cfg!(unix)
+    );
     assert_eq!(XRAY_FFI_CAPABILITIES, expected);
     assert_eq!(xray_ffi_capabilities(), expected);
     assert_eq!(xray_ffi_capabilities() & (1 << 63), 0);
@@ -1135,6 +1143,19 @@ fn ffi_atomically_replaces_routing_policy_and_preserves_failed_revision() {
         XrayStatus::ConfigError
     );
     assert_error(&mut err, XrayStatus::ConfigError, "unknown outbound");
+    let unsafe_rule = CString::new(
+        r#"{"routing":{"rules":[{"network":"tcp","process":["absent"],"outboundTag":"direct"}]}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        unsafe { xray_core_replace_routing_policy_json(core, unsafe_rule.as_ptr(), &mut err) },
+        XrayStatus::ConfigError
+    );
+    assert_error(
+        &mut err,
+        XrayStatus::ConfigError,
+        "$.routing.rules[0].process",
+    );
     let retained = read_snapshot_json(core, xray_core_routing_policy_snapshot_json, &mut err);
     assert_eq!(retained["revision"], 1);
 

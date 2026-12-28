@@ -77,7 +77,11 @@ pub const XRAY_FFI_CAPABILITIES: u64 = XRAY_FFI_CAPABILITY_CONFIG_WARNINGS
     | XRAY_FFI_CAPABILITY_STARTUP_PROBE
     | XRAY_FFI_CAPABILITY_FILE_LOGGING
     | XRAY_FFI_CAPABILITY_TUN_PACKET_IO
-    | XRAY_FFI_CAPABILITY_TUN_FD
+    | if cfg!(unix) {
+        XRAY_FFI_CAPABILITY_TUN_FD
+    } else {
+        0
+    }
     | XRAY_FFI_CAPABILITY_TUN_BATCH_POLL
     | XRAY_FFI_CAPABILITY_TUN_RUNTIME_PROFILES
     | XRAY_FFI_CAPABILITY_DNS_BOOTSTRAP_POLICY
@@ -2432,6 +2436,16 @@ unsafe fn xray_core_set_tun_fd_inner(
         return XrayStatus::RuntimeError;
     }
 
+    if !cfg!(unix) {
+        unsafe {
+            set_error(
+                error,
+                XrayStatus::InvalidArgument,
+                "TUN file descriptors require Unix; use the TUN packet API on this platform",
+            );
+        }
+        return XrayStatus::InvalidArgument;
+    }
     let replacement = TunFdConfig::new(fd, packet_format.into(), close_policy.into());
     if let Some(old) = handle.tun_fd_config.replace(replacement) {
         // Reconfiguring the same descriptor transfers its current ownership

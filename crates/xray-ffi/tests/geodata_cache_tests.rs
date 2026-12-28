@@ -70,9 +70,23 @@ fn ffi_calls_that_drop_a_configuration_keep_the_cache_within_its_budget() {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("geoip.dat"), big_geoip_data()).unwrap();
-    // A file that changed within two seconds of being opened is not cached
-    // for the process.
-    std::thread::sleep(Duration::from_millis(2_100));
+    // The cache checks wall-clock age, whereas sleep uses the monotonic
+    // clock. A VM resynchronizing its clock can wake up before the file
+    // has actually aged two seconds. Wait for the cache's precondition.
+    let written = std::time::SystemTime::now().max(
+        std::fs::metadata(dir.join("geoip.dat"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while written.elapsed().unwrap_or_default() < Duration::from_millis(2_100) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "GeoIP fixture clock did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let dir_c = CString::new(dir.to_string_lossy().as_bytes()).unwrap();
     let rule = r#"{"type":"field","ip":["geoip:big"],"outboundTag":"direct"}"#;
 

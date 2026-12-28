@@ -48,6 +48,9 @@ impl TunFdConfig {
     }
 
     pub fn close_if_owned(&self) {
+        // Unsupported platforms cannot take ownership of a TUN fd.
+        // In particular a Wintun handle is not a Windows CRT descriptor.
+        #[cfg(unix)]
         if self.close_policy == TunFdClosePolicy::Owned && self.fd >= 0 {
             unsafe {
                 libc::close(self.fd);
@@ -1633,8 +1636,7 @@ mod platform {
     pub struct TunFdRuntime;
 
     impl TunFdRuntime {
-        pub fn start(config: TunFdConfig, _tun: Arc<TunEndpoint>) -> io::Result<Self> {
-            config.close_if_owned();
+        pub fn start(_config: TunFdConfig, _tun: Arc<TunEndpoint>) -> io::Result<Self> {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "fd-backed TUN is only supported on Unix platforms",
