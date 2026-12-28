@@ -8,20 +8,27 @@
 
 [Исходники обоих клиентов и ядра одним ZIP](https://github.com/tagashi666/XRAY-Albedo/archive/26ff1e207ced95bf5502a49c8efc023dd281ab48.zip) · [Мобильные сборки GitHub Actions](https://github.com/tagashi666/XRAY-Albedo/actions/runs/52278419520)
 
-В ZIP исходников есть проект Xcode, код Android, скрипты и тесты. APK для Android и проект Xcode с готовым ядром для iPhone скачиваются отдельно из Actions. Для скачивания этих комплектов войдите в GitHub, откройте **Artifacts** выбранного запуска и распакуйте нужный ZIP целиком. GitHub хранит сборки 30 дней.
+В ZIP исходников есть проект Xcode, код Android, скрипты и тесты. Собранные комплекты публикуются по мере завершения заданий GitHub Actions. Для скачивания этих комплектов войдите в GitHub, откройте **Artifacts** выбранного запуска и распакуйте нужный ZIP целиком. GitHub хранит сборки 30 дней.
 
-| Нужен | Имя архива в Actions | С чего начать |
+| Комплект | Скачать ZIP | С чего начать |
 |---|---|---|
-| Android, ручная установка | `XRAY-Albedo-Android` | Установить `XRAY-Albedo-Android.apk` |
-| iPhone, проект Xcode | `XRAY-Albedo-iPhone` | На Mac открыть `START.md`, настроить подпись |
-| Android, автоматизация | `XRAY-Albedo-Android-Lab` | Использовать только на выделенном устройстве |
+| Android | [APK и инструкции](https://github.com/tagashi666/XRAY-Albedo/actions/runs/52278419520/artifacts/18043028259) | Установить `XRAY-Albedo-Android.apk` |
+| iPhone | [Проект и исходники ядра](https://github.com/tagashi666/XRAY-Albedo/archive/26ff1e207ced95bf5502a49c8efc023dd281ab48.zip) | На Mac [собрать и подписать](docs/testing-iphone.md) |
+| Android Lab | [Стенд с ADB](https://github.com/tagashi666/XRAY-Albedo/actions/runs/52278419520/artifacts/18043439223) | Использовать только на выделенном устройстве |
 
-Комплекты появляются по мере завершения заданий. Пока нужного архива нет, можно [скачать исходники](https://github.com/tagashi666/XRAY-Albedo/archive/26ff1e207ced95bf5502a49c8efc023dd281ab48.zip) и собрать приложение по [инструкции Android](docs/testing-android.md) или [инструкции iPhone](docs/testing-iphone.md).
+<details>
+<summary>SHA-256 архивов GitHub Actions</summary>
+
+```text
+2550e808de3b001f22fd96dc1d398adb4b065b536d47979ae20114c73e76b8eb  XRAY-Albedo-Android.zip
+478acd7011cd20264dc2f2e4ee06ae941455b4b93ba33921385507f8e61f932b  XRAY-Albedo-Android-Lab.zip
+```
+
+</details>
 
 ## Что проверить
 
-В комплектах Android и iPhone есть манифесты испытаний. Если вы скачали исходники, создайте манифесты по [инструкции](docs/testing-mobile-stress.md#набор-испытаний).
-Для повторения замеров памяти откройте [инструкцию по стресс-тестам](docs/testing-mobile-stress.md).
+Манифесты испытаний входят в комплекты Actions. Если вы скачали исходники, создайте их по [инструкции по стресс-тестам](docs/testing-mobile-stress.md#набор-испытаний).
 Сначала используйте `ios-smoke.jsonl` или `android-smoke.jsonl` с 11 запусками.
 Для полного сравнения используйте `ios-full.jsonl` или `android-full.jsonl` с 170 запусками.
 Для сопоставимости с исходной серией на iPhone сохраните тот же генератор нагрузки, ретранслятор и Swift-мост. В комплекте есть [сборщик событий](tests/mobile/PacketTunnelTrace.swift) и [анализатор](scripts/mobile_stress.py).
@@ -38,9 +45,9 @@
 | Телефон | Артефакт в GitHub Actions | Первый запуск |
 |---|---|---|
 | Android 7.0+ | **XRAY-Albedo-Android** | Установите `XRAY-Albedo-Android.apk`, откройте XRAY Albedo, сохраните ссылку. [Инструкция для Android](docs/testing-android.md) |
-| iPhone с iOS 15+ | **XRAY-Albedo-iPhone** | На Mac из папки распакованного архива запустите `bash scripts/prepare-iphone.sh --prebuilt --configure TEAM_ID BUNDLE_PREFIX` со своими значениями. Откройте Xcode, выберите XrayClient и физический iPhone. [Подпись и запуск](docs/testing-iphone.md) |
+| iPhone с iOS 15+ | **XRAY-Albedo-iPhone** | На Mac для исходников выполните `bash scripts/prepare-iphone.sh --setup --configure TEAM_ID BUNDLE_PREFIX`. В готовом комплекте из Actions используйте `--prebuilt` вместо `--setup`. Откройте Xcode, выберите XrayClient и физический iPhone. [Подпись и запуск](docs/testing-iphone.md) |
 
-Архив iPhone содержит готовое ядро для устройства и проект. Приложение и
+Готовый комплект iPhone появится в Actions после успешной сборки. Приложение и
 расширение Packet Tunnel нужно подписать в Xcode с доступом к Network
 Extensions. **Одного iPhone без подписанной сборки недостаточно.** При
 отсутствии у тестера Mac и команды Apple Developer владелец приложения
