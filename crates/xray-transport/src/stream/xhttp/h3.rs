@@ -61,11 +61,11 @@ const CONNECTION_FLOW_CONTROL_MULTIPLIER: f64 = 1.5;
 /// into each slot it fills. Thirty-two downloads from Xray-core on Linux
 /// kept 43 MiB of these buffers resident, and glibc's `calloc` zeroes a
 /// reused one in full. Batches of eight down to one datagram moved as many
-/// bytes as 32 within run-to-run noise, with GRO and without it; with four,
-/// those downloads kept 2 MiB resident, and no endpoint's buffer exceeds
-/// 368 KiB.
+/// bytes as 32 within run-to-run noise. Keep four slots on plain sockets.
+/// With GRO a single slot already holds a complete aggregate, and using
+/// four can touch 368 KiB per endpoint on every new wave of handshakes.
 const XHTTP_RECEIVE_BATCH: usize = 4;
-/// A constrained host keeps one datagram slot. On Android and Linux one
+/// A constrained host or a GRO socket keeps one slot. On Android and Linux one
 /// such slot still receives the full GRO aggregate (up to 92 KiB).
 const CONSTRAINED_XHTTP_RECEIVE_BATCH: usize = 1;
 
@@ -1612,9 +1612,7 @@ fn rebind_carrier(
     };
     endpoint.rebind_abstract(match kind {
         // Keep the receive batch every XHTTP endpoint starts with.
-        CarrierSocket::Streams => {
-            crate::quic_receive_batch::cap(socket, xhttp_receive_batch(memory_class()))
-        }
+        CarrierSocket::Streams => cap_stream_batch(socket),
         CarrierSocket::Datagrams => socket,
     })
 }
@@ -1808,7 +1806,7 @@ pub(crate) async fn connect_quic_transport_with_datagrams(
     // A mobile Hysteria client also has one endpoint *per outbound*.
     // Keep GRO support, but avoid the default batch of 32 GRO buffers.
     let socket = if datagram_buffers.is_none() {
-        crate::quic_receive_batch::cap(socket, xhttp_receive_batch(memory_class()))
+        cap_stream_batch(socket)
     } else if switch.is_some() && crate::mobile_budget::Budget::current().is_mobile() {
         crate::quic_receive_batch::cap(socket, 1)
     } else {
@@ -2099,11 +2097,24 @@ fn quinn_varint(name: &'static str, value: u64) -> Result<VarInt, H3Error> {
     })
 }
 
-fn xhttp_receive_batch(class: MemoryClass) -> usize {
-    match class {
-        MemoryClass::Standard => XHTTP_RECEIVE_BATCH,
-        MemoryClass::Constrained => CONSTRAINED_XHTTP_RECEIVE_BATCH,
+fn cap_stream_batch(socket: Arc<dyn quinn::AsyncUdpSocket>) -> Arc<dyn quinn::AsyncUdpSocket> {
+    let batch = xhttp_receive_batch(memory_class(), socket.max_receive_segments());
+    crate::quic_receive_batch::cap(socket, batch)
+}
+
+fn xhttp_receive_batch(class: MemoryClass, segments: usize) -> usize {
+    match (class, segments) {
+        (MemoryClass::Standard, 1) => XHTTP_RECEIVE_BATCH,
+        _ => CONSTRAINED_XHTTP_RECEIVE_BATCH,
     }
+}
+
+#[test]
+fn xhttp_uses_one_full_aggregate_for_gro_and_keeps_plain_socket_batching() {
+    assert_eq!(xhttp_receive_batch(MemoryClass::Standard, 64), 1);
+    assert_eq!(xhttp_receive_batch(MemoryClass::Standard, 1), 4);
+    assert_eq!(xhttp_receive_batch(MemoryClass::Constrained, 64), 1);
+    assert_eq!(xhttp_receive_batch(MemoryClass::Constrained, 1), 1);
 }
 
 // Match the bounded carrier buffer request used by the Go QUIC references.

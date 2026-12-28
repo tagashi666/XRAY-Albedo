@@ -2749,6 +2749,10 @@ struct H2IdleSlots(Arc<Semaphore>);
 // must not leave the entire peak open until the next request. This limit
 // is shared by the core and applies only after the last active lease ends.
 const DESKTOP_H3_IDLE_LIMIT: usize = 32;
+// Adjacent waves should reuse the just-completed handshakes. Immediately
+// destroying every surplus endpoint makes the allocator repeatedly clear
+// the whole receive buffer for the next burst.
+const DESKTOP_H3_BURST_GRACE: Duration = Duration::from_secs(5);
 struct DesktopH3IdleSlots(Arc<Semaphore>);
 
 enum IdlePool {
@@ -2809,9 +2813,15 @@ impl PoolIdle {
         }
         let slot = self.slots().try_acquire_owned().ok();
         let reusable = slot.is_some();
+        let desktop_burst = !reusable && matches!(self.pool, IdlePool::DesktopH3(_));
         let pressure = self.budget.wait_for_pressure();
         let owner = Arc::downgrade(lifecycle);
-        let deadline = Instant::now() + self.timeout;
+        let deadline = Instant::now()
+            + if desktop_burst {
+                self.timeout.min(DESKTOP_H3_BURST_GRACE)
+            } else {
+                self.timeout
+            };
         let generation = Arc::new(());
         let expected = generation.clone();
         let task = self.runtime.spawn(async move {
@@ -2819,7 +2829,7 @@ impl PoolIdle {
                 // A shared dial may finish after every waiter cancelled.
                 // Let the first checkout win even under memory pressure.
                 tokio::time::sleep_until(deadline).await;
-            } else if reusable {
+            } else if reusable || desktop_burst {
                 tokio::select! {
                     () = tokio::time::sleep_until(deadline) => {}
                     () = pressure => {}
