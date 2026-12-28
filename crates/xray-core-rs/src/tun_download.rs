@@ -33,10 +33,15 @@ pub(super) async fn read_remote_batch<R: AsyncRead + Unpin>(
         let budget = Budget::current();
         let slot = if !budget.is_mobile() {
             None
-        } else if let Some(slot) = budget.try_reserve(Category::TunTcp, limit) {
-            waiting = None;
+        } else if let Some(slot) = waiting
+            .is_none()
+            .then(|| budget.try_reserve(Category::TunTcp, limit))
+            .flatten()
+        {
             Some(slot)
         } else {
+            // A release can already have assigned this waiter its credit.
+            // Poll that request through completion, including spurious wakes.
             if waiting.is_none() {
                 waiting = Some(Box::pin(budget.reserve(Category::TunTcp, limit)));
             }

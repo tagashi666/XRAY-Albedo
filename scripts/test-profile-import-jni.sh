@@ -25,7 +25,7 @@ native_dir="$(cd "$native_dir" && pwd -P)"
 platform/android/gradlew -p platform/android :xraymobile:testDebugUnitTest \
   "-PxrayNativeImportLibraryPath=$test_root:$native_dir" \
   --tests '*XrayProfileImporter*' --tests '*XrayOutboundProbeNative*' --tests '*XrayHysteriaNative*' \
-  --tests '*XrayTunAdmissionNative*' --tests '*XrayNetworkChangeNative*' \
+  --tests '*XrayTunAdmissionNative*' --tests '*XrayNetworkChangeNative*' --tests '*XrayMemoryPressure*' \
   --tests '*XrayStartupProbePreflight*' --tests '*XrayGeodataNative*' --tests '*XrayTunStatsNative*' \
   --tests '*XrayTunMtuNative*' --tests '*XrayRuntimeWorkerThreadsNative*' \
   --console=plain "$@"

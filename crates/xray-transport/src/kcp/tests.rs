@@ -125,6 +125,29 @@ async fn mobile_send_waits_for_another_engines_quota_then_delivers_exact_bytes()
 }
 
 #[tokio::test]
+async fn mobile_cancelled_write_does_not_hold_a_smaller_retry_behind_its_grant() {
+    let budget = Budget::low_memory();
+    let (peer, _) = echo_peer(Vec::new()).await;
+    let mut stream = budget
+        .scope(connect(&[peer], None, &config(vec![]), None, None))
+        .await
+        .unwrap();
+    let held = budget
+        .try_reserve(Category::KcpTx, budget.limit(Category::KcpTx) - 256)
+        .unwrap();
+    assert!(futures_util::poll!(Box::pin(stream.write(&[7; 1024]))).is_pending());
+    assert_eq!(within(stream.write(b"ok")).await.unwrap(), 2);
+    let mut reply = [0; 2];
+    within(stream.read_exact(&mut reply)).await.unwrap();
+    assert_eq!(&reply, b"ok");
+    // Keep the stream open after cancelling a second write. Even when
+    // there is room again no unpolled write should own a grant.
+    assert!(futures_util::poll!(Box::pin(stream.write(&[8; 1024]))).is_pending());
+    drop(held);
+    assert_eq!(budget.snapshot().by_category[Category::KcpTx as usize], 0);
+}
+
+#[tokio::test]
 async fn mobile_idle_engines_are_charged_until_the_driver_stops() {
     let budget = Budget::mobile();
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();

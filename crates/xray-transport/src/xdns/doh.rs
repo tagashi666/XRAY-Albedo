@@ -231,6 +231,15 @@ async fn doh_request(shared: &DohShared, query: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 impl Resolver for DohResolver {
+    #[cfg(test)]
+    fn retry_after_deadline(&self) -> Option<SystemTime> {
+        *self
+            .shared
+            .cooldown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     fn send(&self, query: Vec<u8>) {
         if !self.shared.closed.load(Ordering::Acquire) {
             let _ = self.shared.send.send(query);

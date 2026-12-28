@@ -349,6 +349,10 @@ impl H2Client {
             .ready()
             .await
             .map_err(|source| protocol_error("connection is not ready", source))?;
+        let registration = self
+            .streams
+            .as_ref()
+            .map(|streams| streams.registration_guard());
         let (response, send) = send_request
             .send_request(request, end_on_headers)
             .map_err(|source| protocol_error("request HEADERS could not be sent", source))?;
@@ -359,13 +363,19 @@ impl H2Client {
             Carries::Download => streams.register(id),
             Carries::Status => streams.register_status_only(id),
         });
-        let shared = Arc::new(SharedSend::new(send, end_on_headers));
+        drop(registration);
+        let shared = Arc::new(SharedSend::new(send, response, end_on_headers));
+        if let Some(unread) = &unread {
+            // Until open() installs the body handler, the unpolled response
+            // can itself own a queue of DATA.
+            let pending = Arc::clone(&shared);
+            unread.on_reset(Box::new(move |_| pending.cancel_pending()));
+        }
         Ok((
             H2Upload {
                 shared: Arc::clone(&shared),
             },
             H2PendingResponse {
-                response: Some(response),
                 shared,
                 response_is_bodyless,
                 cancel_on_drop: true,
@@ -777,10 +787,28 @@ impl MobileRead {
             }
         }
         let wait = self.waiting.get_or_insert_with(|| {
-            Box::pin(
-                self.budget
-                    .reserve(self.category, counter.frame_left().min(FRAME)),
-            )
+            let room = self
+                .budget
+                .reserve(self.category, counter.frame_left().min(FRAME));
+            let gate = self.streams.gate().clone();
+            Box::pin(async move {
+                tokio::pin!(room);
+                // Other categories can exhaust the Core before this gate
+                // closes. Its usual stall watch then sleeps indefinitely.
+                // Only intervene if this DATA frame actually waited a full
+                // stall interval and there are unread queues to release.
+                loop {
+                    tokio::select! {
+                        biased;
+                        grant = &mut room => return grant,
+                        () = tokio::time::sleep(read_gate::STALL_AFTER) => {
+                            if gate.unread() > 0 {
+                                gate.check(Instant::now(), read_gate::Check::Frozen);
+                            }
+                        }
+                    }
+                }
+            })
         });
         let grant = ready!(wait.as_mut().poll(cx)).expect("one H2 frame fits the category");
         self.waiting = None;
@@ -794,7 +822,7 @@ impl MobileRead {
 
     pub(crate) fn finish(&mut self, counter: &FrameCounter, data: usize) {
         let unused = self.prepaid - data;
-        self.prepaid = if counter.control_span() == 0 {
+        self.prepaid = if counter.partial_data() {
             unused.min(counter.frame_left())
         } else {
             0
@@ -1021,6 +1049,7 @@ enum SendPhase {
 #[derive(Debug)]
 struct SendState {
     stream: SendStream<Bytes>,
+    pending: Option<ResponseFuture>,
     phase: SendPhase,
 }
 
@@ -1030,10 +1059,11 @@ struct SharedSend {
 }
 
 impl SharedSend {
-    fn new(stream: SendStream<Bytes>, ended: bool) -> Self {
+    fn new(stream: SendStream<Bytes>, response: ResponseFuture, ended: bool) -> Self {
         Self {
             state: Mutex::new(SendState {
                 stream,
+                pending: Some(response),
                 phase: if ended {
                     SendPhase::Ended
                 } else {
@@ -1045,6 +1075,22 @@ impl SharedSend {
 
     fn lock(&self) -> Result<MutexGuard<'_, SendState>, H2Error> {
         self.state.lock().map_err(|_| H2Error::StatePoisoned)
+    }
+
+    fn cancel_pending(&self) {
+        self.cancel();
+        let pending = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .take();
+        if let Some(response) = pending {
+            // RST_STREAM doesn't free DATA already queued by h2 while the
+            // upload handle lives. If HEADERS arrived, dropping RecvStream
+            // clears that queue immediately. Never wait for new HEADERS.
+            drop(response.now_or_never());
+        }
     }
 
     fn cancel(&self) {
@@ -1279,7 +1325,6 @@ impl AsyncWrite for H2Upload {
 /// Dropping this value cancels the request, including a live upload half.
 #[derive(Debug)]
 pub struct H2PendingResponse {
-    response: Option<ResponseFuture>,
     shared: Arc<SharedSend>,
     response_is_bodyless: bool,
     cancel_on_drop: bool,
@@ -1290,9 +1335,10 @@ pub struct H2PendingResponse {
 impl H2PendingResponse {
     /// Waits for and validates the final response HEADERS.
     pub async fn open(mut self) -> Result<H2ResponseBody, H2Error> {
-        let Some(response) = self.response.take() else {
+        let response = self.shared.lock()?.pending.take();
+        let Some(response) = response else {
             self.cancel_on_drop = false;
-            return Err(H2Error::ResponseConsumed);
+            return Err(H2Error::RequestBodyReset);
         };
         let response = match response.await {
             Ok(response) => response,
@@ -1379,7 +1425,7 @@ impl H2PendingResponse {
 impl Drop for H2PendingResponse {
     fn drop(&mut self) {
         if self.cancel_on_drop {
-            self.shared.cancel();
+            self.shared.cancel_pending();
         }
     }
 }
@@ -1396,7 +1442,6 @@ pub struct H2ResponseBody {
     received: Option<Arc<Mutex<ReceivedBody>>>,
     flow: Option<FlowControl>,
     drain: Option<JoinHandle<()>>,
-    pending: Bytes,
     trailers: Option<HeaderMap>,
     eof: bool,
     failure: Option<String>,
@@ -1520,7 +1565,9 @@ async fn drain_response(mut recv: RecvStream, received: Arc<Mutex<ReceivedBody>>
         }
     };
     let mut guard = lock_received(&received);
-    guard.end = Some(end);
+    // A gate reset can race the peer's FIN. Never turn discarded DATA into
+    // a successful, truncated response.
+    guard.end.get_or_insert(end);
     if let Some(reader) = guard.reader.take() {
         reader.wake();
     }
@@ -1539,7 +1586,6 @@ impl H2ResponseBody {
                 received: None,
                 flow: None,
                 drain: None,
-                pending: Bytes::new(),
                 trailers: None,
                 eof: true,
                 failure: None,
@@ -1556,7 +1602,6 @@ impl H2ResponseBody {
             received: Some(received),
             flow: Some(flow),
             drain: Some(drain),
-            pending: Bytes::new(),
             trailers: None,
             eof: false,
             failure: None,
@@ -1628,24 +1673,23 @@ impl AsyncRead for H2ResponseBody {
 
         let mut copied = 0;
         loop {
-            if !this.pending.is_empty() {
-                let take = this.pending.len().min(output.remaining());
-                output.put_slice(&this.pending[..take]);
-                this.pending = this.pending.slice(take..);
-                copied += take;
-                if output.remaining() == 0 {
-                    break;
-                }
-                continue;
-            }
             let Some(received) = this.received.as_ref() else {
                 this.eof = true;
                 break;
             };
             let mut guard = lock_received(received);
             if let Some(chunk) = guard.pop() {
-                drop(guard);
-                this.pending = chunk;
+                let take = chunk.len().min(output.remaining());
+                output.put_slice(&chunk[..take]);
+                copied += take;
+                // Keep the tail visible to the reset handler. It must drop
+                // this allocation and release its flow credit with the rest.
+                if take < chunk.len() {
+                    guard.chunks.push_front(chunk.slice(take..));
+                }
+                if output.remaining() == 0 {
+                    break;
+                }
                 continue;
             }
             if copied > 0 {
@@ -1769,6 +1813,53 @@ mod tests {
         unread.consumed(1);
         assert_eq!(budget.snapshot().used, 3);
         drop(unread);
+        assert_eq!(budget.snapshot().used, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mobile_h2_frees_stalled_data_when_the_core_fills_before_the_gate() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let budget = Budget::low_memory();
+        let gate = ReadGate::new(budget.limit(Category::H2));
+        let streams = ConnectionStreams::new(gate.clone());
+        let stalled = streams.register(1);
+        let live = streams.register(3);
+        let (socket, mut peer) = tokio::io::duplex(128);
+        let (mut client, _) = WatchedIo::new(
+            Box::new(socket),
+            false,
+            Some(streams),
+            Some(budget.clone()),
+            None,
+        );
+        peer.write_all(&[0, 0, 4, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4])
+            .await
+            .unwrap();
+        client.read_exact(&mut [0; 9]).await.unwrap();
+        assert_eq!(budget.snapshot().used, 0, "a header alone pins no payload");
+        client.read_exact(&mut [0; 4]).await.unwrap();
+        assert_eq!(gate.unread(), 4);
+        assert!(!gate.is_closed());
+        let held = [
+            budget.try_reserve(Category::TunTcp, 8 << 20).unwrap(),
+            budget.try_reserve(Category::Grpc, 6 << 20).unwrap(),
+            budget.try_reserve(Category::TunPacket, 1 << 20).unwrap(),
+            budget.try_reserve(Category::TunUdp, (1 << 20) - 4).unwrap(),
+        ];
+        assert_eq!(budget.snapshot().used, budget.snapshot().limit);
+        peer.write_all(&[0, 0, 4, 0, 0, 0, 0, 0, 3, 5, 6, 7, 8])
+            .await
+            .unwrap();
+        client.read_exact(&mut [0; 9]).await.unwrap();
+        let mut payload = [0; 4];
+        tokio::time::timeout(read_gate::STALL_AFTER * 2, client.read_exact(&mut payload))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload, [5, 6, 7, 8]);
+        assert_eq!(gate.resets(), 1);
+        assert_eq!(gate.unread(), 4);
+        drop((held, stalled, live));
         assert_eq!(budget.snapshot().used, 0);
     }
 

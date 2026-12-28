@@ -689,6 +689,40 @@ async fn mobile_fails_a_refused_dial_with_reset_and_releases_the_slot() {
     core.stop().await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn unrelated_packets_cannot_postpone_a_mobile_upload_credit_retry() {
+    let (stream, mut peer) = tokio::io::duplex(128);
+    let mut core = core_dialing(stream, "", TunRuntimeProfile::LowMemory).await;
+    let tun = core.tun();
+    let server = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 20), 443);
+    let (seq, ack) = open_tcp_flow(tun, server).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let budget = core.transport_dialer.mobile_budget().clone();
+    let remaining =
+        budget.limit(Category::TunTcp) - budget.snapshot().by_category[Category::TunTcp as usize];
+    let full = budget.try_reserve(Category::TunTcp, remaining).unwrap();
+    tun.push_inbound(tcp_segment(server, seq, ack, TCP_PSH | TCP_ACK, b"request"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(budget.snapshot().denied > 0);
+    drop(full);
+    for _ in 0..10 {
+        // Wake the selector more often than its relative 25 ms sleep.
+        tun.push_inbound(Bytes::from_static(b"unrelated"))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut buf = [0; 7];
+    timeout(Duration::from_millis(1), peer.read_exact(&mut buf))
+        .await
+        .expect("credit retry was postponed by unrelated input")
+        .unwrap();
+    assert_eq!(&buf, b"request");
+    core.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn mobile_burst_keeps_older_connections_alive_across_network_change() {
     for (profile, base, limit) in [
@@ -736,6 +770,43 @@ async fn mobile_burst_keeps_older_connections_alive_across_network_change() {
         core.stop().await.unwrap();
         assert_eq!(core.tun().stats().await.tun_tcp_budget_bytes, 0);
     }
+}
+
+#[tokio::test]
+async fn mobile_dropped_first_udp_datagrams_leave_no_tasks_or_flow_evictions() {
+    let mut core = core_dialing_many(vec![], "", TunRuntimeProfile::LowMemory).await;
+    let budget = core.transport_dialer.mobile_budget().clone();
+    let tun = core.tun();
+    let guard = budget
+        .try_reserve(Category::TunUdp, budget.limit(Category::TunUdp))
+        .unwrap();
+    let echo = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = echo.local_addr().unwrap().port();
+    let packet = |id| {
+        build_ipv4_udp_packet(CLIENT, CLIENT_PORT + id, Ipv4Addr::LOCALHOST, port, b"udp").unwrap()
+    };
+    timeout(Duration::from_secs(5), async {
+        for id in 0..600u16 {
+            tun.push_inbound_waiting(packet(id)).await.unwrap();
+        }
+        while tun.stats().await.udp_budget_drops < 600 {
+            tokio::task::yield_now().await;
+        }
+        let stats = tun.stats().await;
+        assert_eq!(stats.active_udp_flows, 0);
+        assert_eq!(stats.udp_evicted_flows, 0);
+        assert_eq!(stats.udp_queued_bytes, 0);
+        drop(guard);
+        tun.push_inbound(packet(0)).await.unwrap();
+        let mut data = [0; 8];
+        let (len, _) = echo.recv_from(&mut data).await.unwrap();
+        assert_eq!(&data[..len], b"udp");
+        assert_eq!(tun.stats().await.active_udp_flows, 1);
+    })
+    .await
+    .expect("UDP must open normally after credit is restored");
+    core.stop().await.unwrap();
+    assert_eq!(core.tun().stats().await.tun_udp_budget_bytes, 0);
 }
 
 #[tokio::test]
@@ -819,6 +890,48 @@ impl xray_transport::ResolvedTcpConnector for DelayedDials {
         self.peers.send((target.port, peer)).unwrap();
         Ok(Box::new(client))
     }
+}
+
+#[tokio::test]
+async fn reset_during_handshake_does_not_lend_its_bridge_to_the_next_syn() {
+    let (peers, mut connected) = mpsc::unbounded_channel();
+    let connector = Arc::new(DelayedDials {
+        release: Semaphore::new(2),
+        peers,
+    });
+    let mut core = core_with_connector(connector, "", TunRuntimeProfile::Mobile).await;
+    let tun = core.tun();
+    let addr = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 70), 443);
+    timeout(Duration::from_secs(3), async {
+        tun.push_inbound(tcp_segment(addr, 1000, 0, TCP_SYN, &[]))
+            .await
+            .unwrap();
+        let (_, syn, _) = receive_segment(tun, |flags, _| flags & TCP_SYN != 0).await;
+        let (_, mut old) = connected.recv().await.unwrap();
+        // Both packets can be drained on a single turn of the stack.
+        tun.push_inbound(tcp_segment(
+            addr,
+            1001,
+            syn.wrapping_add(1),
+            TCP_RST | TCP_ACK,
+            &[],
+        ))
+        .await
+        .unwrap();
+        let (seq, ack) = open_tcp_flow(tun, addr).await;
+        let (_, mut fresh) = connected.recv().await.unwrap();
+        tun.push_inbound(tcp_segment(addr, seq, ack, TCP_ACK | TCP_PSH, b"new"))
+            .await
+            .unwrap();
+        let mut buf = [0; 3];
+        assert_eq!(old.read(&mut buf).await.unwrap(), 0);
+        fresh.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"new");
+        assert_eq!(tun.stats().await.active_tcp_flows, 1);
+    })
+    .await
+    .expect("a reset half-open socket must be replaced with a fresh bridge");
+    core.stop().await.unwrap();
 }
 
 #[tokio::test]

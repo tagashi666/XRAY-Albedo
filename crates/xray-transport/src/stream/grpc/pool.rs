@@ -468,7 +468,7 @@ impl GrpcConnectionPool {
         generation: u64,
     ) {
         let pool = Arc::downgrade(self);
-        let timeout = idle.idle_timeout(self.connection_idle_timeout);
+        let timeout = self.connection_idle_timeout;
         tokio::spawn(async move {
             let mut following = true;
             loop {
@@ -487,17 +487,16 @@ impl GrpcConnectionPool {
                     return;
                 };
                 let mut state = pool.state.lock().await;
-                let current = matches!(
-                    &*state,
-                    PoolState::Ready(connection, _) if idle.watches(connection)
-                );
-                if !current {
+                let PoolState::Ready(connection, _) = &*state else {
+                    return;
+                };
+                if !idle.watches(connection) {
                     return;
                 }
                 // A call may have opened between the timer firing and this
                 // task acquiring the pool lock. Recheck under the same lock
                 // every call opening uses before retiring the slot.
-                if network_changed || idle.has_been_idle_for(timeout) {
+                if network_changed || connection.has_been_idle_for(timeout) {
                     *state = PoolState::Empty;
                     return;
                 }

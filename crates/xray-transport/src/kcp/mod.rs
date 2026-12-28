@@ -477,7 +477,14 @@ impl Shared {
 /// terminates as Xray's does, in the background.
 pub struct KcpStream {
     shared: Arc<Shared>,
-    waiting: Option<Pin<Box<dyn std::future::Future<Output = Option<Reservation>> + Send>>>,
+    waiting: Option<PendingWrite>,
+}
+
+struct PendingWrite {
+    input_len: usize,
+    // The owner may cancel a write and keep only reading. A readiness
+    // notification must never pin transmit credit in an unpolled stream.
+    ready: Pin<Box<dyn std::future::Future<Output = bool> + Send>>,
 }
 
 impl std::fmt::Debug for KcpStream {
@@ -573,31 +580,36 @@ impl AsyncWrite for KcpStream {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        // A cancelled poll has committed no data. Its successor may need
+        // much less room, even while the original request cannot fit.
+        if this
+            .waiting
+            .as_ref()
+            .is_some_and(|w| w.input_len != data.len())
+        {
+            this.waiting = None;
+        }
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let this = self.get_mut();
         loop {
             let mut inner = this.shared.lock();
-            let grant = if inner.engine.state() == State::Active {
+            if inner.engine.state() == State::Active {
                 if let Some(waiting) = &mut this.waiting {
                     inner.writer = Some(cx.waker().clone());
                     drop(inner);
-                    let grant = std::task::ready!(waiting.as_mut().poll(cx));
+                    let fits = std::task::ready!(waiting.ready.as_mut().poll(cx));
                     this.waiting = None;
-                    if grant.is_none() {
+                    if !fits {
                         return Poll::Ready(Err(io::ErrorKind::OutOfMemory.into()));
                     }
                     inner = this.shared.lock();
-                    grant
-                } else {
-                    None
                 }
             } else {
                 this.waiting = None;
-                None
-            };
-            match inner.engine.write_reserved(data, grant) {
+            }
+            match inner.engine.write(data) {
                 Ok(count) => {
                     inner.writer = None;
                     this.shared.signal(inner);
@@ -609,8 +621,10 @@ impl AsyncWrite for KcpStream {
                 }
                 Err(WriteBlocked::Budget(bytes)) => {
                     drop(inner);
-                    this.waiting =
-                        Some(Box::pin(this.shared.budget.reserve(Category::KcpTx, bytes)));
+                    this.waiting = Some(PendingWrite {
+                        input_len: data.len(),
+                        ready: Box::pin(this.shared.budget.wait_available(Category::KcpTx, bytes)),
+                    });
                 }
                 Err(WriteBlocked::Closed) => {
                     return Poll::Ready(Err(inner
@@ -622,6 +636,7 @@ impl AsyncWrite for KcpStream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().waiting = None;
         Poll::Ready(Ok(()))
     }
 
@@ -629,6 +644,7 @@ impl AsyncWrite for KcpStream {
     /// and the peer stops sending when it sees that. Shutting the write side
     /// down leaves the connection open until the stream is dropped.
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().waiting = None;
         Poll::Ready(Ok(()))
     }
 }

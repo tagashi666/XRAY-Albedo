@@ -2246,6 +2246,17 @@ async fn mobile_h3_packet_upload_and_stalled_download_are_independent() {
         flow.read_to_end(&mut bytes).await.unwrap();
         assert_eq!(bytes, vec![0x5a; 512 * 1024]);
         let _server = handler.await.unwrap();
+        drop(flow);
+        budget.set_pressure(true);
+        // The low-memory idle timeout is one second. A host warning must
+        // reap both legs earlier, without a new checkout.
+        timeout(Duration::from_millis(500), async {
+            while budget.snapshot().used != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("memory pressure did not release pooled H3 windows");
     })
     .await
     .expect("packet-up blocked behind the stalled GET");

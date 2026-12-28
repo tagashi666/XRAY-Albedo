@@ -707,13 +707,9 @@ impl TunEndpoint {
             let closed = self.closed_notify.notified();
 
             if self.closed.load(Ordering::Acquire) {
-                match rx.try_recv() {
-                    Ok(packet) => {
-                        packets.push(self.dequeued(Direction::Outbound, packet));
-                        break;
-                    }
-                    Err(_) => return Err(TunError::QueueClosed),
-                }
+                // Drain all accepted packets, including any outstanding
+                // sender permits, before reporting permanent closure.
+                rx.close();
             }
 
             tokio::select! {
@@ -1340,6 +1336,12 @@ impl TunEndpoint {
             })?,
             None => packet,
         };
+        // The budget callback can overlap shutdown. Roll back this packet's
+        // bytes and release its permit if closure won the race.
+        if self.closed.load(Ordering::Acquire) {
+            queued_bytes.fetch_sub(len, Ordering::AcqRel);
+            return Err(Refused::Other(TunError::QueueClosed));
+        }
         slot.send(packet);
         Ok(())
     }
@@ -1398,12 +1400,9 @@ impl TunEndpoint {
             let closed = self.closed_notify.notified();
 
             if self.closed.load(Ordering::Acquire) {
-                return match rx.try_recv() {
-                    Ok(packet) => Ok(self.dequeued(direction, packet)),
-                    Err(
-                        mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected,
-                    ) => Err(TunError::QueueClosed),
-                };
+                // A producer can be between the final closed check and
+                // Permit::send. recv waits for that permit before returning None.
+                rx.close();
             }
 
             tokio::select! {
@@ -1422,14 +1421,13 @@ impl TunEndpoint {
             return Ok(None);
         };
 
+        if self.closed.load(Ordering::Acquire) {
+            rx.close();
+        }
         match rx.try_recv() {
             Ok(packet) => Ok(Some(self.dequeued(direction, packet))),
-            Err(mpsc::error::TryRecvError::Empty) if !self.closed.load(Ordering::Acquire) => {
-                Ok(None)
-            }
-            Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {
-                Err(TunError::QueueClosed)
-            }
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => Err(TunError::QueueClosed),
         }
     }
 

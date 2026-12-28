@@ -83,6 +83,27 @@ fn mobile_receive_keeps_missing_segment_room_and_charges_the_unread_tail() {
 }
 
 #[test]
+fn peer_close_on_data_wakes_a_blocked_writer_and_preserves_input_until_local_close() {
+    let budget = Budget::low_memory();
+    budget.sync_scope(|| {
+        let (mut client, mut peer) = pair();
+        peer.write(&[9; 4096]).unwrap();
+        peer.close(1);
+        peer.flush(2);
+        deliver(&mut peer, &mut client, 3);
+        assert_eq!(client.state(), State::PeerClosed);
+        assert!(client.output_ready);
+        assert_eq!(client.write(b"late"), Err(WriteBlocked::Closed));
+        let mut byte = [0];
+        assert_eq!(client.read(&mut byte), Some(1));
+        assert_eq!(byte, [9]);
+        assert!(budget.snapshot().by_category[Category::KcpRx as usize] > 0);
+        client.close(4);
+        assert_eq!(budget.snapshot().by_category[Category::KcpRx as usize], 0);
+    });
+}
+
+#[test]
 fn mobile_cancelled_reader_releases_fragments_and_cannot_refill_during_close() {
     let budget = Budget::mobile();
     budget.sync_scope(|| {

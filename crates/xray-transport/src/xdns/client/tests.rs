@@ -500,13 +500,36 @@ async fn doh_honours_429_retry_after_before_sending_another_query() {
     let config = config(vec![doh_resolver(url, &tls, &["h2", "http/1.1"])], 255);
     let client = XdnsClient::connect(&config, None).await.unwrap();
     client.send(b"first").unwrap();
-    // Retry-After starts with the response. TLS setup on a busy runner
-    // must not consume the cooldown before the server has sent the 429.
+    // A server-side flush can precede the client processing the response
+    // by an arbitrary interval. Anchor this check to the actual cooldown,
+    // using the same clock as the resolver instead of a fixed sleep.
     timeout(WAIT, first_reply).await.unwrap().unwrap();
+    let resolver = &client.shared.resolvers[0];
+    let deadline = timeout(WAIT, async {
+        loop {
+            if let Some(at) = resolver.retry_after_deadline() {
+                break at;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("client never applied Retry-After");
+    let remaining = deadline
+        .duration_since(std::time::SystemTime::now())
+        .unwrap();
+    assert!(remaining <= Duration::from_secs(1));
     client.send(b"second").unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::sleep(remaining / 2).await;
     assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    timeout(WAIT, async {
+        while let Ok(remaining) = deadline.duration_since(std::time::SystemTime::now()) {
+            tokio::time::sleep(remaining).await;
+        }
+    })
+    .await
+    .expect("cooldown did not expire");
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
     client.send(b"third").unwrap();
     let packet = timeout(WAIT, client.recv()).await.unwrap().unwrap();
     assert_eq!(packet.data, b"after");

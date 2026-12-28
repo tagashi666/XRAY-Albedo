@@ -167,7 +167,7 @@ impl Mock {
                     tokio::spawn(async move {
                         let _recv = recv;
                         if send.write_all(&[0; 3]).await.is_ok() {
-                            let _ = send.write_all(&[0x5a; 32 * 1024]).await;
+                            let _ = send.write_all(&vec![0x5a; 256 * 1024]).await;
                             let _ = send.finish();
                             let _ = send.stopped().await;
                         }
@@ -381,6 +381,60 @@ async fn mobile_hy2_sixteen_stalled_downloads_still_allow_a_live_stream() {
             client.close();
             assert_eq!(budget.snapshot().used, 0);
         }
+    }
+}
+
+#[tokio::test]
+async fn mobile_hy2_fin_preserves_the_send_grant_without_expanding_the_receive_window() {
+    use xray_transport::mobile_budget::Budget;
+    let budget = Budget::low_memory();
+    let (server, tls) = Mock::start(Mode::Sink);
+    let client = budget
+        .scope(HysteriaClient::connect(server.config(), &tls))
+        .await
+        .unwrap();
+    let mut stream = client.open_tcp(&target()).await.unwrap();
+    let baseline = budget.snapshot().used;
+    timeout(DEADLINE, stream.write_all(&[0x5a; 8192]))
+        .await
+        .unwrap()
+        .unwrap();
+    let expanded = budget.snapshot().used;
+    assert_eq!(expanded, baseline + 48 * 1024);
+    stream.shutdown().await.unwrap();
+    drop(stream);
+    assert_eq!(budget.snapshot().used, expanded);
+    client.close();
+    assert_eq!(budget.snapshot().used, 0);
+}
+
+#[tokio::test]
+async fn mobile_hy2_parked_bulk_readers_cannot_starve_later_downloads() {
+    use xray_transport::mobile_budget::Budget;
+    for budget in [Budget::mobile(), Budget::low_memory()] {
+        let (server, tls) = Mock::start(Mode::StalledDownloads);
+        let client = budget
+            .scope(HysteriaClient::connect(server.config(), &tls))
+            .await
+            .unwrap();
+        timeout(DEADLINE, async {
+            let mut parked = Vec::new();
+            for _ in 0..4 {
+                let mut stream = client.open_tcp(&target()).await.unwrap();
+                let mut bytes = vec![0; 24 * 1024];
+                stream.read_exact(&mut bytes).await.unwrap();
+                assert!(bytes.iter().all(|&b| b == 0x5a));
+                parked.push(stream);
+            }
+            let mut last = client.open_tcp(&target()).await.unwrap();
+            let mut data = Vec::new();
+            last.read_to_end(&mut data).await.unwrap();
+            assert_eq!(data, vec![0x5a; 256 * 1024]);
+        })
+        .await
+        .expect("a larger window offered to the first reader survives later smaller offers");
+        client.close();
+        assert_eq!(budget.snapshot().used, 0);
     }
 }
 

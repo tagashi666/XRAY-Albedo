@@ -1641,6 +1641,61 @@ async fn h2_stream_up_is_full_duplex_and_pools_both_requests_on_one_connection()
 }
 
 #[tokio::test]
+async fn mobile_h2_early_upload_status_keeps_the_request_active_until_shutdown() {
+    let budget = xray_transport::mobile_budget::Budget::low_memory();
+    let transport = budget.sync_scope(|| {
+        transport(
+            XhttpModeSelection::StreamUp,
+            XhttpHttpVersion::Http2,
+            unlimited_xmux(),
+            4,
+        )
+    });
+    let uploads = Arc::new(Mutex::new(Vec::new()));
+    let dial = h2_dial(Arc::new(AtomicUsize::new(0)), {
+        let uploads = uploads.clone();
+        move |request, mut respond| {
+            let uploads = uploads.clone();
+            async move {
+                respond.send_response(ok_response(), true).unwrap();
+                if request.method() == Method::POST {
+                    let body = drain_h2_request(request.into_body()).await;
+                    uploads.lock().unwrap().push(body);
+                }
+            }
+        }
+    });
+    let mut stream = transport.open_stream_with_dial(dial).await.unwrap();
+    let mut response = Vec::new();
+    timeout(DEADLINE, stream.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    budget.set_pressure(true);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        transport
+            .h2_connection_activity_counts()
+            .await
+            .iter()
+            .sum::<usize>(),
+        2
+    );
+    stream.write_all(b"late data").await.unwrap();
+    stream.shutdown().await.unwrap();
+    wait_until(|| !uploads.lock().unwrap().is_empty()).await;
+    assert_eq!(*uploads.lock().unwrap(), vec![b"late data".to_vec()]);
+    assert_eq!(
+        transport
+            .h2_connection_activity_counts()
+            .await
+            .iter()
+            .sum::<usize>(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn h2_stream_up_read_flush_does_not_strand_flow_controlled_writer() {
     const READY: u8 = 0x41;
     const COMPLETE: u8 = 0x42;

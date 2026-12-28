@@ -68,6 +68,75 @@ struct SessionOwner {
 struct CachedSession {
     client: HysteriaClient,
     connector: xray_transport::TlsConnector,
+    idle: Option<IdleSession>,
+}
+
+// A checked-out client and each of its streams keep the same token.
+// Only the last drop starts the idle timeout. No timer polls a live socket.
+type Lease = tokio::sync::oneshot::Sender<()>;
+#[derive(Debug)]
+struct IdleSession {
+    lease: std::sync::Weak<Lease>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for IdleSession {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl IdleSession {
+    fn checkout(
+        current: &mut Option<Self>,
+        budget: &xray_transport::mobile_budget::Budget,
+        expire: impl FnOnce(std::sync::Weak<Lease>) + Send + 'static,
+    ) -> Arc<Lease> {
+        if let Some(lease) = current.as_ref().and_then(|idle| idle.lease.upgrade()) {
+            return lease;
+        }
+        let (token, release) = tokio::sync::oneshot::channel();
+        let token = Arc::new(token);
+        let id = Arc::downgrade(&token);
+        let lease = id.clone();
+        let budget = budget.clone();
+        let task = tokio::spawn(async move {
+            let _ = release.await;
+            let seconds = if budget.is_low_memory() { 5 } else { 15 };
+            tokio::select! {
+                _ = budget.wait_for_pressure() => {},
+                _ = tokio::time::sleep(Duration::from_secs(seconds)) => {},
+            }
+            expire(id);
+        });
+        *current = Some(Self { lease, task });
+        token
+    }
+}
+
+impl CachedSession {
+    fn checkout(&mut self, owner: &Arc<SessionOwner>, dialer: &TransportDialer) -> HysteriaClient {
+        let budget = dialer.mobile_budget();
+        if !budget.is_mobile() {
+            return self.client.clone();
+        }
+        let owner = Arc::downgrade(owner);
+        let lease = IdleSession::checkout(&mut self.idle, budget, move |id| {
+            let Some(owner) = owner.upgrade() else { return };
+            let mut slot = owner.session.lock().unwrap_or_else(|e| e.into_inner());
+            // A re-checkout, even of the same socket, replaces the token.
+            if slot
+                .as_ref()
+                .and_then(|s| s.idle.as_ref())
+                .is_some_and(|idle| idle.lease.ptr_eq(&id))
+            {
+                let retired = slot.take();
+                drop(slot);
+                drop(retired);
+            }
+        });
+        self.client.with_pool_lease(lease)
+    }
 }
 
 impl Drop for CachedSession {
@@ -341,14 +410,14 @@ impl HysteriaOutbound {
         }
         {
             let mut cached = self.inner.session.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(session) = cached.as_ref().filter(|s| s.client.is_live()) {
+            if let Some(session) = cached.as_mut().filter(|s| s.client.is_live()) {
                 if !session
                     .connector
                     .shares_session_context(dialer.tls_connector())
                 {
                     return Err(HysteriaError::Configuration.into());
                 }
-                return Ok(session.client.clone());
+                return Ok(session.checkout(&self.inner, dialer));
             }
             if let Some(stale) = cached.take() {
                 drop(stale);
@@ -410,11 +479,14 @@ impl HysteriaOutbound {
                     if self.inner.network_generation.load(Ordering::Acquire) != generation {
                         client.rebind();
                     }
-                    *cached = Some(CachedSession {
-                        client: client.clone(),
+                    let mut session = CachedSession {
+                        client,
                         connector: dialer.tls_connector().clone(),
-                    });
-                    return Ok(client);
+                        idle: None,
+                    };
+                    let checked_out = session.checkout(&self.inner, dialer);
+                    *cached = Some(session);
+                    return Ok(checked_out);
                 }
                 Err(
                     error @ (HysteriaError::SocketProtection

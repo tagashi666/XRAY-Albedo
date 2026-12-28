@@ -24,6 +24,11 @@ use tokio::{
 const TCP_QUEUE: usize = 256;
 
 pub(crate) trait Resolver: Send + Sync {
+    #[cfg(test)]
+    fn retry_after_deadline(&self) -> Option<std::time::SystemTime> {
+        None
+    }
+
     /// Sends one query. A resolver that cannot send drops it.
     fn send(&self, query: Vec<u8>);
     /// The address its responses come from, which the packets read report.

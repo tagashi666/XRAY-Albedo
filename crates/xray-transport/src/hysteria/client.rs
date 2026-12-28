@@ -235,17 +235,13 @@ impl Shared {
         Ok(())
     }
 
-    pub(super) fn bulk(&self, joining: bool) {
+    pub(super) fn bulk(&self, upload: bool) {
         if !self.mobile {
             return;
         }
         let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(windows), Ok(connection)) = (windows.as_mut(), self.connection()) {
-            if joining {
-                windows.join(&connection, self.tcp_count());
-            } else {
-                windows.leave(&connection);
-            }
+            windows.bulk(&connection, self.tcp_count(), upload);
         }
     }
 
@@ -415,6 +411,7 @@ impl Drop for Shared {
 #[derive(Clone)]
 pub struct HysteriaClient {
     pub(super) shared: Arc<Shared>,
+    pub(super) lease: Option<Arc<dyn Send + Sync>>,
 }
 
 impl fmt::Debug for HysteriaClient {
@@ -653,7 +650,19 @@ impl HysteriaClient {
             let task = super::udp::spawn_receiver(shared.connection()?, Arc::clone(&shared.udp));
             *shared.udp_driver.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
         }
-        Ok(Self { shared })
+        Ok(Self {
+            shared,
+            lease: None,
+        })
+    }
+
+    /// Keep a cache owner's activity token alive across a pending open
+    /// and in every TCP stream or UDP session returned from this clone.
+    pub fn with_pool_lease(&self, lease: Arc<dyn Send + Sync>) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            lease: Some(lease),
+        }
     }
 
     pub fn is_live(&self) -> bool {

@@ -19,7 +19,7 @@ def main():
     kit = args.kit.resolve()
     if kit == ROOT:
         parser.error("please use a separate staging directory")
-    for filename in ["scripts/mobile_stress.py", "scripts/tests/test_mobile_stress.py",
+    for filename in ["scripts/mobile_stress.py", "scripts/run_mobile_loopback.py", "scripts/tests/test_mobile_stress.py",
                      "tests/mobile/ios-baseline.json", "tests/mobile/PacketTunnelTrace.swift",
                      "docs/testing-mobile-stress.md", "docs/testing-iphone.md", "docs/testing-android.md"]:
         target = kit / filename

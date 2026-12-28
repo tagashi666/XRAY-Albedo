@@ -270,7 +270,7 @@ impl SendingWorker {
         }
     }
 
-    fn push(&mut self, payload: &[u8], grant: Option<Reservation>) -> Result<(), WriteBlocked> {
+    fn push(&mut self, payload: &[u8]) -> Result<(), WriteBlocked> {
         if self.closed || self.window.len() as u32 > self.window_size {
             return Err(WriteBlocked::Full);
         }
@@ -278,12 +278,11 @@ impl SendingWorker {
             // Reserve before allocating. A datagram encoded by flush may
             // coexist with its original until the driver sends the batch.
             let bytes = payload.len().saturating_mul(2).saturating_add(128);
-            let mut permit = grant
-                .filter(|p| p.bytes() >= bytes)
-                .or_else(|| self.budget.try_reserve(Category::KcpTx, bytes))
-                .ok_or(WriteBlocked::Budget(bytes))?;
-            permit.shrink_to(bytes);
-            Some(permit)
+            Some(
+                self.budget
+                    .try_reserve(Category::KcpTx, bytes)
+                    .ok_or(WriteBlocked::Budget(bytes))?,
+            )
         } else {
             None
         };
@@ -635,7 +634,13 @@ impl Engine {
             State::Active => {}
             State::ReadyToClose => self.receiving.release(),
             State::PeerClosed | State::Terminating | State::PeerTerminating => {
+                // A close flag can arrive on DATA alone. Wake a blocked
+                // writer even if it is waiting on another engine's quota.
+                self.output_ready = true;
                 self.sending.close_write();
+                if state == State::Terminating {
+                    self.receiving.release();
+                }
             }
             State::Terminated => {
                 self.sending.close_write();
@@ -692,23 +697,14 @@ impl Engine {
 
     /// Queues as much of `data` as the sending window takes, in segments of
     /// at most the MSS.
-    #[cfg(any(test, feature = "fuzzing"))]
     pub(super) fn write(&mut self, data: &[u8]) -> Result<usize, WriteBlocked> {
-        self.write_reserved(data, None)
-    }
-
-    pub(super) fn write_reserved(
-        &mut self,
-        data: &[u8],
-        mut grant: Option<Reservation>,
-    ) -> Result<usize, WriteBlocked> {
         let chunk = (self.mss as usize).min(MAX_SEGMENT_PAYLOAD);
         let mut written = 0;
         for piece in data.chunks(chunk) {
             if self.state != State::Active {
                 break;
             }
-            if let Err(blocked) = self.sending.push(piece, grant.take()) {
+            if let Err(blocked) = self.sending.push(piece) {
                 if written == 0 {
                     return Err(blocked);
                 }

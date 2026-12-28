@@ -6,6 +6,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import mobile_stress as audit
+import run_mobile_loopback as fixture
 
 
 class MobileStressTests(unittest.TestCase):
@@ -52,8 +53,9 @@ class MobileStressTests(unittest.TestCase):
         commit = "f" * 40
         event = dict(run_id=key, commit=commit, profile="Mobile", phase="idle", event="begin",
                      monotonic_ns=22, footprint_bytes=4, peak_footprint_bytes=8,
-                     config_sha256="b" * 64, counters=dict(mobile_budget_used_bytes=2,
-                                                           mobile_budget_limit_bytes=8))
+                     platform="ios", outbound_count=spec["nodes"], config_sha256="b" * 64,
+                     counters=dict(mobile_budget_used_bytes=2, mobile_budget_peak_bytes=3,
+                                   mobile_budget_limit_bytes=24 << 20))
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "trace.jsonl"
             path.write_text(json.dumps(event) + "\n" + json.dumps(dict(event, event="sample", monotonic_ns=32)))
@@ -64,6 +66,53 @@ class MobileStressTests(unittest.TestCase):
             self.assertEqual(result["trace"]["last_footprint"], 4)
             self.assertEqual(result["trace"]["active"], "idle")
             self.assertNotIn("termination", result)
+
+    def test_empty_traffic_and_invalid_counts_require_review(self):
+        for command, answer in (("ask 120 20", "0"), ("names 40 12", "0"), ("chat 1 1", "3"),
+                                ("retry 16 12", "0 0"), ("call 1 1", "0 0"), ("down 1 2", "4 2")):
+            with self.subTest(command=command):
+                self.assertTrue(audit.workloads([command], [answer])[1])
+        values, issues = audit.workloads(["ask 1 2", "ask 1 2", "names 40 12"], ["1", "2", "960"])
+        self.assertEqual(values["ask 1 2"], 1)
+        self.assertEqual(values["ask 1 2#2"], 2)
+        self.assertEqual(issues, ["ask:1/2"])
+
+    def test_claimed_footprint_cannot_hide_a_larger_phase(self):
+        spec = self.matrix["runs"][0]
+        row = dict(nodes=spec["nodes"], line=spec["line"], steps=[dict(phase="idle", answer="timeout", peak=49)],
+                   end=None, peak_footprint_bytes=12 << 20)
+        result = audit.evaluate(spec, ["idle"], row, "f" * 40)
+        self.assertIn("invalid_answer:idle", result["issues"])
+        self.assertIn("underreported_phase_peak", result["issues"])
+
+    def test_termination_takes_priority_over_missing_rows(self):
+        spec = self.matrix["runs"][0]
+        for end, reason in (("KILLED", "unknown"), (None, "panic")):
+            run = dict(nodes=spec["nodes"], line=spec["line"], steps=[], end=end,
+                       termination_reason=reason, peak_footprint_bytes=None)
+            report = audit.audit(self.matrix, {spec["id"]: run}, "f" * 40)
+            self.assertEqual(report["decision"], "failed")
+
+    def test_loopback_routes_cover_all_cycles(self):
+        for nodes in (5, 40, 150):
+            rules = fixture.port_rules([{"tag": i} for i in range(nodes)], 20)
+            mapping = {int(port): rule["outboundTag"] for rule in rules
+                       for port in rule["sourcePort"].split(",")}
+            for counts in fixture.CASES.values():
+                count = sum(counts)
+                stride = (count + nodes - 1) // nodes * nodes
+                for cycle in (0, 3, 19):
+                    for i in range(count):
+                        self.assertEqual(mapping[40000 + cycle * stride + i], i % nodes)
+
+    def test_loopback_rejects_empty_phases_wrong_bytes_and_unselected_nodes(self):
+        logs = """phase=up cycle=0 completed=24 upload_bytes=6291456
+phase=settled cycle=0
+node=Some("node-0-xhttp") opened=24 completed=24"""
+        fixture.verify_output(logs, "upload", 1, 1, "h2")
+        for text, nodes in (("phase=settled cycle=0", 1), (logs.replace("6291456", "0"), 1), (logs, 2)):
+            with self.assertRaises(RuntimeError):
+                fixture.verify_output(text, "upload", 1, nodes, "h2")
 
     def test_duplicate_rows_are_rejected(self):
         with tempfile.TemporaryDirectory() as folder:

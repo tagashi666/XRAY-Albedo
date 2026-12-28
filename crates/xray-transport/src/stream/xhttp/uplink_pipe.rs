@@ -28,7 +28,7 @@ use tokio::task::coop;
 
 use crate::mobile_budget::{Budget, Category, Reservation};
 
-type WaitForBody = Pin<Box<dyn Future<Output = Option<Reservation>> + Send>>;
+type WaitForBody = Pin<Box<dyn Future<Output = bool> + Send>>;
 pub(super) type Packet = (Vec<u8>, Option<Reservation>);
 
 /// The smallest allocation of a POST body, the size of the buffers Xray-core's
@@ -144,10 +144,12 @@ pub(super) struct PacketPipeWriter {
 }
 
 impl PacketPipeWriter {
-    fn close(&self) {
+    fn close(&mut self) {
+        self.waiting = None;
         let reader = {
             let mut state = lock(&self.shared);
             state.writer_closed = true;
+            state.writer = None;
             state.reader.take()
         };
         if let Some(reader) = reader {
@@ -200,22 +202,31 @@ impl AsyncWrite for PacketPipeWriter {
                     }
                 }
             } else {
-                let held = if this.waiting.is_none() {
-                    budget.try_reserve(Category::XhttpUpload, target)
-                } else {
-                    None
-                };
-                let held = match held {
-                    Some(held) => held,
-                    None => {
-                        let wait = this.waiting.get_or_insert_with(|| {
-                            Box::pin(budget.reserve(Category::XhttpUpload, target))
-                        });
+                // A cancelled poll must not get a grant while the writer
+                // is dormant. Wait for the minimum useful POST so a smaller
+                // follow-up write never waits for the previous input's size.
+                let minimum = FIRST_BODY_BYTES.min(capacity);
+                let held = loop {
+                    if let Some(wait) = &mut this.waiting {
                         remember(&mut state.writer, cx.waker());
-                        let grant = ready!(wait.as_mut().poll(cx));
+                        let fits = ready!(wait.as_mut().poll(cx));
                         this.waiting = None;
-                        grant.ok_or(io::ErrorKind::OutOfMemory)?
+                        state.writer = None;
+                        if !fits {
+                            return Poll::Ready(Err(io::ErrorKind::OutOfMemory.into()));
+                        }
                     }
+                    if let Some(held) = budget.try_reserve(Category::XhttpUpload, target) {
+                        break held;
+                    }
+                    if target > minimum {
+                        if let Some(held) = budget.try_reserve(Category::XhttpUpload, minimum) {
+                            break held;
+                        }
+                    }
+                    this.waiting = Some(Box::pin(
+                        budget.wait_available(Category::XhttpUpload, minimum),
+                    ));
                 };
                 // A new call may present a different buffer after cancellation.
                 accepted = accepted.min(held.bytes());
@@ -239,7 +250,7 @@ impl AsyncWrite for PacketPipeWriter {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.close();
         Poll::Ready(Ok(()))
     }
@@ -343,6 +354,28 @@ mod tests {
     fn held(reader: &PacketPipeReader) -> usize {
         let state = lock(&reader.shared);
         state.body.capacity() + state.spare.capacity()
+    }
+
+    #[tokio::test]
+    async fn mobile_cancelled_large_write_does_not_strand_a_short_post_or_shutdown() {
+        let budget = Budget::low_memory();
+        let ceiling = budget.limit(Category::XhttpUpload);
+        let mut occupied = budget.try_reserve(Category::XhttpUpload, ceiling).unwrap();
+        let (mut writer, mut reader) = packet_pipe_with_budget(CEILING, Some(budget.clone()));
+        let large = vec![1; FIRST_BODY_BYTES * 8];
+        assert!(writer.write(&large).now_or_never().is_none());
+        occupied.shrink_to(ceiling - FIRST_BODY_BYTES);
+        assert_eq!(budget.snapshot().used, ceiling - FIRST_BODY_BYTES);
+        assert_eq!(writer.write(b"ok").now_or_never().unwrap().unwrap(), 2);
+        let short = reader.take_reserved().await.unwrap();
+        assert_eq!(short.0, b"ok");
+        assert!(writer.write(&large).now_or_never().is_none());
+        writer.shutdown().await.unwrap();
+        assert!(writer.waiting.is_none());
+        assert!(lock(&writer.shared).writer.is_none());
+        assert!(reader.take_reserved().await.is_none());
+        drop((short, occupied));
+        assert_eq!(budget.snapshot().used, 0);
     }
 
     #[tokio::test]

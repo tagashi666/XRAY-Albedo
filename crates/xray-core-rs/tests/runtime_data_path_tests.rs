@@ -5433,24 +5433,40 @@ async fn run_tun_reality_pending_open_budget_scenario() {
             10_000 + u16::try_from(index).unwrap(),
         )
     });
-    pump_multi_tun_until(&mut client, core.tun(), |_| {
-        state.started() == LOW_MEMORY_PENDING_OPEN_LIMIT
+    pump_multi_tun_until(&mut client, core.tun(), |client| {
+        client.all_may_send() && state.started() == LOW_MEMORY_PENDING_OPEN_LIMIT
     })
     .await;
     sleep(Duration::from_millis(100)).await;
 
+    // LowMemory admits local sockets separately from Reality handshakes.
+    // The second half must wait without consuming a dial or a TLS session.
     let stats = core.tun().stats().await;
     assert_eq!(state.started(), LOW_MEMORY_PENDING_OPEN_LIMIT);
     assert_eq!(state.active(), LOW_MEMORY_PENDING_OPEN_LIMIT);
+    assert_eq!(stats.tcp_open_limit as usize, LOW_MEMORY_PENDING_OPEN_LIMIT);
+    assert_eq!(stats.tcp_opening as usize, LOW_MEMORY_PENDING_OPEN_LIMIT);
     assert_eq!(
-        stats.active_tcp_flows as usize,
-        LOW_MEMORY_PENDING_OPEN_LIMIT
+        stats.tcp_waiting as usize,
+        FLOW_COUNT - LOW_MEMORY_PENDING_OPEN_LIMIT
     );
-    assert!(stats.tcp_open_errors >= (FLOW_COUNT - LOW_MEMORY_PENDING_OPEN_LIMIT) as u64);
+    assert_eq!(
+        stats.active_tcp_flows,
+        stats.tcp_opening + stats.tcp_waiting
+    );
+    assert_eq!(stats.tcp_established, 0);
+    assert_eq!(stats.tcp_rejected_open_limit, 0);
+    assert_eq!(stats.tcp_open_errors, 0);
+    assert_eq!(stats.tcp_pending_upload_bytes, 0);
 
     core.stop().await.unwrap();
     sleep(Duration::from_millis(50)).await;
     assert_eq!(state.active(), 0);
+    assert_eq!(
+        state.started(),
+        LOW_MEMORY_PENDING_OPEN_LIMIT,
+        "stop started a queued dial"
+    );
 }
 
 async fn run_tun_reality_pre_open_upload_backpressure_scenario() {

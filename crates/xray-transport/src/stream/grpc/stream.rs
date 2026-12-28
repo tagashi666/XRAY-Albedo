@@ -65,7 +65,8 @@ enum Downlink {
 /// this struct tell the peer the call is over.
 pub struct GrpcStream {
     downlink: Arc<Mutex<Downlink>>,
-    uplink: Arc<Mutex<SendStream<Bytes>>>,
+    uplink: Arc<Mutex<Option<SendStream<Bytes>>>>,
+    write_wait: Option<super::mobile::WriteWait>,
     unread: Option<StreamUnread>,
     read_charge: Option<Reservation>,
     decoder: HunkDecoder,
@@ -208,15 +209,17 @@ impl GrpcStream {
             .as_ref()
             .map(|m| m.streams.register(uplink.stream_id().as_u32()));
         let downlink = Arc::new(Mutex::new(Downlink::Awaiting(response)));
-        let uplink = Arc::new(Mutex::new(uplink));
+        let uplink = Arc::new(Mutex::new(Some(uplink)));
         let read_charge = unread.as_ref().map(|unread| {
             let tx = Arc::downgrade(&uplink);
             let rx = Arc::downgrade(&downlink);
             unread.on_reset(Box::new(move |_| {
                 if let Some(tx) = tx.upgrade() {
-                    tx.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .send_reset(h2::Reason::CANCEL);
+                    // Awaiting headers can already own queued DATA. h2
+                    // only releases that queue on the final handle drop.
+                    if let Some(mut send) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        send.send_reset(h2::Reason::CANCEL);
+                    }
                 }
                 if let Some(rx) = rx.upgrade() {
                     *rx.lock().unwrap_or_else(|e| e.into_inner()) = Downlink::Rejected(
@@ -232,6 +235,7 @@ impl GrpcStream {
         Self {
             downlink,
             uplink,
+            write_wait: None,
             unread,
             read_charge,
             decoder: HunkDecoder::new(mode),
@@ -293,10 +297,9 @@ impl GrpcStream {
     fn fail_budget(&mut self) -> io::Error {
         *self.downlink.lock().unwrap_or_else(|e| e.into_inner()) =
             Downlink::Rejected("gRPC decoder budget exhausted".to_owned());
-        self.uplink
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .send_reset(h2::Reason::CANCEL);
+        if let Some(mut tx) = self.uplink.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            tx.send_reset(h2::Reason::CANCEL);
+        }
         self.decoder.discard();
         self.read_charge = None;
         self.unread = None;
@@ -377,9 +380,21 @@ impl GrpcStream {
     ) -> Poll<io::Result<Uplink>> {
         while !self.pending_write.is_empty() {
             let capacity = {
-                let mut tx = self.uplink.lock().unwrap_or_else(|e| e.into_inner());
+                let mut uplink = self.uplink.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(tx) = uplink.as_mut() else {
+                    return Poll::Ready(Ok(Uplink::Closed));
+                };
                 tx.reserve_capacity(self.pending_write.len());
-                tx.poll_capacity(cx)
+                // The mobile admission check can already have consumed
+                // h2's edge-triggered notification for this grant.
+                if self.driver.mobile.is_some() {
+                    match tx.capacity() {
+                        0 => tx.poll_capacity(cx),
+                        n => Poll::Ready(Some(Ok(n))),
+                    }
+                } else {
+                    tx.poll_capacity(cx)
+                }
             };
             let granted = match ready!(capacity) {
                 Some(Ok(granted)) => granted,
@@ -393,10 +408,11 @@ impl GrpcStream {
             {
                 self.remember_accepted_input();
             }
-            self.uplink
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .send_data(self.pending_write.split_to(take), false)
+            let mut uplink = self.uplink.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(tx) = uplink.as_mut() else {
+                return Poll::Ready(Ok(Uplink::Closed));
+            };
+            tx.send_data(self.pending_write.split_to(take), false)
                 .map_err(|error| h2_io_error("could not send a Hunk", &error))?;
             self.pending_write_started = true;
         }
@@ -438,6 +454,17 @@ impl GrpcStream {
     /// mid-stream a send half that will take no more means the stream is gone,
     /// and the very next `poll_write` says so rather than swallowing bytes.
     fn poll_drain_uplink_for_end_of_call(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.write_wait = None;
+        if self.driver.mobile.is_some() && self.pending_write.is_empty() {
+            if let Some(tx) = self
+                .uplink
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+            {
+                tx.reserve_capacity(0);
+            }
+        }
         match ready!(self.poll_drain_uplink(cx, true))? {
             Uplink::Drained => Poll::Ready(Ok(())),
             Uplink::Closed => {
@@ -948,16 +975,21 @@ impl AsyncWrite for GrpcStream {
             // `reserve_capacity` is a total, not an increment. Restating zero
             // releases any capacity h2 assigned between the cancelled poll and
             // this one before the replacement makes its own reservation.
-            this.uplink
+            if let Some(tx) = this
+                .uplink
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .reserve_capacity(0);
+                .as_mut()
+            {
+                tx.reserve_capacity(0);
+            }
             this.pending_write = Bytes::new();
             this.accepted = None;
             this.accepted_input = None;
         }
 
         if input.is_empty() {
+            this.write_wait = None;
             return Poll::Ready(Ok(0));
         }
 
@@ -972,12 +1004,29 @@ impl AsyncWrite for GrpcStream {
         // today's callers rather than of this transport. One that did would see
         // its write split across two `Hunk`s, which is the only framing a peer
         // capped at 4 MiB per message could have taken in the first place.
-        let input = &input[..input.len().min(MAX_HUNK_PAYLOAD_LEN)];
+        let limit = if this.driver.mobile.is_some() {
+            super::mobile::WRITE_LIMIT
+        } else {
+            MAX_HUNK_PAYLOAD_LEN
+        };
+        let input = &input[..input.len().min(limit)];
 
         // One write, one `Hunk`: `HunkReaderWriter.Write` hands the whole
         // buffer to a single `Send` (`hunkconn.go:131-141`), so the peer's
         // reads see the same boundaries ours did.
-        let frame = Bytes::from(encode_hunk(input));
+        let frame = if this.driver.mobile.is_some() {
+            let mut uplink = this.uplink.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = uplink.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+            ready!(super::mobile::poll_hunk(
+                &this.driver.budget,
+                &mut this.write_wait,
+                tx,
+                cx,
+                input
+            ))?
+        } else {
+            Bytes::from(encode_hunk(input))
+        };
         this.pending_write = frame;
         this.pending_write_started = false;
         this.accepted = Some(input.len());
@@ -1028,7 +1077,11 @@ impl AsyncWrite for GrpcStream {
         ready!(this.poll_drain_uplink_for_end_of_call(cx))?;
 
         if !this.send_closed {
-            let mut uplink = this.uplink.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = this.uplink.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(uplink) = guard.as_mut() else {
+                this.send_closed = true;
+                return Poll::Ready(Ok(()));
+            };
             if let Err(error) = uplink.send_data(Bytes::new(), true) {
                 // Which failure this was is asked of the stream, not of the
                 // error: h2 keeps `Error::Kind` private and offers no accessor

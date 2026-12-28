@@ -319,6 +319,9 @@ class DeviceGateVpnService : XrayVpnService() {
             .put("udpRemoteReadBytes", stats.udpRemoteReadBytes)
             .put("fatalTunErrors", status.fatalTunErrors)
             .put("unrecoveredTransitions", 0)
+        if (runtime.running) {
+            xrayVpnMobileCounters(runtime.runtimeGeneration)?.let { sample.put("mobileCounters", JSONObject(it)) }
+        }
         Log.i(LOG_TAG, "XRAY_ANDROID_SAMPLE $sample")
     }
 

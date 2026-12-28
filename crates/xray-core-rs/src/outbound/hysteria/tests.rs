@@ -640,3 +640,41 @@ async fn hysteria_rebind_during_auth_is_not_lost_and_idle_clients_stay_lazy() {
     outbound.close();
     assert!(!outbound.rebind());
 }
+
+#[tokio::test(start_paused = true)]
+async fn mobile_idle_timer_waits_for_last_user_and_cannot_retire_a_reused_session() {
+    let budget = xray_transport::mobile_budget::Budget::low_memory();
+    let mut slot = None;
+    let (notify, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let open = |slot: &mut Option<super::IdleSession>| {
+        let send = notify.clone();
+        super::IdleSession::checkout(slot, &budget, move |expired| {
+            send.send(expired).unwrap();
+        })
+    };
+    let first = open(&mut slot);
+    let sibling = open(&mut slot);
+    assert!(std::sync::Arc::ptr_eq(&first, &sibling));
+    drop(first);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert!(events.try_recv().is_err());
+    drop(sibling);
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(4)).await;
+    let reused = open(&mut slot);
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert!(events.try_recv().is_err());
+    drop(reused);
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::task::yield_now().await;
+    let id = events.try_recv().unwrap();
+    assert!(slot.as_ref().unwrap().lease.ptr_eq(&id));
+    let live = open(&mut slot);
+    budget.set_pressure(true);
+    tokio::task::yield_now().await;
+    assert!(events.try_recv().is_err());
+    drop(live);
+    tokio::task::yield_now().await;
+    assert!(events.try_recv().is_ok());
+}

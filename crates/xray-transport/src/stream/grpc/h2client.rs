@@ -149,7 +149,23 @@ impl H2ConnectionDriver {
     pub(crate) fn is_finished(&self) -> bool {
         self.task.is_finished()
     }
+
+    fn idle_timeout(&self, default: Duration) -> Duration {
+        if self.mobile.is_none() {
+            return default;
+        }
+        let timeout = if self.budget.under_pressure() {
+            PRESSURE_TIMEOUT
+        } else if self.budget.is_low_memory() {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(20)
+        };
+        default.min(timeout)
+    }
 }
+
+const PRESSURE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A live HTTP/2 connection, and the task that drives it.
 ///
@@ -177,7 +193,8 @@ impl H2Connection {
     }
 
     pub(crate) fn has_been_idle_for(&self, duration: Duration) -> bool {
-        self.calls.has_been_idle_for(duration)
+        self.calls
+            .has_been_idle_for(self.driver.idle_timeout(duration))
     }
 
     pub(crate) fn idle_watch(&self) -> H2ConnectionIdleWatch {
@@ -199,30 +216,19 @@ pub(crate) struct H2ConnectionIdleWatch {
 }
 
 impl H2ConnectionIdleWatch {
-    pub(crate) async fn wait_until_idle_for(&self, duration: Duration) {
-        self.calls.wait_until_idle_for(duration).await;
-    }
-
-    pub(crate) fn has_been_idle_for(&self, duration: Duration) -> bool {
-        self.calls.has_been_idle_for(duration)
-    }
-
-    pub(super) fn idle_timeout(&self, default: Duration) -> Duration {
-        let Some(driver) = self.driver.upgrade() else {
-            return default;
-        };
-        let budget = &driver.budget;
-        if !budget.is_mobile() {
-            return default;
+    pub(crate) async fn wait_until_idle_for(&self, default: Duration) {
+        while let Some(driver) = self.driver.upgrade() {
+            // Subscribe before sampling. The deadline is relative to the
+            // last call closing, including when a warning arrives later.
+            let pressure = driver.budget.wait_for_pressure();
+            let duration = driver.idle_timeout(default);
+            let watch = driver.mobile.is_some() && duration > PRESSURE_TIMEOUT;
+            drop(driver);
+            tokio::select! {
+                () = self.calls.wait_until_idle_for(duration) => return,
+                () = pressure, if watch => {}
+            }
         }
-        let secs = if budget.under_pressure() {
-            2
-        } else if budget.is_low_memory() {
-            10
-        } else {
-            20
-        };
-        default.min(Duration::from_secs(secs))
     }
 
     pub(crate) fn watches(&self, connection: &H2Connection) -> bool {
@@ -290,6 +296,13 @@ pub(crate) async fn h2_handshake(
     };
     let mut builder = client::Builder::new();
     builder.initial_connection_window_size(connection_window);
+    if mobile.is_some() {
+        // The socket gate already bounds all unread DATA across this Core.
+        // Return connection credit on arrival, keeping stream credit tied
+        // to reads. Otherwise four full streams can exhaust the window before
+        // the gate closes and the stalled-reader watch can run.
+        builder.refund_on_arrival(connection_window / 2);
+    }
     if config.initial_windows_size > DEFAULT_WINDOW_SIZE {
         builder.initial_window_size(if mobile.is_some() {
             config.initial_windows_size.min(stream_limit)
@@ -572,6 +585,13 @@ pub(crate) async fn open_grpc_call(
         .await
         .map_err(|error| grpc_error("http/2 connection is not ready", &error))?;
 
+    // The driver may see a response on another worker as soon as the
+    // request is enqueued. Account its first DATA frame as well.
+    let _registration = connection
+        .driver
+        .mobile
+        .as_ref()
+        .map(|mobile| mobile.streams.registration_guard());
     // `end_of_stream: false` is what makes this a tunnel rather than a
     // one-shot POST: the request body stays open for the life of the call.
     let (response, uplink) = send_request

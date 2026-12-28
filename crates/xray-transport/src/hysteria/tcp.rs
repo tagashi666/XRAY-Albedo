@@ -39,9 +39,11 @@ pub struct HysteriaTcpStream {
     prefix: Bytes,
     send_finished: bool,
     bytes_since_window_sample: usize,
-    traffic: usize,
+    uploaded: usize,
+    downloaded: usize,
     _connection: Arc<Shared>,
     _slot: OwnedSemaphorePermit,
+    _lease: Option<Arc<dyn Send + Sync>>,
 }
 
 impl HysteriaClient {
@@ -109,8 +111,10 @@ impl HysteriaClient {
                 prefix,
                 send_finished: false,
                 bytes_since_window_sample: 0,
-                traffic: 0,
+                uploaded: 0,
+                downloaded: 0,
                 _connection: Arc::clone(&self.shared),
+                _lease: self.lease.clone(),
                 _slot: slot,
             })
         })
@@ -120,11 +124,16 @@ impl HysteriaClient {
 }
 
 impl HysteriaTcpStream {
-    fn account(&mut self, bytes: usize) {
-        if self.traffic < super::mobile::BULK_THRESHOLD {
-            self.traffic += bytes;
-            if self.traffic >= super::mobile::BULK_THRESHOLD {
-                self._connection.bulk(true);
+    fn account(&mut self, bytes: usize, upload: bool) {
+        let traffic = if upload {
+            &mut self.uploaded
+        } else {
+            &mut self.downloaded
+        };
+        if *traffic < super::mobile::BULK_THRESHOLD {
+            *traffic += bytes;
+            if *traffic >= super::mobile::BULK_THRESHOLD {
+                self._connection.bulk(upload);
             }
         }
     }
@@ -141,6 +150,7 @@ impl AsyncRead for HysteriaTcpStream {
             let count = output.remaining().min(this.prefix.len());
             output.put_slice(&this.prefix[..count]);
             this.prefix.advance(count);
+            this.account(count, false);
             if this.prefix.is_empty() {
                 this.prefix = Bytes::new();
             }
@@ -148,7 +158,7 @@ impl AsyncRead for HysteriaTcpStream {
         }
         let before = output.filled().len();
         let result = redact_io(AsyncRead::poll_read(Pin::new(&mut this.recv), cx, output));
-        this.account(output.filled().len() - before);
+        this.account(output.filled().len() - before, false);
         result
     }
 }
@@ -162,7 +172,7 @@ impl AsyncWrite for HysteriaTcpStream {
         let this = self.get_mut();
         let result = redact_io(AsyncWrite::poll_write(Pin::new(&mut this.send), cx, input));
         if let Poll::Ready(Ok(written)) = result {
-            this.account(written);
+            this.account(written, true);
             this.bytes_since_window_sample += written;
             if this.bytes_since_window_sample >= QUIC_SEND_WINDOW_SAMPLE_BYTES {
                 this.bytes_since_window_sample = 0;
@@ -206,9 +216,6 @@ impl TransportStream for HysteriaTcpStream {
 
 impl Drop for HysteriaTcpStream {
     fn drop(&mut self) {
-        if self.traffic >= super::mobile::BULK_THRESHOLD {
-            self._connection.bulk(false);
-        }
         if !self.send_finished {
             let _ = self.send.reset(VarInt::from_u32(0));
         }

@@ -203,7 +203,7 @@ fn spawn_managed_dns_tcp_bridge(
     https_path: Option<String>,
 ) -> BoxedTransportStream {
     let (client, mut worker) = tokio::io::duplex(MAX_DNS_TCP_WIRE_MESSAGE_SIZE * 2 + 4);
-    tokio::spawn(async move {
+    tokio::spawn(Budget::current().scope(async move {
         loop {
             let query_len = match worker.read_u16().await {
                 Ok(query_len) if query_len != 0 => usize::from(query_len),
@@ -242,7 +242,7 @@ fn spawn_managed_dns_tcp_bridge(
                 return;
             }
         }
-    });
+    }));
     Box::new(client)
 }
 
@@ -1683,7 +1683,7 @@ impl RawDnsTcpHijackLookups {
             return false;
         }
         let query = frame.slice(2..);
-        self.tasks.spawn(async move {
+        self.tasks.spawn(Budget::current().scope(async move {
             let RawDnsTcpHijackDeliveryTarget {
                 handle,
                 generation,
@@ -1737,7 +1737,7 @@ impl RawDnsTcpHijackLookups {
                 upload_frame_id,
                 request_frame_len,
             }
-        });
+        }));
         self.active_frames
             .insert(upload_frame_id, request_frame_len);
         self.buffered_bytes = next_bytes;
@@ -5453,13 +5453,14 @@ mod tests {
             Some(Duration::from_secs(30)),
         )));
         let mut lookups = RawDnsTcpHijackLookups::default();
-        assert!(lookups.spawn(
+        let budget = Budget::low_memory();
+        assert!(budget.sync_scope(|| lookups.spawn(
             frame.clone(),
             dns_hijack_question(&query).unwrap(),
             upload_frame_id,
             resolver,
             delivery_target,
-        ));
+        )));
 
         let event = timeout(Duration::from_secs(1), stack_rx.recv())
             .await
@@ -5480,6 +5481,9 @@ mod tests {
             data.len() - 2
         );
         assert_eq!(&data[2..4], &0x400a_u16.to_be_bytes());
+        assert_eq!(budget.snapshot().used, data.len());
+        drop(data);
+        assert_eq!(budget.snapshot().used, 0);
         delivery.complete(TCP_DOWNLOAD_CHUNK_SIZE);
         assert_eq!(upload_state.pending_bytes(), frame.len());
 

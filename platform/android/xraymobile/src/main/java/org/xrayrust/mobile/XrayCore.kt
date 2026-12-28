@@ -1020,6 +1020,13 @@ class XrayCore private constructor(handle: Long) : Closeable {
 
     fun stats(): XrayTunStats = tunStatsFromNative(withDataPathHandle { nativeStats(it) })
 
+    /** One explicit diagnostic snapshot with the same keys as the Apple adapter. Requires ABI 1.21. */
+    fun mobileCounters(): Map<String, Long> {
+        requireFeature(21, XrayFfiCapability.MemoryPressure)
+        requireCapability(XrayFfiCapability.TunStats)
+        return mobileCountersFromNative(withDataPathHandle { nativeMobileCounters(it) })
+    }
+
     override fun close() {
         cancelOutboundProbesForLifecycle()
         // Zero the handle under the write lock so no concurrent data-path caller can observe
@@ -1225,6 +1232,7 @@ class XrayCore private constructor(handle: Long) : Closeable {
         waitMilliseconds: Int,
     ): Int
     private external fun nativeStats(handle: Long): LongArray
+    private external fun nativeMobileCounters(handle: Long): LongArray
 }
 
 data class XrayStartupProbeOptions(
@@ -1344,6 +1352,52 @@ data class XrayTunStats(
 }
 
 internal const val NATIVE_TUN_STATS_VALUE_COUNT = 29
+
+// Order matches nativeMobileCounters in xray_mobile_jni.cpp.
+private val MOBILE_COUNTER_NAMES = arrayOf(
+    "tcp_listeners",
+    "tcp_opening",
+    "tcp_established",
+    "tcp_closing",
+    "tcp_waiting",
+    "tcp_flow_limit",
+    "tcp_open_limit",
+    "tcp_rejected_flow_limit",
+    "tcp_rejected_open_limit",
+    "tcp_rejected_memory",
+    "tcp_dial_errors",
+    "tcp_dial_timeouts",
+    "tcp_queue_timeouts",
+    "tcp_handshake_timeouts",
+    "inbound_queued_bytes",
+    "outbound_queued_bytes",
+    "udp_queued_bytes",
+    "mobile_budget_used_bytes",
+    "mobile_budget_peak_bytes",
+    "mobile_budget_limit_bytes",
+    "mobile_budget_pressure",
+    "mobile_budget_denied",
+    "tun_tcp_budget_bytes",
+    "tun_udp_budget_bytes",
+    "tun_packet_budget_bytes",
+    "xhttp_upload_budget_bytes",
+    "h2_budget_bytes",
+    "h3_budget_bytes",
+    "kcp_tx_budget_bytes",
+    "kcp_rx_budget_bytes",
+    "hy2_budget_bytes",
+    "hy2_udp_budget_bytes",
+    "grpc_budget_bytes",
+    "active_tcp_flows",
+    "active_udp_flows",
+    "tcp_pending_total_bytes",
+    "udp_budget_drops",
+)
+
+internal fun mobileCountersFromNative(values: LongArray): Map<String, Long> {
+    check(values.size == MOBILE_COUNTER_NAMES.size) { "unexpected mobile counter count: ${values.size}" }
+    return MOBILE_COUNTER_NAMES.indices.associate { MOBILE_COUNTER_NAMES[it] to values[it] }
+}
 
 /** Decodes the `XrayTunStats` carrier returned by the JNI bridge; new values are appended. */
 internal fun tunStatsFromNative(values: LongArray): XrayTunStats {

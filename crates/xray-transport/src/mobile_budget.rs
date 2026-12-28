@@ -3,7 +3,7 @@
 //! memory. The host still needs headroom for its allocator, TLS and code.
 use std::{
     any::{Any, TypeId},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     sync::{Arc, Mutex, OnceLock},
 };
@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 use crate::MemoryClass;
 
 const MIB: usize = 1 << 20;
-const COUNT: usize = 11;
+const COUNT: usize = Category::GrpcTx as usize + 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(usize)]
@@ -29,6 +29,7 @@ pub enum Category {
     TunTcp,
     TunUdp,
     TunPacket,
+    GrpcTx,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,12 +53,13 @@ pub struct Snapshot {
 struct State {
     counters: Snapshot,
     warning: bool,
-    waiting: usize,
+    waiting: VecDeque<Request>,
 }
 
 impl State {
-    fn update(&mut self) {
+    fn update(&mut self) -> bool {
         let c = &mut self.counters;
+        let old = c.pressure;
         c.peak = c.peak.max(c.used);
         // Hysteresis keeps transport policies stable around the high mark.
         c.pressure = self.warning
@@ -66,6 +68,7 @@ impl State {
             } else {
                 c.used >= c.limit - c.limit / 4
             };
+        !old && c.pressure
     }
 }
 
@@ -73,7 +76,7 @@ impl State {
 struct Inner {
     profile: Profile,
     state: Mutex<State>,
-    available: Notify,
+    pressure: Arc<Notify>,
     shared: Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
 }
 
@@ -110,7 +113,7 @@ impl Budget {
                 },
                 ..Default::default()
             }),
-            available: Notify::new(),
+            pressure: Arc::new(Notify::new()),
             shared: Mutex::new(HashMap::new()),
         }))
     }
@@ -185,17 +188,42 @@ impl Budget {
         if self.is_mobile() {
             let mut s = self.0.state.lock().unwrap();
             s.warning = warning;
-            s.update();
+            let changed = s.update();
+            drop(s);
+            if changed {
+                self.0.pressure.notify_waiters();
+            }
+        }
+    }
+
+    /// Wake idle owners on a host warning or the high-water transition.
+    /// Subscribe before sampling the state, including before the first poll.
+    pub fn wait_for_pressure(&self) -> impl Future<Output = ()> + Send + 'static {
+        let notified = self.0.pressure.clone().notified_owned();
+        let now = self.under_pressure();
+        async move {
+            if !now {
+                notified.await;
+            }
         }
     }
 
     pub fn limit(&self, category: Category) -> usize {
-        let mib = match self.0.profile {
-            Profile::Standard => return usize::MAX,
-            Profile::Mobile => [4, 6, 8, 4, 5, 8, 2, 8, 12, 3, 2],
-            Profile::LowMemory => [2, 4, 5, 2, 3, 5, 1, 6, 8, 2, 1],
+        let (mobile, low) = match category {
+            Category::XhttpUpload | Category::KcpTx => (4, 2),
+            Category::H2 => (6, 4),
+            Category::H3 | Category::Hy2 => (8, 5),
+            Category::KcpRx => (5, 3),
+            Category::Hy2Udp | Category::TunPacket | Category::GrpcTx => (2, 1),
+            Category::Grpc => (8, 6),
+            Category::TunTcp => (12, 8),
+            Category::TunUdp => (3, 2),
         };
-        mib[category as usize] * MIB
+        match self.0.profile {
+            Profile::Standard => usize::MAX,
+            Profile::Mobile => mobile * MIB,
+            Profile::LowMemory => low * MIB,
+        }
     }
 
     fn charge(&self, category: Category, bytes: usize) -> bool {
@@ -203,7 +231,19 @@ impl Budget {
             return true;
         }
         let mut s = self.0.state.lock().unwrap();
-        let c = &mut s.counters;
+        let ok = self.claim(&mut s.counters, category, bytes, true);
+        if !ok {
+            s.counters.denied = s.counters.denied.saturating_add(1);
+        }
+        let changed = s.update();
+        drop(s);
+        if changed {
+            self.0.pressure.notify_waiters();
+        }
+        ok
+    }
+
+    fn claim(&self, c: &mut Snapshot, category: Category, bytes: usize, reserve: bool) -> bool {
         // Even when bulk data fills its share, the packets acknowledging it
         // and a DNS query must be able to make forward progress independently.
         let floor = if self.is_low_memory() {
@@ -220,12 +260,12 @@ impl Budget {
         if bytes > (c.limit - c.used).saturating_sub(protected)
             || bytes > self.limit(category) - *part
         {
-            c.denied = c.denied.saturating_add(1);
             return false;
         }
-        *part += bytes;
-        c.used += bytes;
-        s.update();
+        if reserve {
+            *part += bytes;
+            c.used += bytes;
+        }
         true
     }
 
@@ -237,8 +277,9 @@ impl Budget {
         })
     }
 
-    /// A cancelled waiter owns no bytes. Subscribe before checking capacity
-    /// so a release between the failed check and first poll cannot be lost.
+    /// Queue a blocked request once. A release transfers capacity to
+    /// eligible waiters before unblocking them. Unrelated categories do
+    /// not repoll, and retrying an allocation cannot inflate denied.
     pub fn reserve(
         &self,
         category: Category,
@@ -246,27 +287,127 @@ impl Budget {
     ) -> impl Future<Output = Option<Reservation>> + Send + 'static {
         let budget = self.clone();
         async move {
-            if bytes > budget.limit(category) {
-                return None;
+            if budget.acquire(category, bytes, true).await {
+                Some(Reservation {
+                    budget,
+                    category,
+                    bytes,
+                })
+            } else {
+                None
             }
-            if let Some(slot) = budget.try_reserve(category, bytes) {
-                return Some(slot);
-            }
-            struct Waiter<'a>(&'a Inner);
-            impl Drop for Waiter<'_> {
-                fn drop(&mut self) {
-                    self.0.state.lock().unwrap().waiting -= 1;
+        }
+    }
+
+    /// For poll-based writers whose caller can abandon a write without
+    /// dropping the stream. Wake them without charging an unused grant.
+    /// Always retry try_reserve after a positive hint.
+    pub fn wait_available(
+        &self,
+        category: Category,
+        bytes: usize,
+    ) -> impl Future<Output = bool> + Send + 'static {
+        let budget = self.clone();
+        async move { budget.acquire(category, bytes, false).await }
+    }
+
+    async fn acquire(&self, category: Category, bytes: usize, reserve: bool) -> bool {
+        if bytes > self.limit(category) {
+            return false;
+        }
+        if !self.is_mobile() || bytes == 0 {
+            return true;
+        }
+        let (ready, pressure) = {
+            let mut s = self.0.state.lock().unwrap();
+            let fits = self.claim(&mut s.counters, category, bytes, reserve);
+            if fits {
+                (None, reserve && s.update())
+            } else {
+                if reserve {
+                    s.counters.denied = s.counters.denied.saturating_add(1);
                 }
+                let ready = Arc::new(Notify::new());
+                s.waiting.push_back(Request {
+                    category,
+                    bytes,
+                    reserve,
+                    ready: ready.clone(),
+                });
+                (Some(ready), false)
             }
-            budget.0.state.lock().unwrap().waiting += 1;
-            let _waiting = Waiter(&budget.0);
-            loop {
-                let ready = budget.0.available.notified();
-                if let Some(slot) = budget.try_reserve(category, bytes) {
-                    return Some(slot);
-                }
-                ready.await;
+        };
+        if pressure {
+            self.0.pressure.notify_waiters();
+        }
+        if let Some(ready) = ready {
+            let mut guard = CancelWait {
+                budget: self,
+                category,
+                bytes: if reserve { bytes } else { 0 },
+                ready: Some(&ready),
+            };
+            ready.notified().await;
+            guard.ready = None;
+        }
+        true
+    }
+
+    fn release(&self, category: Category, bytes: usize) {
+        let mut s = self.0.state.lock().unwrap();
+        s.counters.used -= bytes;
+        s.counters.by_category[category as usize] -= bytes;
+        let State {
+            counters, waiting, ..
+        } = &mut *s;
+        let mut ready = Vec::new();
+        // FIFO among requests which fit. DNS and acks can progress even
+        // while a large body is waiting for its own category's credit.
+        waiting.retain(|req| {
+            let fits = self.claim(counters, req.category, req.bytes, req.reserve);
+            if fits {
+                ready.push(req.ready.clone());
+                false
+            } else {
+                true
             }
+        });
+        let changed = s.update();
+        drop(s);
+        if changed {
+            self.0.pressure.notify_waiters();
+        }
+        for signal in ready {
+            signal.notify_one();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Request {
+    reserve: bool,
+    category: Category,
+    bytes: usize,
+    ready: Arc<Notify>,
+}
+
+struct CancelWait<'a> {
+    budget: &'a Budget,
+    category: Category,
+    bytes: usize,
+    ready: Option<&'a Arc<Notify>>,
+}
+
+impl Drop for CancelWait<'_> {
+    fn drop(&mut self) {
+        let Some(ready) = self.ready else { return };
+        let mut s = self.budget.0.state.lock().unwrap();
+        if let Some(i) = s.waiting.iter().position(|r| Arc::ptr_eq(&r.ready, ready)) {
+            s.waiting.remove(i);
+        } else if self.bytes != 0 {
+            // Granted but cancelled before the task could accept it.
+            drop(s);
+            self.budget.release(self.category, self.bytes);
         }
     }
 }
@@ -309,15 +450,7 @@ impl Reservation {
         let returned = self.bytes - bytes;
         self.bytes = bytes;
         if self.budget.is_mobile() {
-            let mut s = self.budget.0.state.lock().unwrap();
-            s.counters.used -= returned;
-            s.counters.by_category[self.category as usize] -= returned;
-            s.update();
-            let wake = s.waiting != 0;
-            drop(s);
-            if wake {
-                self.budget.0.available.notify_waiters();
-            }
+            self.budget.release(self.category, returned);
         }
     }
 }
@@ -380,7 +513,64 @@ mod tests {
         drop(last);
         assert_eq!(b.snapshot().used, 0);
         assert!(b.reserve(TunPacket, usize::MAX).await.is_none());
-        assert_eq!(b.0.state.lock().unwrap().waiting, 0);
+        assert!(b.0.state.lock().unwrap().waiting.is_empty());
+    }
+
+    #[tokio::test]
+    async fn blocked_requests_do_not_spin_and_cancelled_grants_pass_to_the_next_waiter() {
+        let b = Budget::mobile();
+        let held = b.try_reserve(Grpc, b.limit(Grpc)).unwrap();
+        let mut first = Box::pin(b.reserve(Grpc, b.limit(Grpc)));
+        let mut second = Box::pin(b.reserve(Grpc, b.limit(Grpc)));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        for _ in 0..128 {
+            drop(b.try_reserve(TunPacket, 1500).unwrap());
+            assert!(futures_util::poll!(&mut second).is_pending());
+        }
+        assert_eq!(b.snapshot().denied, 2);
+        drop(held);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(b.snapshot().used, b.limit(Grpc));
+        drop(first);
+        let grant = second.await.unwrap();
+        assert_eq!(grant.bytes(), b.limit(Grpc));
+        drop(grant);
+        assert_eq!(b.snapshot().used, 0);
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_write_hint_holds_no_grant() {
+        let b = Budget::low_memory();
+        let held = b.try_reserve(KcpTx, b.limit(KcpTx)).unwrap();
+        let mut hint = Box::pin(b.wait_available(KcpTx, 64));
+        assert!(futures_util::poll!(&mut hint).is_pending());
+        drop(held);
+        assert_eq!(b.snapshot().used, 0);
+        let all = b.try_reserve(KcpTx, b.limit(KcpTx)).unwrap();
+        drop(hint);
+        assert_eq!(b.snapshot().used, all.bytes());
+        drop(all);
+        assert!(b.wait_available(KcpTx, 64).await);
+        assert_eq!(b.snapshot().used, 0);
+        assert!(!b.wait_available(KcpTx, usize::MAX).await);
+    }
+
+    #[tokio::test]
+    async fn pressure_edges_survive_the_interval_before_first_poll() {
+        let b = Budget::low_memory();
+        let mut host = Box::pin(b.wait_for_pressure());
+        b.set_pressure(true);
+        b.set_pressure(false);
+        assert!(futures_util::poll!(&mut host).is_ready());
+        let mut auto = Box::pin(b.wait_for_pressure());
+        assert!(futures_util::poll!(&mut auto).is_pending());
+        let tcp = b.try_reserve(TunTcp, 8 * MIB).unwrap();
+        let other = b.try_reserve(H2, 4 * MIB).unwrap();
+        assert!(futures_util::poll!(&mut auto).is_ready());
+        assert!(futures_util::poll!(Box::pin(b.wait_for_pressure())).is_ready());
+        drop((tcp, other));
+        assert!(!b.under_pressure());
     }
 
     #[tokio::test]

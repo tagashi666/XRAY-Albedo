@@ -794,6 +794,48 @@ async fn tun_endpoint_rejects_pushes_after_close() {
 }
 
 #[tokio::test]
+async fn close_during_packet_accounting_rolls_back_both_queues() {
+    use std::sync::{Arc, Weak};
+
+    struct CloseOnTrack(Weak<TunEndpoint>);
+
+    impl xray_tun::TunPacketBudget for CloseOnTrack {
+        fn track(&self, packet: Bytes) -> Result<Bytes, Bytes> {
+            // Close precisely after slot reservation and before publication.
+            self.0.upgrade().unwrap().close();
+            Ok(packet)
+        }
+
+        fn direction_limit(&self) -> usize {
+            1500
+        }
+
+        fn snapshot(&self, _: &mut TunStats) {}
+    }
+
+    for inbound in [true, false] {
+        let tun = Arc::new(TunEndpoint::new(TunConfig {
+            mtu: 1500,
+            queue_depth: 1,
+        }));
+        tun.set_packet_budget(Box::new(CloseOnTrack(Arc::downgrade(&tun))));
+        let packet = Bytes::from_static(b"in flight");
+        let result = if inbound {
+            tun.push_inbound_waiting(packet).await
+        } else {
+            tun.push_outbound(packet).await
+        };
+        assert_eq!(result, Err(TunError::QueueClosed));
+        assert_eq!(tun.try_poll_inbound().await, Err(TunError::QueueClosed));
+        assert_eq!(tun.poll_outbound_batch(1).await, Err(TunError::QueueClosed));
+        let stats = tun.stats().await;
+        assert_eq!(stats.inbound_queued_bytes + stats.outbound_queued_bytes, 0);
+        assert_eq!(stats.inbound_packets + stats.outbound_packets, 0);
+        assert_eq!(stats.dropped_packets, 0);
+    }
+}
+
+#[tokio::test]
 async fn tun_endpoint_drains_queued_packet_after_close_then_reports_closed() {
     let tun = TunEndpoint::new(TunConfig {
         mtu: 1500,

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -31,8 +31,44 @@ struct RetryDelivery {
     sender: mpsc::Sender<Queued>,
     queued: Queued,
 }
+
+// Standard sessions may drain queued packets after eviction. On mobile,
+// the registry owns each queue so eviction or closure promptly frees all
+// its byte permits, even when a caller retains a stalled session handle.
+type PacketQueue = Mutex<mpsc::Receiver<Queued>>;
+enum Receiver {
+    Buffered(mpsc::Receiver<Queued>),
+    Mobile(Weak<PacketQueue>),
+}
+
+impl Receiver {
+    fn with_queue<T>(&mut self, poll: impl FnOnce(&mut mpsc::Receiver<Queued>) -> T) -> Option<T> {
+        Some(match self {
+            Self::Buffered(rx) => poll(rx),
+            Self::Mobile(queue) => {
+                poll(&mut queue.upgrade()?.lock().unwrap_or_else(|e| e.into_inner()))
+            }
+        })
+    }
+
+    async fn recv(&mut self) -> Option<Queued> {
+        std::future::poll_fn(|cx| {
+            self.with_queue(|rx| rx.poll_recv(cx))
+                .unwrap_or(std::task::Poll::Ready(None))
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    fn try_recv(&mut self) -> Result<Queued, mpsc::error::TryRecvError> {
+        self.with_queue(mpsc::Receiver::try_recv)
+            .unwrap_or(Err(mpsc::error::TryRecvError::Disconnected))
+    }
+}
+
 struct Sink {
     sender: mpsc::Sender<Queued>,
+    _queue: Option<Arc<PacketQueue>>,
     reassembly: Reassembler,
     partial: Option<Reservation>,
     activity: Arc<Activity>,
@@ -113,7 +149,7 @@ impl Registry {
         entries.sessions.clear();
         self.queued_bytes.close();
     }
-    fn register(&self) -> Result<(u32, mpsc::Receiver<Queued>, Arc<Activity>), HysteriaError> {
+    fn register(&self) -> Result<(u32, Receiver, Arc<Activity>), HysteriaError> {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if entries.closed {
             return Err(HysteriaError::Closed);
@@ -122,6 +158,12 @@ impl Registry {
         // delivered to a different flow. Reconnect on exhaustion.
         let id = u32::try_from(entries.next_id).map_err(|_| HysteriaError::SessionLimit)?;
         let (sender, receiver) = mpsc::channel(self.limits.udp_queue_packets);
+        let (receiver, queue) = if self.budget.is_mobile() {
+            let queue = Arc::new(Mutex::new(receiver));
+            (Receiver::Mobile(Arc::downgrade(&queue)), Some(queue))
+        } else {
+            (Receiver::Buffered(receiver), None)
+        };
         let reassembly = Reassembler::new(
             id,
             self.limits.udp_payload_bytes,
@@ -150,6 +192,7 @@ impl Registry {
             id,
             Sink {
                 sender,
+                _queue: queue,
                 reassembly,
                 partial: None,
                 activity: Arc::clone(&activity),
@@ -301,8 +344,9 @@ pub(super) fn spawn_receiver(connection: Connection, registry: Arc<Registry>) ->
 
 pub struct HysteriaUdpSession {
     shared: Arc<Shared>,
+    _lease: Option<Arc<dyn Send + Sync>>,
     id: u32,
-    receiver: AsyncMutex<mpsc::Receiver<Queued>>,
+    receiver: AsyncMutex<Receiver>,
     packet_id: AsyncMutex<u16>,
     activity: Arc<Activity>,
 }
@@ -320,6 +364,7 @@ impl HysteriaClient {
         let (id, receiver, activity) = self.shared.udp.register()?;
         Ok(HysteriaUdpSession {
             shared: Arc::clone(&self.shared),
+            _lease: self.lease.clone(),
             id,
             receiver: AsyncMutex::new(receiver),
             packet_id: AsyncMutex::new(0),
@@ -406,6 +451,55 @@ impl Drop for HysteriaUdpSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_eviction_releases_full_queues_even_with_stale_receivers() {
+        let budget = Budget::low_memory();
+        let registry = budget.sync_scope(|| {
+            Registry::new(HysteriaLimits {
+                max_udp_sessions: 1,
+                udp_queue_bytes: 8,
+                ..HysteriaLimits::default()
+            })
+        });
+        let mut stale = Vec::new();
+        for _ in 0..128 {
+            let (id, rx, _) = registry.register().unwrap();
+            assert_eq!(budget.snapshot().used, 0);
+            assert_eq!(registry.queued_bytes.available_permits(), 8);
+            registry.feed(&wire(id, b"12345678"), Instant::now());
+            assert_eq!(registry.queued_bytes.available_permits(), 0);
+            stale.push(rx);
+        }
+        registry.close();
+        assert_eq!(budget.snapshot().used, 0);
+        for mut rx in stale {
+            assert!(matches!(
+                rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Disconnected)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn mobile_eviction_wakes_a_pending_receiver() {
+        let registry = Budget::mobile().sync_scope(|| {
+            Registry::new(HysteriaLimits {
+                max_udp_sessions: 1,
+                ..HysteriaLimits::default()
+            })
+        });
+        let (_, mut rx, _) = registry.register().unwrap();
+        let pending = tokio::spawn(async move { rx.recv().await });
+        tokio::task::yield_now().await;
+        assert!(!pending.is_finished());
+        let _next = registry.register().unwrap();
+        assert!(timeout(Duration::from_secs(2), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none());
+    }
 
     #[test]
     fn mobile_fragments_and_queued_packets_share_one_budget_across_registries() {
@@ -497,9 +591,11 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn ready_consumer_receives_a_burst_larger_than_its_queue() {
-        let registry = Registry::new(HysteriaLimits {
-            udp_queue_packets: 4,
-            ..HysteriaLimits::default()
+        let registry = Budget::standard().sync_scope(|| {
+            Registry::new(HysteriaLimits {
+                udp_queue_packets: 4,
+                ..HysteriaLimits::default()
+            })
         });
         let (id, mut receiver, _) = registry.register().unwrap();
         let consumer = tokio::spawn(async move {
@@ -604,9 +700,11 @@ mod tests {
 
     #[test]
     fn a_full_registry_closes_the_least_recently_active_session() {
-        let registry = Registry::new(HysteriaLimits {
-            max_udp_sessions: 3,
-            ..HysteriaLimits::default()
+        let registry = Budget::standard().sync_scope(|| {
+            Registry::new(HysteriaLimits {
+                max_udp_sessions: 3,
+                ..HysteriaLimits::default()
+            })
         });
         let (a, mut rx_a, activity_a) = registry.register().unwrap();
         let (b, mut rx_b, activity_b) = registry.register().unwrap();

@@ -207,9 +207,21 @@ impl Pool {
         if let Some(child) = self.allocate_existing(target, global_id) {
             return Ok(child);
         }
-        // Serialize cold connects, but cancellation never keeps the lock or
-        // inserts an incompletely constructed parent.
-        let _guard = tokio::select! {_ = shutdown.changed()=>return Err(closed().into()),g=self.connecting.lock()=>g};
+        // Separating new mobile traffic from a quiet parent is an
+        // optimization. Never queue behind a speculative cold connection
+        // when an established, unblocked parent can already carry this flow.
+        let _guard = match self.connecting.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                if let Some(child) = self.mobile_spare(target, global_id) {
+                    return Ok(child);
+                }
+                tokio::select! {
+                    _ = shutdown.changed() => return Err(closed().into()),
+                    guard = self.connecting.lock() => guard,
+                }
+            }
+        };
         if self.closed.load(Ordering::Acquire) {
             return Err(closed().into());
         }
@@ -256,8 +268,15 @@ impl Pool {
         for parent in finished {
             parent.join().await;
         }
-        let stream =
-            tokio::select! {_ = shutdown.changed()=>return Err(closed().into()),r=connect=>r?};
+        let stream = tokio::select! {
+            _ = shutdown.changed() => return Err(closed().into()),
+            result = connect => match result {
+                Ok(stream) => stream,
+                // No child data was written. Reuse an existing connection
+                // only if it is still eligible in the current network epoch.
+                Err(error) => return self.mobile_spare(target, global_id).ok_or(error),
+            },
+        };
         let parent = Parent::new(stream, self.max_reuse_times);
         let child = parent.allocate(target, self.concurrency, global_id);
         let admitted = {
@@ -281,6 +300,20 @@ impl Pool {
         }
         Ok(child.expect("admission requires an allocated child"))
     }
+    fn mobile_spare(&self, target: &Target, global_id: [u8; 8]) -> Option<Child> {
+        if !self.isolate_stalls || target.network != RoutingNetwork::Tcp {
+            return None;
+        }
+        let parents = lock(&self.parents);
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        parents
+            .iter()
+            .rev()
+            .find_map(|p| p.allocate_if_ready(target, self.concurrency, global_id, true))
+    }
+
     fn allocate_existing(&self, target: &Target, global_id: [u8; 8]) -> Option<Child> {
         let parents = lock(&self.parents);
         if !self.isolate_stalls || target.network != RoutingNetwork::Tcp {
@@ -1347,6 +1380,37 @@ mod tests {
         })
         .await
         .unwrap();
+        pool.close();
+        pool.join().await;
+    }
+
+    #[tokio::test]
+    async fn mobile_mux_isolation_does_not_require_a_second_dial() {
+        let pool = xray_transport::mobile_budget::Budget::mobile().sync_scope(|| Pool::new(8));
+        let target = destination(RoutingNetwork::Tcp);
+        let (first, mut peer) = pair();
+        let mut quiet = pool.open(&target, async { Ok(first) }).await.unwrap();
+        quiet.flush().await.unwrap();
+        peer.write_all(&keep(quiet.token.id, b"a")).await.unwrap();
+        assert_eq!(quiet.read_u8().await.unwrap(), b'a');
+        let fallback = pool
+            .open(&target, async { Err(closed().into()) })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&quiet.token.parent, &fallback.token.parent));
+        let mut stalled = Box::pin(pool.open(&target, std::future::pending()));
+        assert!(futures_util::poll!(&mut stalled).is_pending());
+        let next = timeout(Duration::from_secs(1), pool.open(&target, unused()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&quiet.token.parent, &next.token.parent));
+        drop(stalled);
+        pool.retire();
+        assert!(pool
+            .open(&target, async { Err(closed().into()) })
+            .await
+            .is_err());
         pool.close();
         pool.join().await;
     }

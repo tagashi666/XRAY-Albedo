@@ -746,6 +746,7 @@ impl XhttpTransport {
         let prepared = self.compose_stream(&session, XhttpStreamBody::Streaming)?;
         let auto_gzip = prepared.auto_gzip;
 
+        let mut uplink_activity = None;
         let (uplink, monitor): (BoxedWrite, JoinHandle<()>) = match self.http_version {
             XhttpHttpVersion::Http1 => {
                 let stream = dial_one(&dial.stream()?).await?;
@@ -777,8 +778,10 @@ impl XhttpTransport {
                 // send it only once the upload ends.
                 let (upload, pending) = checkout.client.start_streaming_upload(request).await?;
                 let monitor_failure = Arc::clone(&failure);
+                let activity = Arc::new(checkout.activity);
+                uplink_activity = Some(activity.clone());
                 let monitor = tokio::spawn(async move {
-                    let _activity = checkout.activity;
+                    let _activity = activity;
                     let result = async {
                         let response = pending.open().await?;
                         drain_h2_response(response, auto_gzip).await?;
@@ -800,8 +803,10 @@ impl XhttpTransport {
                 let request = h3_request(&prepared.request, &self.endpoint, None)?;
                 let (upload, pending) = checkout.client.start_streaming(request).await?;
                 let monitor_failure = Arc::clone(&failure);
+                let activity = Arc::new(checkout.activity);
+                uplink_activity = Some(activity.clone());
                 let monitor = tokio::spawn(async move {
-                    let _activity = checkout.activity;
+                    let _activity = activity;
                     let result = async {
                         let response = pending.open().await?;
                         drain_h3_response(response, auto_gzip).await?;
@@ -819,14 +824,16 @@ impl XhttpTransport {
             }
         };
 
-        Ok(Box::new(XhttpLogicalStream::new(
+        let mut stream = XhttpLogicalStream::new(
             downlink,
             uplink,
             failure,
             vec![downlink_opener.into_handle(), monitor],
             connection_activity,
             usage,
-        )))
+        );
+        stream.uplink_activity = uplink_activity;
+        Ok(Box::new(stream))
     }
 
     async fn open_packet_up(
@@ -2101,6 +2108,9 @@ struct XhttpLogicalStream {
     failure: Arc<SharedFailure>,
     background: Vec<JoinHandle<()>>,
     _connection_activity: Vec<ConnectionActivityLease>,
+    // A stream-up response can finish first. One checkout remains active
+    // until both the status monitor and the request writer are done.
+    uplink_activity: Option<Arc<ConnectionActivityLease>>,
     _usage: FlowUsage,
 }
 
@@ -2149,6 +2159,7 @@ impl XhttpLogicalStream {
             failure,
             background,
             _connection_activity: connection_activity,
+            uplink_activity: None,
             _usage: usage,
         }
     }
@@ -2253,7 +2264,11 @@ impl AsyncWrite for XhttpLogicalStream {
                 this.failure.record_io(&error);
                 Poll::Ready(Err(error))
             }
-            result => result,
+            Poll::Ready(Ok(())) => {
+                this.uplink_activity = None;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -2730,56 +2745,114 @@ impl H2Checkout {
 // across all outbounds may wait for reuse. Never expire an active stream.
 struct H2IdleSlots(Arc<Semaphore>);
 
-struct H2Idle {
-    state: std::sync::Weak<AsyncMutex<H2PoolState>>,
+enum MobilePool {
+    H2(std::sync::Weak<AsyncMutex<H2PoolState>>),
+    H3 {
+        state: std::sync::Weak<AsyncMutex<H3PoolState>>,
+        _slot: OwnedSemaphorePermit,
+        leg: H3Leg,
+    },
+}
+
+struct IdleTimer {
+    _task: AbortTaskGuard,
+    // Drop synchronously on checkout. An aborted task can otherwise keep
+    // occupying a slot until the runtime next schedules it.
+    _slot: Option<OwnedSemaphorePermit>,
+    generation: Arc<()>,
+}
+
+struct MobileIdle {
+    pool: MobilePool,
     runtime: tokio::runtime::Handle,
     budget: Budget,
     timeout: Duration,
-    timer: StdMutex<Option<AbortTaskGuard>>,
+    timer: StdMutex<Option<IdleTimer>>,
 }
 
-impl H2Idle {
+impl MobileIdle {
+    fn slots(&self) -> Arc<Semaphore> {
+        match self.pool {
+            MobilePool::H2(_) => self
+                .budget
+                .shared(|| {
+                    Arc::new(H2IdleSlots(Arc::new(Semaphore::new(
+                        if self.budget.is_low_memory() { 12 } else { 24 },
+                    ))))
+                })
+                .0
+                .clone(),
+            MobilePool::H3 { .. } => H3Slots::for_core(&self.budget).idle.clone(),
+        }
+    }
+
     fn arm(&self, lifecycle: &Arc<ConnectionLifecycle>, first_checkout_pending: bool) {
         let mut timer = lock_unpoisoned(&self.timer);
-        if lifecycle.is_active() {
+        if lifecycle.is_active() || timer.is_some() {
             return;
         }
-        let slots = self.budget.shared(|| {
-            Arc::new(H2IdleSlots(Arc::new(Semaphore::new(
-                if self.budget.is_low_memory() { 12 } else { 24 },
-            ))))
-        });
-        let slot = slots.0.clone().try_acquire_owned().ok();
-        // A dial may complete after the last waiter has been cancelled.
-        // Leave time for the first checkout even when the idle pool is full.
-        let timeout = if first_checkout_pending {
-            self.timeout
-        } else if self.budget.under_pressure() || slot.is_none() {
-            Duration::ZERO
-        } else {
-            self.timeout
-        };
-        let pool = self.state.clone();
+        let slot = self.slots().try_acquire_owned().ok();
+        let reusable = slot.is_some();
+        let pressure = self.budget.wait_for_pressure();
         let owner = Arc::downgrade(lifecycle);
-        let deadline = Instant::now() + timeout;
-        *timer = Some(AbortTaskGuard::new(self.runtime.spawn(async move {
-            let _slot = slot;
-            tokio::time::sleep_until(deadline).await;
-            let Some(pool) = pool.upgrade() else { return };
-            let mut state = pool.lock().await;
+        let deadline = Instant::now() + self.timeout;
+        let generation = Arc::new(());
+        let expected = generation.clone();
+        let task = self.runtime.spawn(async move {
+            if first_checkout_pending {
+                // A shared H2 dial may finish after every waiter cancelled.
+                // Let the first checkout win even under memory pressure.
+                tokio::time::sleep_until(deadline).await;
+            } else if reusable {
+                tokio::select! {
+                    () = tokio::time::sleep_until(deadline) => {}
+                    () = pressure => {}
+                }
+            }
             let Some(owner) = owner.upgrade() else { return };
-            state.connections.retain(|entry| {
-                !Arc::ptr_eq(&owner, &entry.lifecycle)
-                    || owner.is_active()
-                    || owner.idle_for((owner.clock)()) < timeout
-            });
-        })));
+            let Some(idle) = &owner.mobile_idle else {
+                return;
+            };
+            // Check the generation under the pool lock. An old timer may
+            // already be running when checkout aborts it and starts a new
+            // lease, which can itself have ended before we get that lock.
+            let still_idle = || {
+                !owner.is_active()
+                    && lock_unpoisoned(&idle.timer)
+                        .as_ref()
+                        .is_some_and(|timer| Arc::ptr_eq(&timer.generation, &expected))
+            };
+            match &idle.pool {
+                MobilePool::H2(state) => {
+                    let Some(pool) = state.upgrade() else { return };
+                    let mut state = pool.lock().await;
+                    if still_idle() {
+                        state
+                            .connections
+                            .retain(|entry| !Arc::ptr_eq(&owner, &entry.lifecycle));
+                    }
+                }
+                MobilePool::H3 { state, .. } => {
+                    let Some(pool) = state.upgrade() else { return };
+                    let mut state = pool.lock().await;
+                    if still_idle() {
+                        state
+                            .connections
+                            .retain(|entry| !Arc::ptr_eq(&owner, &entry.lifecycle));
+                    }
+                }
+            }
+        });
+        *timer = Some(IdleTimer {
+            _task: AbortTaskGuard::new(task),
+            _slot: slot,
+            generation,
+        });
     }
 }
 
 struct ConnectionLifecycle {
-    mobile_h2: Option<Box<H2Idle>>,
-    mobile_h3: Option<Box<H3Idle>>,
+    mobile_idle: Option<Box<MobileIdle>>,
     active: AtomicUsize,
     retired: AtomicBool,
     last_idle: StdMutex<Instant>,
@@ -2791,8 +2864,7 @@ impl ConnectionLifecycle {
     fn new(clock: XhttpClock, activity_notify: Arc<tokio::sync::Notify>) -> Self {
         let now = clock();
         Self {
-            mobile_h2: None,
-            mobile_h3: None,
+            mobile_idle: None,
             active: AtomicUsize::new(0),
             retired: AtomicBool::new(false),
             last_idle: StdMutex::new(now),
@@ -2810,8 +2882,8 @@ impl ConnectionLifecycle {
     ) -> Arc<Self> {
         let mut lifecycle = Self::new(clock, activity);
         if budget.is_mobile() {
-            lifecycle.mobile_h2 = Some(Box::new(H2Idle {
-                state: Arc::downgrade(state),
+            lifecycle.mobile_idle = Some(Box::new(MobileIdle {
+                pool: MobilePool::H2(Arc::downgrade(state)),
                 runtime: tokio::runtime::Handle::current(),
                 budget: budget.clone(),
                 timeout: max_idle.min(Duration::from_secs(if budget.is_low_memory() {
@@ -2827,10 +2899,7 @@ impl ConnectionLifecycle {
 
     fn checkout(self: &Arc<Self>) -> ConnectionActivityLease {
         self.active.fetch_add(1, Ordering::AcqRel);
-        if let Some(idle) = &self.mobile_h2 {
-            lock_unpoisoned(&idle.timer).take();
-        }
-        if let Some(idle) = &self.mobile_h3 {
+        if let Some(idle) = &self.mobile_idle {
             lock_unpoisoned(&idle.timer).take();
         }
         ConnectionActivityLease {
@@ -2867,11 +2936,8 @@ impl Drop for ConnectionActivityLease {
     fn drop(&mut self) {
         if self.lifecycle.active.fetch_sub(1, Ordering::AcqRel) == 1 {
             *lock_unpoisoned(&self.lifecycle.last_idle) = (self.lifecycle.clock)();
-            if let Some(idle) = &self.lifecycle.mobile_h2 {
+            if let Some(idle) = &self.lifecycle.mobile_idle {
                 idle.arm(&self.lifecycle, false);
-            }
-            if let Some(idle) = &self.lifecycle.mobile_h3 {
-                idle.arm(&self.lifecycle);
             }
         }
         self.lifecycle.activity_notify.notify_waiters();
@@ -3053,7 +3119,7 @@ impl H2Pool {
                 Ok(client) => {
                     let lifecycle =
                         ConnectionLifecycle::h2(clock, activity_notify, &state, &budget, max_idle);
-                    if let Some(idle) = &lifecycle.mobile_h2 {
+                    if let Some(idle) = &lifecycle.mobile_idle {
                         idle.arm(&lifecycle, true);
                     }
                     pool_state.connections.push(H2PoolConnection {
@@ -3159,54 +3225,6 @@ impl H3Slots {
     }
 }
 
-struct H3Idle {
-    runtime: tokio::runtime::Handle,
-    state: std::sync::Weak<AsyncMutex<H3PoolState>>,
-    budget: Budget,
-    _slot: OwnedSemaphorePermit,
-    leg: H3Leg,
-    timeout: Duration,
-    timer: StdMutex<Option<AbortTaskGuard>>,
-}
-
-impl H3Idle {
-    fn arm(&self, lifecycle: &Arc<ConnectionLifecycle>) {
-        let mut timer = lock_unpoisoned(&self.timer);
-        if lifecycle.is_active() {
-            return;
-        }
-        let pool = self.state.clone();
-        let owner = Arc::downgrade(lifecycle);
-        // A cold Xmux slot must not strand every POST permit in a different
-        // outbound's idle pool. Only a small shared set may wait for reuse.
-        let reusable = H3Slots::for_core(&self.budget)
-            .idle
-            .clone()
-            .try_acquire_owned()
-            .ok();
-        let timeout = if self.budget.under_pressure() || reusable.is_none() {
-            Duration::ZERO
-        } else {
-            self.timeout
-        };
-        let deadline = Instant::now() + timeout;
-        // A one-shot timer belongs to the idle member, never to the Core.
-        // Checkout cancels it. Weak references let pool teardown cancel it too.
-        *timer = Some(AbortTaskGuard::new(self.runtime.spawn(async move {
-            let _idle_slot = reusable;
-            tokio::time::sleep_until(deadline).await;
-            let Some(pool) = pool.upgrade() else { return };
-            let mut state = pool.lock().await;
-            let Some(owner) = owner.upgrade() else { return };
-            state.connections.retain(|entry| {
-                !Arc::ptr_eq(&owner, &entry.lifecycle)
-                    || owner.is_active()
-                    || owner.idle_for((owner.clock)()) < timeout
-            });
-        })));
-    }
-}
-
 struct H3Pool {
     budget: Budget,
     activity: Arc<Notify>,
@@ -3257,8 +3275,24 @@ impl H3Pool {
             } else {
                 2
             }));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let slot = loop {
+        let deadline = tokio::time::sleep(Duration::from_secs(10));
+        // Keep our queue position when an unrelated stream finishes. If a
+        // matching member becomes reusable while we are waiting for TLS
+        // capacity, dropping this future returns both permits.
+        let acquire = async {
+            let slot = slots
+                .acquire_owned()
+                .await
+                .map_err(|_| H3Error::BudgetExhausted)?;
+            let handshake = admission
+                .handshakes
+                .acquire()
+                .await
+                .map_err(|_| H3Error::BudgetExhausted)?;
+            Ok::<_, H3Error>((slot, handshake))
+        };
+        tokio::pin!(acquire, deadline);
+        let (slot, handshake) = loop {
             let changed = self.activity.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
@@ -3273,9 +3307,9 @@ impl H3Pool {
                     !entry.lifecycle.is_active()
                         && entry
                             .lifecycle
-                            .mobile_h3
+                            .mobile_idle
                             .as_ref()
-                            .is_some_and(|idle| idle.leg == leg)
+                            .is_some_and(|idle| matches!(idle.pool, MobilePool::H3 { leg: existing, .. } if existing == leg))
                 }) {
                     return Ok(H3Checkout {
                         client: entry.client.clone(),
@@ -3286,26 +3320,23 @@ impl H3Pool {
             // No shared dial task here. Dropping this caller cancels its
             // queue position and any in-progress handshake immediately.
             tokio::select! {
-                permit = slots.clone().acquire_owned() => break permit.map_err(|_| H3Error::BudgetExhausted)?,
+                biased;
+                () = &mut deadline => return Err(H3Error::BudgetExhausted.into()),
                 () = &mut changed => continue,
-                () = tokio::time::sleep_until(deadline) => return Err(H3Error::BudgetExhausted.into()),
+                permits = &mut acquire => break permits?,
             }
         };
-        // TLS handshakes have a separate transient cost. Do not start one
-        // per flow on a cold pool during a synchronized burst.
-        let handshake = tokio::time::timeout_at(deadline, admission.handshakes.acquire())
-            .await
-            .map_err(|_| H3Error::BudgetExhausted)?
-            .map_err(|_| H3Error::BudgetExhausted)?;
         let client = self.budget.scope(async { dial().await }).await?;
         drop(handshake);
         let mut lifecycle = ConnectionLifecycle::new(self.clock.clone(), self.activity.clone());
-        lifecycle.mobile_h3 = Some(Box::new(H3Idle {
+        lifecycle.mobile_idle = Some(Box::new(MobileIdle {
             runtime: tokio::runtime::Handle::current(),
-            state: Arc::downgrade(&self.state),
+            pool: MobilePool::H3 {
+                state: Arc::downgrade(&self.state),
+                _slot: slot,
+                leg,
+            },
             budget: self.budget.clone(),
-            _slot: slot,
-            leg,
             timeout,
             timer: StdMutex::new(None),
         }));
@@ -3578,6 +3609,60 @@ mod packet_buffer_tests {
         assert!(pool.client(dial, H3Leg::Download).now_or_never().is_none());
         assert_eq!(dials.load(Ordering::Relaxed), 2);
         assert_eq!(slots.downloads.available_permits(), all);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mobile_h3_two_hundred_waiters_keep_their_order_and_return_all_permits() {
+        use futures_util::FutureExt;
+        let budget = Budget::low_memory();
+        let pool = H3Pool::new(
+            Arc::new(Instant::now),
+            Duration::from_secs(300),
+            budget.clone(),
+        );
+        let slots = H3Slots::for_core(&budget);
+        let total = slots.downloads.available_permits();
+        let mut held = slots
+            .downloads
+            .clone()
+            .acquire_many_owned(total as u32)
+            .await
+            .unwrap();
+        let initial_tls = slots.handshakes.available_permits();
+        let first = Arc::new(AtomicUsize::new(usize::MAX));
+        let mut queued = Vec::new();
+        for index in 0..200 {
+            tokio::task::yield_now().await;
+            let winner = first.clone();
+            let dial: XhttpH3Dial = Arc::new(move || {
+                winner.store(index, Ordering::Relaxed);
+                Box::pin(std::future::pending())
+            });
+            let mut waiter = Box::pin(pool.client(dial, H3Leg::Download));
+            assert!(waiter.as_mut().now_or_never().is_none());
+            queued.push(waiter);
+        }
+        pool.activity.notify_waiters();
+        for waiter in queued.iter_mut().rev() {
+            tokio::task::yield_now().await;
+            assert!(waiter.as_mut().now_or_never().is_none());
+        }
+        drop(held.split(1).unwrap());
+        for waiter in queued.iter_mut().rev() {
+            tokio::task::yield_now().await;
+            assert!(waiter.as_mut().now_or_never().is_none());
+        }
+        assert_eq!(first.load(Ordering::Relaxed), 0);
+        assert_eq!(slots.handshakes.available_permits(), initial_tls - 1);
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let last = queued.pop().unwrap();
+        assert!(matches!(
+            last.await,
+            Err(XhttpTransportError::Http3(H3Error::BudgetExhausted))
+        ));
+        drop((held, queued));
+        assert_eq!(slots.downloads.available_permits(), total);
+        assert_eq!(slots.handshakes.available_permits(), initial_tls);
     }
 
     #[test]
@@ -3945,6 +4030,17 @@ mod h2_params_runtime_tests {
                 }
                 drop(stalled);
                 while gate.unread() != 0 { tokio::task::yield_now().await; }
+                let request = Request::get("https://example.test/stall").body(()).unwrap();
+                let mut partial = pooled.client.send_fixed(request, Bytes::new()).await.unwrap();
+                assert_eq!(partial.read_u8().await.unwrap(), 42);
+                let request = Request::get("https://example.test/stall").body(()).unwrap();
+                let unopened = fresh.client.start_fixed(request, Bytes::new()).await.unwrap();
+                while gate.unread() != 96 * 1024 - 1 { tokio::task::yield_now().await; }
+                use super::super::read_gate::{Check, STALL_AFTER};
+                assert_eq!(gate.check(Instant::now() + STALL_AFTER, Check::Frozen), 96 * 1024 - 1);
+                assert_eq!(partial.read_u8().await.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+                assert!(matches!(unopened.open().await, Err(H2Error::RequestBodyReset)));
+                drop(partial);
                 drop((pooled, fresh));
                 assert_eq!(budget.snapshot().used, 0);
                 assert!(pool.client(dial.clone()).await.unwrap().was_pooled);
@@ -3979,7 +4075,7 @@ mod h2_params_runtime_tests {
         let fresh = pool.fresh_client(dial.clone()).await.unwrap();
         drop(first);
         tokio::time::advance(Duration::from_secs(2)).await;
-        let reused = pool.client(dial).await.unwrap();
+        let reused = pool.client(dial.clone()).await.unwrap();
         assert!(reused.was_pooled);
         drop(fresh);
         tokio::time::advance(Duration::from_secs(6)).await;
@@ -3989,6 +4085,47 @@ mod h2_params_runtime_tests {
         tokio::time::advance(Duration::from_secs(6)).await;
         tokio::task::yield_now().await;
         assert!(pool.connection_activity_counts().await.is_empty());
+
+        budget.set_pressure(true);
+        let active = pool.client(dial.clone()).await.unwrap();
+        budget.set_pressure(false);
+        let idle = pool.fresh_client(dial.clone()).await.unwrap();
+        let slots = idle
+            .activity
+            .lifecycle
+            .mobile_idle
+            .as_ref()
+            .unwrap()
+            .slots();
+        let capacity = slots.available_permits();
+        drop(idle);
+        assert_eq!(slots.available_permits(), capacity - 1);
+        // A brief pressure signal before the timer's first poll must trim
+        // an already idle connection, leaving the active checkout alone.
+        budget.set_pressure(true);
+        budget.set_pressure(false);
+        tokio::task::yield_now().await;
+        assert_eq!(pool.connection_activity_counts().await, vec![1]);
+        assert_eq!(slots.available_permits(), capacity);
+        drop(active);
+        for _ in 0..32 {
+            let reused = pool.client(dial.clone()).await.unwrap();
+            assert!(reused.was_pooled);
+            assert_eq!(slots.available_permits(), capacity);
+            drop(reused);
+            assert_eq!(slots.available_permits(), capacity - 1);
+        }
+        budget.set_pressure(true);
+        let reused = pool.client(dial).await.unwrap();
+        assert!(reused.was_pooled);
+        budget.set_pressure(false);
+        drop(reused);
+        tokio::task::yield_now().await;
+        assert_eq!(pool.connection_activity_counts().await, vec![0]);
+        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::task::yield_now().await;
+        assert!(pool.connection_activity_counts().await.is_empty());
+        assert_eq!(slots.available_permits(), capacity);
     }
 
     #[tokio::test]

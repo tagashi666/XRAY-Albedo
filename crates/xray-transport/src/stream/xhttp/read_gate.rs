@@ -679,6 +679,7 @@ impl ReadGate {
             connection,
             id,
             stream,
+            since,
             most,
             ..
         } in stalled
@@ -689,7 +690,13 @@ impl ReadGate {
             left -= most;
             let (left, withheld, handle) = {
                 let mut state = lock(&stream);
+                // A concurrent reader or another connection's check may have
+                // made this snapshot obsolete while we sorted the candidates.
+                if state.was_reset || state.unread == 0 || state.last_progress != since {
+                    continue;
+                }
                 state.was_reset = true;
+                state.end_opening(self);
                 let withheld = state.take_withheld();
                 (
                     std::mem::take(&mut state.unread),
@@ -795,6 +802,15 @@ struct StreamState {
 }
 
 impl StreamState {
+    fn end_opening(&mut self, gate: &ReadGate) {
+        if std::mem::take(&mut self.awaiting) {
+            gate.awaiting.fetch_sub(1, Ordering::Relaxed);
+        }
+        if self.opening != 0 {
+            gate.earned(std::mem::take(&mut self.opening));
+        }
+    }
+
     /// What the peer may send the stream beyond what its reader took.
     fn effective(&self) -> usize {
         self.window - self.withheld
@@ -857,6 +873,7 @@ pub(crate) struct ConnectionStreams {
     // of this frame parser may manage their own window reservations.
     pub(crate) charged: OnceLock<Mutex<Reservation>>,
     gate: Arc<ReadGate>,
+    registering: Mutex<()>,
     streams: Mutex<HashMap<u32, Arc<Mutex<StreamState>>>>,
     /// The stream level and the connection window that goes with it, on a
     /// connection whose streams regulate their own windows.
@@ -984,6 +1001,7 @@ impl ConnectionStreams {
         let connection = Arc::new(Self {
             charged: OnceLock::new(),
             gate: Arc::clone(&gate),
+            registering: Mutex::new(()),
             streams: Mutex::new(HashMap::new()),
             windows,
         });
@@ -1156,6 +1174,13 @@ impl ConnectionStreams {
         }
     }
 
+    /// Hold from h2's synchronous send_request until register. The driver
+    /// can already be on another thread reading the peer's first DATA while
+    /// the caller is still finding the stream ID. Never hold across await.
+    pub(crate) fn registration_guard(&self) -> MutexGuard<'_, ()> {
+        lock(&self.registering)
+    }
+
     /// Counts the DATA of stream `id` from now until the returned reader
     /// goes away. Register a stream before its response can arrive.
     pub(crate) fn register(self: &Arc<Self>, id: u32) -> StreamUnread {
@@ -1210,7 +1235,13 @@ impl ConnectionStreams {
     /// DATA arrived for stream `id`: `bytes` count until its reader takes
     /// them. Nothing counts for a stream without a reader.
     fn received(&self, id: u32, bytes: usize) -> usize {
-        let streams = lock(&self.streams);
+        let mut streams = lock(&self.streams);
+        if !streams.contains_key(&id) {
+            // Avoid serializing normal traffic behind unrelated requests.
+            drop(streams);
+            let _registration = self.registration_guard();
+            streams = lock(&self.streams);
+        }
         let Some(stream) = streams.get(&id) else {
             return 0;
         };
@@ -1259,7 +1290,15 @@ impl std::fmt::Debug for StreamUnread {
 impl StreamUnread {
     /// What ends the stream if its reader stalls and the gate resets it.
     pub(crate) fn on_reset(&self, reset: ResetStream) {
-        lock(&self.state).reset = Some(reset);
+        let mut state = lock(&self.state);
+        if state.was_reset {
+            // The gate can reset a response before its owner polls HEADERS
+            // or while it is installing the body. Deliver the missed reset.
+            drop(state);
+            reset(0);
+        } else {
+            state.reset = Some(reset);
+        }
     }
 
     /// The window the stream opens with: returns what to grant it on top of
@@ -1277,7 +1316,7 @@ impl StreamUnread {
         self.connection.evaluate_at(now);
         let room = self.connection.gate.room(now);
         let mut state = lock(&self.state);
-        if !std::mem::take(&mut state.awaiting) {
+        if state.was_reset || !std::mem::take(&mut state.awaiting) {
             return 0;
         }
         let opening = self.connection.gate.opening_window(room);
@@ -1423,23 +1462,11 @@ impl StreamUnread {
 impl Drop for StreamUnread {
     fn drop(&mut self) {
         lock(&self.connection.streams).remove(&self.id);
-        let (left, withheld, opening) = {
+        let (left, withheld) = {
             let mut state = lock(&self.state);
-            if std::mem::take(&mut state.awaiting) {
-                self.connection
-                    .gate
-                    .awaiting
-                    .fetch_sub(1, Ordering::Relaxed);
-            }
-            (
-                std::mem::take(&mut state.unread),
-                state.take_withheld(),
-                std::mem::take(&mut state.opening),
-            )
+            state.end_opening(&self.connection.gate);
+            (std::mem::take(&mut state.unread), state.take_withheld())
         };
-        if opening > 0 {
-            self.connection.gate.earned(opening);
-        }
         self.connection.release(left);
         // Credit not taken back by its body leaves the connection's sum: h2
         // releases a closed stream's unreleased credit itself.
@@ -1511,6 +1538,17 @@ impl FrameCounter {
         self.payload_left
     }
 
+    /// Only a frame whose payload has actually started needs reserved tail
+    /// room. A peer can send just the header and go quiet indefinitely.
+    pub(crate) fn partial_data(&self) -> bool {
+        self.payload_left > 0 && self.data_of.is_some() && self.payload_left < self.frame_length()
+    }
+
+    fn frame_length(&self) -> usize {
+        let h = &self.header;
+        usize::from(h[0]) << 16 | usize::from(h[1]) << 8 | usize::from(h[2])
+    }
+
     /// Headers and control payloads can still advance under budget pressure.
     pub(crate) fn control_span(&self) -> usize {
         if self.payload_left == 0 {
@@ -1552,7 +1590,7 @@ impl FrameCounter {
             }
             self.have = 0;
             let h = self.header;
-            let length = usize::from(h[0]) << 16 | usize::from(h[1]) << 8 | usize::from(h[2]);
+            let length = self.frame_length();
             let id = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff;
             self.payload_left = length;
             self.pad_left = 0;
@@ -1818,6 +1856,31 @@ mod tests {
             assert_eq!(gate.unread(), 0);
             drop(stream);
         });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reset_while_headers_are_pending_refunds_opening_and_reaches_late_handler() {
+        let gate = ReadGate::new(4 << 20);
+        let connection = ConnectionStreams::with_stream_windows(gate.clone(), 1 << 20, 2 << 20);
+        let opened = connection.register(1);
+        let pending = connection.register(3);
+        assert!(opened.opening_grant() > 0);
+        assert_eq!(gate.awaiting.load(Ordering::Relaxed), 1);
+        connection.received(1, 16);
+        connection.received(3, 32);
+        tokio::time::advance(STALL_AFTER).await;
+        assert_eq!(gate.check(Instant::now(), Check::Frozen), 48);
+        assert_eq!(pending.opening_grant(), 0);
+        assert_eq!(gate.awaiting.load(Ordering::Relaxed), 0);
+        assert_eq!(gate.opening.load(Ordering::Relaxed), 0);
+        let called = Arc::new(AtomicBool::new(false));
+        let flag = called.clone();
+        pending.on_reset(Box::new(move |_| flag.store(true, Ordering::Release)));
+        assert!(called.load(Ordering::Acquire));
+        drop((opened, pending));
+        assert_eq!(gate.awaiting.load(Ordering::Relaxed), 0);
+        assert_eq!(gate.opening.load(Ordering::Relaxed), 0);
+        assert_eq!(gate.unread(), 0);
     }
 
     #[tokio::test(start_paused = true)]

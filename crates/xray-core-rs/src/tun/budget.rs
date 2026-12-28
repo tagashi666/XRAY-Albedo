@@ -97,7 +97,8 @@ impl TunPacketBudget for PacketBudget {
         stats.kcp_rx_budget_bytes = c.by_category[Category::KcpRx as usize] as u64;
         stats.hy2_budget_bytes = c.by_category[Category::Hy2 as usize] as u64;
         stats.hy2_udp_budget_bytes = c.by_category[Category::Hy2Udp as usize] as u64;
-        stats.grpc_budget_bytes = c.by_category[Category::Grpc as usize] as u64;
+        stats.grpc_budget_bytes = (c.by_category[Category::Grpc as usize]
+            + c.by_category[Category::GrpcTx as usize]) as u64;
     }
 }
 
@@ -124,6 +125,13 @@ impl SocketCredit {
         let tx_floor = mtu.clamp(SEND_FLOOR, TCP_BUFFER_SIZE);
         let slot =
             mobile.try_reserve(Category::TunTcp, tcp_initial_rx_buffer_size(mtu) + tx_floor)?;
+        // Unlike a queued read, the advertised receive window cannot shrink.
+        // Even a burst of large-MTU opens must leave room for a payload grant.
+        if mobile.snapshot().by_category[Category::TunTcp as usize]
+            > mobile.limit(Category::TunTcp) - TCP_DOWNLOAD_CHUNK_SIZE
+        {
+            return None;
+        }
         Some(Self {
             mobile: mobile.clone(),
             slot,
@@ -346,6 +354,23 @@ pub(super) fn record_occupancy(
 mod tests {
     use super::*;
     use xray_tun::TunConfig;
+
+    #[test]
+    fn new_sockets_leave_room_for_a_download_even_at_large_mtu() {
+        let mobile = Budget::low_memory();
+        let mtu = 32_000;
+        let cost = tcp_initial_rx_buffer_size(mtu) + mtu;
+        let hold = mobile
+            .try_reserve(Category::TunTcp, mobile.limit(Category::TunTcp) - cost)
+            .unwrap();
+        assert!(SocketCredit::new(&mobile, mtu).is_none());
+        assert_eq!(mobile.snapshot().used, hold.bytes());
+        let grant = mobile
+            .try_reserve(Category::TunTcp, TCP_DOWNLOAD_CHUNK_SIZE)
+            .unwrap();
+        drop((hold, grant));
+        assert_eq!(mobile.snapshot().used, 0);
+    }
 
     #[test]
     fn mobile_burst_slots_require_real_headroom_and_keep_the_normal_limit() {

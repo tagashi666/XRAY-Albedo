@@ -1554,9 +1554,15 @@ async fn run_mobile_phases(config: String) {
     let rest_ms = get("ALBEDO_REST_MS", 0);
     let rush = get("ALBEDO_RUSH", 0);
     let storm = get("ALBEDO_STORM", 0);
-    let count = holds + stalled + uploads + rush + storm;
+    let downloads = get("ALBEDO_DOWNLOAD", 0);
+    let cancel = get("ALBEDO_CANCEL", 0);
+    let count = holds + stalled + uploads + rush + storm + downloads + cancel;
     assert!((1..=512).contains(&count) && (1..=20).contains(&cycles));
     let config = parse_xray_json(&config).unwrap().config;
+    let node_count = config.outbounds.len().max(1);
+    // Keep the same distribution on every cycle, with unique client ports.
+    let stride = count.div_ceil(node_count) * node_count;
+    assert!(stride * cycles <= 25535);
     let (profile, name) = profile_from_env();
     let mut core =
         Core::with_tun_runtime_options(config, TunRuntimeOptions::with_profile(profile)).unwrap();
@@ -1566,32 +1572,53 @@ async fn run_mobile_phases(config: String) {
         unreachable!()
     };
     const UP: usize = 256 * 1024;
+    const DOWN: usize = 512 * 1024;
+    const RUSH: usize = 16 * 1024;
+    const CANCEL_PREFIX: usize = 64 * 1024;
+    const BLOCK: usize = 8192;
     let (reset, _) = tokio::sync::watch::channel(0usize);
     let epoch = reset.clone();
     let acceptor = tokio::spawn(async move {
         while let Ok((mut stream, _)) = server.accept().await {
             let mut cut = epoch.subscribe();
             tokio::spawn(async move {
-                let mut buf = vec![0; 8192];
-                match stream.read_u8().await {
-                    Ok(b'h') => stream.write_all(b"ok").await?,
-                    Ok(b's') => {
-                        buf.fill(0x5a);
-                        for _ in 0..256 {
+                let op = stream.read_u8().await?;
+                match op {
+                    b'h' => stream.write_all(b"ok").await?,
+                    b'd' | b'r' | b's' => {
+                        let amount = match op {
+                            b'd' => DOWN,
+                            b'r' => RUSH,
+                            _ => 2 * 1024 * 1024,
+                        };
+                        let mut buf = vec![0; BLOCK];
+                        for n in 0..amount / BLOCK {
+                            buf.fill(n as u8);
                             stream.write_all(&buf).await?;
                         }
                     }
-                    Ok(b'u') => {
-                        for _ in 0..UP / buf.len() {
+                    b'u' | b'c' => {
+                        let amount = if op == b'c' { CANCEL_PREFIX } else { UP };
+                        let mut buf = vec![0; BLOCK];
+                        for n in 0..amount / BLOCK {
                             stream.read_exact(&mut buf).await?;
-                            if buf.iter().any(|b| *b != 0x37) {
+                            if buf.iter().any(|b| *b != n as u8) {
                                 return Err(std::io::Error::other("corrupt upload"));
                             }
                         }
                         stream.write_all(b"ok").await?;
+                        if op == b'c' {
+                            // Stop consuming an in-flight upload until the
+                            // test aborts its client. Do not retain the fixture
+                            // itself across cycles.
+                            drop(buf);
+                            let _ = cut.changed().await;
+                            return Ok(());
+                        }
                     }
-                    _ => return Ok::<(), std::io::Error>(()),
+                    _ => return Err(std::io::Error::other("unknown workload")),
                 }
+                let mut buf = [0; 1];
                 loop {
                     tokio::select! {
                         _ = cut.changed() => break,
@@ -1606,15 +1633,25 @@ async fn run_mobile_phases(config: String) {
         }
     });
     let mut client = Client::new(count, 8192);
-    let payload = vec![0x37; 8192];
+    let mut payload = vec![0; BLOCK];
     let base = live_bytes();
     for cycle in 0..cycles {
         for (phase, indices, op) in [
             ("hold", 0..holds, b'h'),
             ("stall", holds..holds + stalled, b's'),
-            ("up", holds + stalled..count - storm - rush, b'u'),
-            ("drop-recovery", count - storm - rush..count - rush, b'h'),
-            ("rush", count - rush..count, b'h'),
+            ("down", holds + stalled..holds + stalled + downloads, b'd'),
+            (
+                "up",
+                holds + stalled + downloads..count - storm - rush - cancel,
+                b'u',
+            ),
+            (
+                "drop-recovery",
+                count - storm - rush - cancel..count - rush - cancel,
+                b'r',
+            ),
+            ("rush", count - rush - cancel..count - cancel, b'r'),
+            ("cancel", count - cancel..count, b'c'),
             ("live", 0..if storm == 0 { holds } else { 0 }, b'l'),
         ] {
             if indices.is_empty() {
@@ -1622,6 +1659,17 @@ async fn run_mobile_phases(config: String) {
             }
             let mut sent = vec![0; indices.len()];
             let mut replies = vec![0; indices.len()];
+            let expected = match op {
+                b'd' => DOWN,
+                b'r' => RUSH,
+                b's' => 1024,
+                _ => 2,
+            };
+            let write_len = match op {
+                b'u' => UP,
+                b'c' => CANCEL_PREFIX * 2,
+                _ => 0,
+            };
             let mut peak = live_bytes();
             let deadline = TokioInstant::now() + Duration::from_secs(30);
             if phase == "drop-recovery" {
@@ -1643,7 +1691,7 @@ async fn run_mobile_phases(config: String) {
                     .connect(
                         context,
                         (*target.ip(), target.port()),
-                        40000 + (cycle * count + i) as u16,
+                        40000 + (cycle * stride + i) as u16,
                     )
                     .unwrap();
             }
@@ -1655,22 +1703,42 @@ async fn run_mobile_phases(config: String) {
                     if sent[slot] == 0 && socket.can_send() {
                         sent[slot] = socket.send_slice(&[op]).unwrap();
                     }
-                    if op == b'u' && sent[slot] > 0 && sent[slot] <= UP && socket.can_send() {
-                        let len = payload.len().min(UP + 1 - sent[slot]);
+                    if sent[slot] > 0 && sent[slot] <= write_len && socket.can_send() {
+                        let offset = sent[slot] - 1;
+                        let len = (BLOCK - offset % BLOCK).min(write_len - offset);
+                        payload[..len].fill((offset / BLOCK) as u8);
                         sent[slot] += socket.send_slice(&payload[..len]).unwrap();
                     }
-                    if op == b's' && socket.can_recv() {
-                        // Leave the entire receive window unread.
-                        replies[slot] = 2;
-                    } else if op != b's' && socket.can_recv() && replies[slot] < 2 {
-                        let mut buf = [0; 2];
+                    if op == b's' {
+                        // Require real payload while leaving the window unread.
+                        replies[slot] = socket.recv_queue().min(expected);
+                    } else if socket.can_recv() && replies[slot] < expected {
                         let offset = replies[slot];
-                        let n = socket.recv_slice(&mut buf[..2 - offset]).unwrap();
-                        assert_eq!(&buf[..n], &b"ok"[offset..offset + n]);
+                        let len = BLOCK.min(expected - offset);
+                        let n = socket.recv_slice(&mut payload[..len]).unwrap();
+                        if matches!(op, b'd' | b'r') {
+                            for (pos, byte) in payload[..n].iter().enumerate() {
+                                assert_eq!(
+                                    *byte,
+                                    ((offset + pos) / BLOCK) as u8,
+                                    "flow {i}, byte {pos}"
+                                );
+                            }
+                        } else {
+                            assert_eq!(&payload[..n], &b"ok"[offset..offset + n]);
+                        }
                         replies[slot] += n;
+                        // Each completed burst request leaves immediately.
+                        // A barrier here would deadlock smaller transport
+                        // pools by keeping their last live slots occupied.
+                        if op == b'r' && replies[slot] == expected {
+                            socket.abort();
+                        }
                     }
                 }
-                if replies.iter().all(|n| *n == 2) {
+                if replies.iter().all(|n| *n == expected)
+                    && sent.iter().all(|n| *n == write_len + 1)
+                {
                     break;
                 }
                 assert!(
@@ -1700,13 +1768,35 @@ async fn run_mobile_phases(config: String) {
             }
             let budget = core.mobile_budget_snapshot();
             assert!(budget.peak <= budget.limit);
-            let uploaded = if op == b'u' { UP * uploads } else { 0 };
+            let uploaded = if op == b'u' {
+                UP * uploads
+            } else if op == b'c' {
+                CANCEL_PREFIX * cancel
+            } else {
+                0
+            };
+            let downloaded = if matches!(op, b'd' | b'r') {
+                expected * indices.len()
+            } else {
+                0
+            };
             println!(
-                    "phase={phase} profile={name} cycle={cycle} completed={} upload_bytes={uploaded} heap_peak_delta={} budget_used={} budget_peak={} rss_kib={:?}",
+                    "phase={phase} profile={name} cycle={cycle} completed={} upload_bytes={uploaded} download_bytes={downloaded} heap_peak_delta={} budget_used={} budget_peak={} rss_kib={:?}",
                     indices.len(), peak-base, budget.used, budget.peak, current_rss()
                 );
+            // Only hold and stall stay open between loads. Otherwise a
+            // LowMemory speed trial also measures admission above capacity.
+            if matches!(op, b'u' | b'd' | b'r') {
+                for i in indices.clone() {
+                    client.socket(i).abort();
+                }
+                client.pump(core.tun()).await;
+            }
         }
         for i in 0..count {
+            if i >= holds + stalled && i < count - cancel {
+                continue;
+            }
             if storm != 0 && i < holds {
                 client.socket(i).abort();
                 continue;
@@ -1716,6 +1806,10 @@ async fn run_mobile_phases(config: String) {
                 "unexpected disconnect, flow {i}"
             );
             client.socket(i).abort();
+        }
+        if cancel > 0 {
+            client.pump(core.tun()).await;
+            reset.send_replace((cycle + 1) * 2);
         }
         let until = TokioInstant::now() + Duration::from_millis(quiet_ms as u64);
         let deadline = until + Duration::from_secs(8);

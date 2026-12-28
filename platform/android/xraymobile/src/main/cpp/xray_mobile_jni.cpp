@@ -1666,5 +1666,72 @@ Java_org_xrayrust_mobile_XrayCore_nativeStats(JNIEnv *env, jobject, jlong handle
   return array;
 } XRAY_JNI_CATCH_RETURN(env, nullptr)
 
+// Keep nativeStats' legacy array unchanged for callers built against ABI 1.20.
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeMobileCounters(JNIEnv *env, jobject, jlong handle) try {
+  if (!has_memory_pressure() || !(xray_ffi_capabilities() & XRAY_FFI_CAPABILITY_TUN_STATS)) {
+    jclass exception = env->FindClass("java/lang/UnsupportedOperationException");
+    if (exception != nullptr) env->ThrowNew(exception, "mobile counters require xray ABI 1.21");
+    return nullptr;
+  }
+#if defined(XRAY_FFI_CAPABILITY_MEMORY_PRESSURE)
+  NativeCore *native = core_from_handle(handle);
+  if (native == nullptr || native->core == nullptr) return nullptr;
+  XrayTunStats stats = {};
+  stats.struct_size = sizeof(stats);
+  XrayError *error = nullptr;
+  const XrayStatus status = xray_tun_stats(native->core, &stats, &error);
+  if (!check_status(env, status, error)) return nullptr;
+
+  const jlong values[] = {
+      static_cast<jlong>(stats.tcp_listeners),
+      static_cast<jlong>(stats.tcp_opening),
+      static_cast<jlong>(stats.tcp_established),
+      static_cast<jlong>(stats.tcp_closing),
+      static_cast<jlong>(stats.tcp_waiting),
+      static_cast<jlong>(stats.tcp_flow_limit),
+      static_cast<jlong>(stats.tcp_open_limit),
+      static_cast<jlong>(stats.tcp_rejected_flow_limit),
+      static_cast<jlong>(stats.tcp_rejected_open_limit),
+      static_cast<jlong>(stats.tcp_rejected_memory),
+      static_cast<jlong>(stats.tcp_dial_errors),
+      static_cast<jlong>(stats.tcp_dial_timeouts),
+      static_cast<jlong>(stats.tcp_queue_timeouts),
+      static_cast<jlong>(stats.tcp_handshake_timeouts),
+      static_cast<jlong>(stats.inbound_queued_bytes),
+      static_cast<jlong>(stats.outbound_queued_bytes),
+      static_cast<jlong>(stats.udp_queued_bytes),
+      static_cast<jlong>(stats.mobile_budget_used_bytes),
+      static_cast<jlong>(stats.mobile_budget_peak_bytes),
+      static_cast<jlong>(stats.mobile_budget_limit_bytes),
+      static_cast<jlong>(stats.mobile_budget_pressure),
+      static_cast<jlong>(stats.mobile_budget_denied),
+      static_cast<jlong>(stats.tun_tcp_budget_bytes),
+      static_cast<jlong>(stats.tun_udp_budget_bytes),
+      static_cast<jlong>(stats.tun_packet_budget_bytes),
+      static_cast<jlong>(stats.xhttp_upload_budget_bytes),
+      static_cast<jlong>(stats.h2_budget_bytes),
+      static_cast<jlong>(stats.h3_budget_bytes),
+      static_cast<jlong>(stats.kcp_tx_budget_bytes),
+      static_cast<jlong>(stats.kcp_rx_budget_bytes),
+      static_cast<jlong>(stats.hy2_budget_bytes),
+      static_cast<jlong>(stats.hy2_udp_budget_bytes),
+      static_cast<jlong>(stats.grpc_budget_bytes),
+      static_cast<jlong>(stats.active_tcp_flows),
+      static_cast<jlong>(stats.active_udp_flows),
+      static_cast<jlong>(stats.tcp_pending_total_bytes),
+      static_cast<jlong>(stats.udp_budget_drops),
+  };
+  constexpr jsize count = sizeof(values) / sizeof(values[0]);
+  static_assert(count == 37, "keep MOBILE_COUNTER_NAMES in XrayCore.kt in sync");
+  jlongArray array = env->NewLongArray(count);
+  if (array != nullptr) env->SetLongArrayRegion(array, 0, count, values);
+  return array;
+#else
+  (void)handle;
+  return nullptr;
+#endif
+} XRAY_JNI_CATCH_RETURN(env, nullptr)
+
 #undef XRAY_JNI_CATCH_VOID
 #undef XRAY_JNI_CATCH_RETURN

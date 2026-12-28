@@ -1,2 +1,5 @@
 platform/apple/XrayClient/dat/*.dat binary
 crates/xray-bench/testdata/** text eol=lf
+# Keep literal newlines stable in the config contract and C ABI tests.
+docs/config-contract.json text eol=lf
+crates/xray-ffi/include/xray_ffi.h text eol=lf

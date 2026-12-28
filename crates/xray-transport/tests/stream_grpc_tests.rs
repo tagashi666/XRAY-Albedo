@@ -5083,6 +5083,73 @@ mod stream_grpc_pool_tests {
         joining.abort();
     }
 
+    #[tokio::test]
+    async fn mobile_pressure_applies_to_a_connection_already_waiting_for_idle() {
+        let budget = xray_transport::mobile_budget::Budget::mobile();
+        let peer = GrpcPeer::spawn(AfterFirstCall::KeepServing).await;
+        let dialer = dialer().with_mobile_budget(budget.clone());
+        let transport = TransportLayer::Grpc(GrpcTransport::new(config()));
+        let TransportLayer::Grpc(grpc) = &transport else {
+            unreachable!();
+        };
+        within_deadline(async {
+            let mut first = open_flow(&dialer, &transport, peer.addr).await;
+            round_trip(&mut first, b"before warning").await;
+            end_flow(first).await;
+        })
+        .await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(grpc.holds_a_live_connection().await);
+        budget.set_pressure(true);
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(1), until_the_pool_is_empty(grpc))
+            .await
+            .expect("warning shortens the deadline of an existing idle connection");
+        assert_eq!(budget.snapshot().used, 0);
+    }
+
+    #[tokio::test]
+    async fn mobile_upload_cancelled_before_credit_cannot_pin_or_duplicate_a_hunk() {
+        use xray_transport::mobile_budget::{Budget, Category};
+        for budget in [Budget::mobile(), Budget::low_memory()] {
+            let peer = GrpcPeer::spawn(AfterFirstCall::KeepServing).await;
+            let dialer = dialer().with_mobile_budget(budget.clone());
+            let transport = TransportLayer::Grpc(GrpcTransport::new(config()));
+            within_deadline(async {
+                let mut flow = open_flow(&dialer, &transport, peer.addr).await;
+                round_trip(&mut flow, b"ready").await;
+                let limit = budget.limit(Category::GrpcTx);
+                let mut full = budget.try_reserve(Category::GrpcTx, limit).unwrap();
+                let denied = budget.snapshot().denied;
+                let old = vec![0x33; 128 * 1024];
+                let mut pending = Box::pin(flow.write(&old));
+                poll_fn(|cx| {
+                    assert!(pending.as_mut().poll(cx).is_pending());
+                    if budget.snapshot().denied > denied {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+                drop(pending);
+                full.shrink_to(limit - 512);
+                round_trip(&mut flow, b"replacement").await;
+                assert_eq!(
+                    budget.snapshot().by_category[Category::GrpcTx as usize],
+                    limit - 512
+                );
+                drop(full);
+                let data = vec![0xa7; 128 * 1024];
+                round_trip(&mut flow, &data).await;
+                end_flow(flow).await;
+                assert_eq!(budget.snapshot().by_category[Category::GrpcTx as usize], 0);
+            })
+            .await;
+        }
+    }
+
     /// Xray leaves grpc-go's `ClientConn` idle timeout at its thirty-minute
     /// default. Once the last call closes, the pooled transport is retired at
     /// that deadline and the next flow gets a fresh TCP/h2 connection.
@@ -5910,15 +5977,15 @@ mod stream_grpc_flow_control_tests {
         }
     }
 
-    /// A loopback peer that serves exactly two calls on one connection.
-    async fn spawn_peer() -> SocketAddr {
+    /// A loopback peer serving stalled calls and a live one on one connection.
+    async fn spawn_peer(stalls: usize, payload: usize) -> SocketAddr {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("a loopback listener");
         let addr = listener.local_addr().expect("the listener's address");
         tokio::spawn(async move {
             let (socket, _) = listener.accept().await.expect("the client dials");
-            serve_the_stall_and_the_victim(socket).await;
+            serve_the_stall_and_the_victim(socket, stalls, payload).await;
         });
         addr
     }
@@ -5931,24 +5998,21 @@ mod stream_grpc_flow_control_tests {
     /// when bytes it never reads have arrived. Both handlers run on tasks of
     /// their own because `accept` is the only thing polling this connection,
     /// and both of them park.
-    async fn serve_the_stall_and_the_victim(socket: TcpStream) {
+    async fn serve_the_stall_and_the_victim(socket: TcpStream, stalls: usize, payload: usize) {
         let mut connection = server::handshake(socket).await.expect("server handshake");
-        let (window_is_spent, wait_for_the_window) = oneshot::channel();
-        let mut window_is_spent = Some(window_is_spent);
-        let mut wait_for_the_window = Some(wait_for_the_window);
+        let mut windows = Vec::new();
 
         while let Some(accepted) = connection.accept().await {
             let (_request, respond) = accepted.expect("a well-formed request");
-            match window_is_spent.take() {
-                Some(report) => {
-                    tokio::spawn(fill_the_window(respond, report));
-                }
-                None => {
-                    let wait = wait_for_the_window
-                        .take()
-                        .expect("the test opens two calls on one connection");
-                    tokio::spawn(speak_once_the_window_is_spent(respond, wait));
-                }
+            if windows.len() < stalls {
+                let (report, wait) = oneshot::channel();
+                windows.push(wait);
+                tokio::spawn(fill_the_window(respond, report, payload));
+            } else {
+                tokio::spawn(speak_once_the_window_is_spent(
+                    respond,
+                    std::mem::take(&mut windows),
+                ));
             }
         }
     }
@@ -5956,15 +6020,15 @@ mod stream_grpc_flow_control_tests {
     /// Writes one window's worth on the first call and reports it, then holds
     /// the call open. Nothing on the client ever reads this flow, so nothing
     /// ever hands the window back.
-    async fn fill_the_window(mut respond: SendResponse<Bytes>, report: oneshot::Sender<()>) {
+    async fn fill_the_window(
+        mut respond: SendResponse<Bytes>,
+        report: oneshot::Sender<()>,
+        payload: usize,
+    ) {
         let mut send = respond
             .send_response(grpc_response(), false)
             .expect("respond");
-        send_all(
-            &mut send,
-            Bytes::from(encode_hunk(&vec![0xa5; STALLING_PAYLOAD_LEN])),
-        )
-        .await;
+        send_all(&mut send, Bytes::from(encode_hunk(&vec![0xa5; payload]))).await;
         report.send(()).expect("the second call is still waiting");
         // Held rather than dropped: dropping every handle is what makes h2
         // reset the stream, and a reset would hand the window back.
@@ -5974,9 +6038,11 @@ mod stream_grpc_flow_control_tests {
 
     async fn speak_once_the_window_is_spent(
         mut respond: SendResponse<Bytes>,
-        wait: oneshot::Receiver<()>,
+        windows: Vec<oneshot::Receiver<()>>,
     ) {
-        wait.await.expect("the first call filled the window");
+        for wait in windows {
+            wait.await.expect("a stalled call filled its window");
+        }
         let mut send = respond
             .send_response(grpc_response(), false)
             .expect("respond");
@@ -6009,7 +6075,7 @@ mod stream_grpc_flow_control_tests {
     /// (`grpc@v1.81.0/internal/transport/http2_client.go:1183-1203`).
     #[tokio::test]
     async fn a_flow_that_stops_reading_does_not_starve_the_others_on_its_connection() {
-        let addr = spawn_peer().await;
+        let addr = spawn_peer(1, STALLING_PAYLOAD_LEN).await;
         let dialer = TransportDialer::system().expect("a system dialer");
         let transport = TransportLayer::Grpc(GrpcTransport::new(config()));
 
@@ -6032,7 +6098,7 @@ mod stream_grpc_flow_control_tests {
     #[tokio::test]
     async fn mobile_stalled_reader_allows_a_sibling_on_the_same_pool() {
         let budget = xray_transport::mobile_budget::Budget::low_memory();
-        let addr = spawn_peer().await;
+        let addr = spawn_peer(1, STALLING_PAYLOAD_LEN).await;
         let dialer = TransportDialer::system()
             .unwrap()
             .with_mobile_budget(budget.clone());
@@ -6046,5 +6112,35 @@ mod stream_grpc_flow_control_tests {
             .unwrap();
         assert_eq!(buf, VICTIM_PAYLOAD);
         assert!(budget.snapshot().used > 0);
+    }
+
+    #[tokio::test]
+    async fn mobile_four_stalled_windows_still_leave_the_connection_writable() {
+        use xray_transport::mobile_budget::Budget;
+        for (budget, window) in [
+            (Budget::low_memory(), 128 << 10),
+            (Budget::mobile(), 256 << 10),
+        ] {
+            let addr = spawn_peer(4, window - 9).await;
+            let dialer = TransportDialer::system()
+                .unwrap()
+                .with_mobile_budget(budget.clone());
+            let mut settings = config();
+            settings.initial_windows_size = window as u32;
+            let transport = TransportLayer::Grpc(GrpcTransport::new(settings));
+            tokio::time::timeout(DEADLINE, async {
+                let mut stalled = Vec::new();
+                for _ in 0..4 {
+                    stalled.push(open_flow(&dialer, &transport, addr).await);
+                }
+                let mut victim = open_flow(&dialer, &transport, addr).await;
+                let mut buf = vec![0; VICTIM_PAYLOAD.len()];
+                victim.read_exact(&mut buf).await.unwrap();
+                assert_eq!(buf, VICTIM_PAYLOAD);
+                assert!(budget.snapshot().used >= 4 * window);
+            })
+            .await
+            .unwrap();
+        }
     }
 }

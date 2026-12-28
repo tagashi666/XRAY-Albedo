@@ -275,7 +275,7 @@ pub(super) async fn process(
                     Bytes::new()
                 };
                 let context = context.clone();
-                let task = budget.dns_routes.tasks.spawn(async move {
+                let lookup = async move {
                     let mut shutdown = shutdown;
                     let (mut sniffed, mut rest) = sniff_tun_udp_target(
                         &context,
@@ -333,7 +333,8 @@ pub(super) async fn process(
                         rest,
                         choice,
                     }
-                });
+                };
+                let task = budget.dns_routes.tasks.spawn(budget.mobile.scope(lookup));
                 budget.dns_routes.pending.insert(
                     key,
                     Pending {
@@ -509,20 +510,21 @@ async fn dispatch(
         DnsUdpAction::Pass => unreachable!(),
         DnsUdpAction::Reply(reply) => Some(reply),
         DnsUdpAction::Proxy(_) | DnsUdpAction::Outbound { .. } => {
-            if let Some((dns, global)) = try_acquire_dns_udp_task_permits(
+            let admitted = try_acquire_dns_udp_task_permits(
                 &context.dns_udp_task_permits,
                 &context.udp_task_permits,
-            ) {
-                let packet = packet.detached();
+            )
+            .and_then(|permits| Some((permits, packet.detached(&budget.mobile)?)));
+            if let Some(((dns, global), packet)) = admitted {
                 let context = context.clone();
                 match action {
-                    DnsUdpAction::Proxy(plan) => tasks.spawn(dns_proxy::bridge_udp_query(
-                        plan, packet, context, shutdown, global, dns,
+                    DnsUdpAction::Proxy(plan) => tasks.spawn(budget.mobile.scope(
+                        dns_proxy::bridge_udp_query(plan, packet, context, shutdown, global, dns),
                     )),
                     DnsUdpAction::Outbound { outbound, decision } => {
                         let (target, lease, activity) = query.take().expect("routed DNS query");
                         let activity = activity.expect("asynchronous DNS query");
-                        tasks.spawn(async move {
+                        tasks.spawn(budget.mobile.scope(async move {
                             let mut close = lease.close_receiver();
                             let exchange = dns_proxy::bridge_dns_outbound_udp_query(
                                 outbound, decision, target, lease.traffic(), packet, context,
@@ -533,7 +535,7 @@ async fn dispatch(
                                 () = wait_for_connection_close(&mut close) => activity.complete(None),
                                 () = exchange => activity.complete(Some(TokioInstant::now() + idle)),
                             }
-                        })
+                        }))
                     }
                     _ => unreachable!(),
                 };

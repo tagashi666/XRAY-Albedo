@@ -1,6 +1,6 @@
 //! Bound QUIC credit before authentication. An inactive node holds only
-//! the opening windows. Bulk data on that connection can borrow a larger
-//! pair once, even when many TCP streams share the same QUIC connection.
+//! the opening windows. Each direction of a bulk transfer can expand its
+//! own window once, shared by every TCP stream on the QUIC connection.
 use super::HysteriaError;
 use crate::mobile_budget::{Budget, Category, Reservation};
 use crate::stream::H3QuicConfig;
@@ -35,8 +35,10 @@ pub(crate) fn mobile_send_window() -> u64 {
 pub(super) struct Windows {
     budget: Budget,
     charge: Reservation,
-    users: usize,
     receive: usize,
+    // Older streams can keep MAX_STREAM_DATA after a smaller offer.
+    // Track their combined extra credit until no earlier slot survives.
+    outstanding: usize,
     send: usize,
     max_stream: u64,
     max_conn: u64,
@@ -55,8 +57,10 @@ impl Windows {
         Ok(Some(Self {
             budget,
             charge,
-            users: 0,
-            receive: START,
+            receive: populated
+                .initial_connection_receive_window
+                .min(START as u64) as usize,
+            outstanding: 0,
             send: START,
             max_stream: populated.initial_stream_receive_window,
             max_conn: populated.initial_connection_receive_window,
@@ -90,23 +94,48 @@ impl Windows {
         // consumed 1/8 of the connection window. Leave room for that
         // threshold in addition to *all* stalled streams, or the one
         // live reader could run out of credit before the next update.
-        let wanted = START + streams.saturating_sub(1) * (BULK_THRESHOLD * 5 / 4);
+        if streams == 1 {
+            self.outstanding = 0;
+        }
+        let initial = self.initial_stream();
+        let previous = self.outstanding + streams.saturating_sub(1) * initial;
+        // A caller-specified MAX_DATA ceiling can leave no safe room
+        // for even the first response byte. Refuse that slot promptly.
+        let max = usize::try_from(self.max_conn).unwrap_or(usize::MAX);
+        if streams > 1 && previous >= max - max / 8 {
+            return Err(HysteriaError::SessionLimit);
+        }
+        let wanted = (previous + initial) * 5 / 4;
         if !self.extend_receive(connection, wanted) {
             return Err(HysteriaError::SessionLimit);
         }
-        self.offer(connection, streams);
+        // New streams start from the handshake grant. A past expansion
+        // cannot be divided again when another reader joins later.
+        connection.set_stream_receive_window(VarInt::from_u32(initial as u32));
         Ok(())
     }
 
-    fn offer(&self, connection: &Connection, streams: usize) {
-        let per_stream = ((self.receive * 4 / 5) / streams.max(1)).max(BULK_THRESHOLD);
-        let window = (per_stream as u64).min(self.max_stream);
-        connection.set_stream_receive_window(VarInt::from_u64(window).expect("bounded Hy2 window"));
+    fn initial_stream(&self) -> usize {
+        self.max_stream.min(BULK_THRESHOLD as u64) as usize
     }
 
-    pub(super) fn join(&mut self, connection: &Connection, streams: usize) {
-        self.users += 1;
-        if self.users != 1 || self.budget.under_pressure() {
+    fn bulk_offer(&mut self, streams: usize, extra: usize) -> usize {
+        let initial = self.initial_stream();
+        // Raising Quinn's window applies to *all* open streams, not only
+        // the reader crossing the bulk threshold. Include every slot.
+        // A temporary spike in the stream count can leave MAX_DATA
+        // large. Reuse at most one bulk allowance across such churn.
+        let free = (self.receive * 4 / 5)
+            .min(initial * streams + extra)
+            .saturating_sub(self.outstanding);
+        let per_stream = (free / streams).max(initial);
+        let offer = self.max_stream.min(per_stream as u64) as usize;
+        self.outstanding += (offer - initial) * streams;
+        offer
+    }
+
+    pub(super) fn bulk(&mut self, connection: &Connection, streams: usize, upload: bool) {
+        if self.budget.under_pressure() {
             return;
         }
         let extra = if self.budget.is_low_memory() { 48 } else { 96 } * KIB;
@@ -116,21 +145,19 @@ impl Windows {
             .saturating_sub(self.budget.snapshot().by_category[Category::Hy2 as usize]);
         // Keep room for more ordinary streams even during a large upload.
         let extra = extra.min(free.saturating_sub(512 * KIB) / 2);
-        if extra > 0 && self.charge.try_grow(extra) {
-            self.send += extra;
-            connection.set_send_window(self.send as u64);
+        if upload {
+            // FIN does not discard unacknowledged writes, and shrinking
+            // Quinn's send window does not free them. Keep this grant
+            // through retransmissions and reuse it for later uploads.
+            let wanted = START + extra;
+            if wanted > self.send && self.charge.try_grow(wanted - self.send) {
+                self.send = wanted;
+                connection.set_send_window(wanted as u64);
+            }
+        } else if self.outstanding == 0 {
             self.extend_receive(connection, START + extra);
-        }
-        self.offer(connection, streams);
-    }
-
-    pub(super) fn leave(&mut self, connection: &Connection) {
-        self.users -= 1;
-        if self.users == 0 {
-            self.charge
-                .shrink_to(self.charge.bytes() - (self.send - START));
-            self.send = START;
-            connection.set_send_window(START as u64);
+            let offer = self.bulk_offer(streams, extra);
+            connection.set_stream_receive_window(VarInt::from_u32(offer as u32));
         }
     }
 }
@@ -138,6 +165,23 @@ impl Windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_bulk_allowance_cannot_be_re_advertised_on_every_stream_change() {
+        let budget = Budget::low_memory();
+        budget.sync_scope(|| {
+            let mut windows = Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap();
+            windows.receive = 512 * KIB;
+            let extra = 48 * KIB;
+            assert!(windows.bulk_offer(2, extra) > BULK_THRESHOLD);
+            assert_eq!(windows.outstanding, extra);
+            for streams in 1..=16 {
+                assert_eq!(windows.bulk_offer(streams, extra), BULK_THRESHOLD);
+                assert_eq!(windows.outstanding, extra);
+            }
+        });
+    }
+
     #[test]
     fn mobile_windows_apply_after_population_and_charge_only_dialled_nodes() {
         for budget in [Budget::mobile(), Budget::low_memory()] {
