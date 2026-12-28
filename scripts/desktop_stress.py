@@ -291,6 +291,18 @@ async def run(args):
                         writer.close()
                     emit(phase="capacity", recovered=True, **row)
                     failed |= row["live"] != count
+                if args.idle_seconds:
+                    start = time.monotonic()
+                    checkpoints = [0, 2, 10, 30, 60, 120, 180, 300, 330]
+                    for second in sorted(set(checkpoints + [args.idle_seconds])):
+                        if second > args.idle_seconds:
+                            break
+                        await asyncio.sleep(max(0, start + second - time.monotonic()))
+                        emit(phase="idle", seconds=second, sample=load.sample(pid))
+                    async with asyncio.timeout(args.timeout):
+                        _, writer = await open_flow(ports[0], target, b"after-idle")
+                        writer.close()
+                    emit(phase="recovered", routes=1, sample=load.sample(pid))
                 if failed:
                     raise SystemExit(1)
 
@@ -304,15 +316,17 @@ if __name__ == "__main__":
     parser.add_argument("--modes", nargs="+", choices=["direct", "h3", "grpc", "ws-mux", "h2"],
                         default=["direct"])
     parser.add_argument("--seconds", type=int, default=0)
+    parser.add_argument("--idle-seconds", type=int, default=0,
+                        help="observe idle descriptors after the final capacity probe")
     parser.add_argument("--timeout", type=int, default=10)
     parser.add_argument("--loss", type=int, choices=range(31), default=0)
     args = parser.parse_args()
-    if min(args.connections) < 1 or args.timeout < 1 or args.seconds < 0:
+    if min(args.connections) < 1 or args.timeout < 1 or min(args.seconds, args.idle_seconds) < 0:
         parser.error("invalid count or timeout")
     if len(set(args.modes)) != len(args.modes) or (not args.seconds and len(args.modes) != 1):
         parser.error("use distinct modes and only one for capacity")
-    if args.loss and args.seconds:
-        parser.error("use --loss with capacity only")
+    if (args.loss or args.idle_seconds) and args.seconds:
+        parser.error("use --loss and --idle-seconds with capacity only")
     for attribute in ("engine", "server"):
         setattr(args, attribute, getattr(args, attribute).resolve(strict=True))
     if args.loss:

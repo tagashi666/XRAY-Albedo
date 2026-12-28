@@ -2410,6 +2410,32 @@ async fn xhttp_h3_xmux_fans_out_concurrent_logical_streams() {
 }
 
 #[tokio::test]
+async fn desktop_h3_releases_an_idle_endpoint_without_another_checkout() {
+    let (client, server) = pair().await;
+    let handler = tokio::spawn({
+        let server = server.clone();
+        async move { serve_clean_exchange(&server).await }
+    });
+    let transport = xhttp_h3_transport(XhttpModeSelection::StreamOne, unlimited_xmux(), 4)
+        .with_h3_idle_timeout(Duration::from_millis(100))
+        .unwrap();
+    let mut stream = transport
+        .open_stream_with_h3_dial(h3_dial(client, Arc::new(AtomicUsize::new(0))))
+        .await
+        .unwrap();
+    // Hold the active lease past its idle deadline.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stream.shutdown().await.unwrap();
+    stream.read_to_end(&mut Vec::new()).await.unwrap();
+    handler.await.unwrap();
+    drop(stream);
+    timeout(DEADLINE, server.inner.endpoint.wait_idle())
+        .await
+        .expect("desktop H3 endpoint remained open with no requests");
+    drop(transport);
+}
+
+#[tokio::test]
 async fn xhttp_h3_idle_connection_is_retired_before_the_next_checkout() {
     let (client, server) = pair().await;
     let dials = Arc::new(AtomicUsize::new(0));

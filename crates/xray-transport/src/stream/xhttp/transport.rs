@@ -2745,7 +2745,14 @@ impl H2Checkout {
 // across all outbounds may wait for reuse. Never expire an active stream.
 struct H2IdleSlots(Arc<Semaphore>);
 
-enum MobilePool {
+// A desktop H3 checkout owns a QUIC endpoint and a UDP socket. A burst
+// must not leave the entire peak open until the next request. This limit
+// is shared by the core and applies only after the last active lease ends.
+const DESKTOP_H3_IDLE_LIMIT: usize = 32;
+struct DesktopH3IdleSlots(Arc<Semaphore>);
+
+enum IdlePool {
+    DesktopH3(std::sync::Weak<AsyncMutex<H3PoolState>>),
     H2(std::sync::Weak<AsyncMutex<H2PoolState>>),
     H3 {
         state: std::sync::Weak<AsyncMutex<H3PoolState>>,
@@ -2762,18 +2769,18 @@ struct IdleTimer {
     generation: Arc<()>,
 }
 
-struct MobileIdle {
-    pool: MobilePool,
+struct PoolIdle {
+    pool: IdlePool,
     runtime: tokio::runtime::Handle,
     budget: Budget,
     timeout: Duration,
     timer: StdMutex<Option<IdleTimer>>,
 }
 
-impl MobileIdle {
+impl PoolIdle {
     fn slots(&self) -> Arc<Semaphore> {
         match self.pool {
-            MobilePool::H2(_) => self
+            IdlePool::H2(_) => self
                 .budget
                 .shared(|| {
                     Arc::new(H2IdleSlots(Arc::new(Semaphore::new(
@@ -2782,7 +2789,16 @@ impl MobileIdle {
                 })
                 .0
                 .clone(),
-            MobilePool::H3 { .. } => H3Slots::for_core(&self.budget).idle.clone(),
+            IdlePool::H3 { .. } => H3Slots::for_core(&self.budget).idle.clone(),
+            IdlePool::DesktopH3(_) => self
+                .budget
+                .shared(|| {
+                    Arc::new(DesktopH3IdleSlots(Arc::new(Semaphore::new(
+                        DESKTOP_H3_IDLE_LIMIT,
+                    ))))
+                })
+                .0
+                .clone(),
         }
     }
 
@@ -2800,7 +2816,7 @@ impl MobileIdle {
         let expected = generation.clone();
         let task = self.runtime.spawn(async move {
             if first_checkout_pending {
-                // A shared H2 dial may finish after every waiter cancelled.
+                // A shared dial may finish after every waiter cancelled.
                 // Let the first checkout win even under memory pressure.
                 tokio::time::sleep_until(deadline).await;
             } else if reusable {
@@ -2810,7 +2826,7 @@ impl MobileIdle {
                 }
             }
             let Some(owner) = owner.upgrade() else { return };
-            let Some(idle) = &owner.mobile_idle else {
+            let Some(idle) = &owner.pool_idle else {
                 return;
             };
             // Check the generation under the pool lock. An old timer may
@@ -2823,7 +2839,7 @@ impl MobileIdle {
                         .is_some_and(|timer| Arc::ptr_eq(&timer.generation, &expected))
             };
             match &idle.pool {
-                MobilePool::H2(state) => {
+                IdlePool::H2(state) => {
                     let Some(pool) = state.upgrade() else { return };
                     let mut state = pool.lock().await;
                     if still_idle() {
@@ -2832,7 +2848,7 @@ impl MobileIdle {
                             .retain(|entry| !Arc::ptr_eq(&owner, &entry.lifecycle));
                     }
                 }
-                MobilePool::H3 { state, .. } => {
+                IdlePool::H3 { state, .. } | IdlePool::DesktopH3(state) => {
                     let Some(pool) = state.upgrade() else { return };
                     let mut state = pool.lock().await;
                     if still_idle() {
@@ -2852,7 +2868,7 @@ impl MobileIdle {
 }
 
 struct ConnectionLifecycle {
-    mobile_idle: Option<Box<MobileIdle>>,
+    pool_idle: Option<Box<PoolIdle>>,
     active: AtomicUsize,
     retired: AtomicBool,
     last_idle: StdMutex<Instant>,
@@ -2864,7 +2880,7 @@ impl ConnectionLifecycle {
     fn new(clock: XhttpClock, activity_notify: Arc<tokio::sync::Notify>) -> Self {
         let now = clock();
         Self {
-            mobile_idle: None,
+            pool_idle: None,
             active: AtomicUsize::new(0),
             retired: AtomicBool::new(false),
             last_idle: StdMutex::new(now),
@@ -2882,8 +2898,8 @@ impl ConnectionLifecycle {
     ) -> Arc<Self> {
         let mut lifecycle = Self::new(clock, activity);
         if budget.is_mobile() {
-            lifecycle.mobile_idle = Some(Box::new(MobileIdle {
-                pool: MobilePool::H2(Arc::downgrade(state)),
+            lifecycle.pool_idle = Some(Box::new(PoolIdle {
+                pool: IdlePool::H2(Arc::downgrade(state)),
                 runtime: tokio::runtime::Handle::current(),
                 budget: budget.clone(),
                 timeout: max_idle.min(Duration::from_secs(if budget.is_low_memory() {
@@ -2899,7 +2915,7 @@ impl ConnectionLifecycle {
 
     fn checkout(self: &Arc<Self>) -> ConnectionActivityLease {
         self.active.fetch_add(1, Ordering::AcqRel);
-        if let Some(idle) = &self.mobile_idle {
+        if let Some(idle) = &self.pool_idle {
             lock_unpoisoned(&idle.timer).take();
         }
         ConnectionActivityLease {
@@ -2936,7 +2952,7 @@ impl Drop for ConnectionActivityLease {
     fn drop(&mut self) {
         if self.lifecycle.active.fetch_sub(1, Ordering::AcqRel) == 1 {
             *lock_unpoisoned(&self.lifecycle.last_idle) = (self.lifecycle.clock)();
-            if let Some(idle) = &self.lifecycle.mobile_idle {
+            if let Some(idle) = &self.lifecycle.pool_idle {
                 idle.arm(&self.lifecycle, false);
             }
         }
@@ -3119,7 +3135,7 @@ impl H2Pool {
                 Ok(client) => {
                     let lifecycle =
                         ConnectionLifecycle::h2(clock, activity_notify, &state, &budget, max_idle);
-                    if let Some(idle) = &lifecycle.mobile_idle {
+                    if let Some(idle) = &lifecycle.pool_idle {
                         idle.arm(&lifecycle, true);
                     }
                     pool_state.connections.push(H2PoolConnection {
@@ -3307,9 +3323,9 @@ impl H3Pool {
                     !entry.lifecycle.is_active()
                         && entry
                             .lifecycle
-                            .mobile_idle
+                            .pool_idle
                             .as_ref()
-                            .is_some_and(|idle| matches!(idle.pool, MobilePool::H3 { leg: existing, .. } if existing == leg))
+                            .is_some_and(|idle| matches!(idle.pool, IdlePool::H3 { leg: existing, .. } if existing == leg))
                 }) {
                     return Ok(H3Checkout {
                         client: entry.client.clone(),
@@ -3329,9 +3345,9 @@ impl H3Pool {
         let client = self.budget.scope(async { dial().await }).await?;
         drop(handshake);
         let mut lifecycle = ConnectionLifecycle::new(self.clock.clone(), self.activity.clone());
-        lifecycle.mobile_idle = Some(Box::new(MobileIdle {
+        lifecycle.pool_idle = Some(Box::new(PoolIdle {
             runtime: tokio::runtime::Handle::current(),
-            pool: MobilePool::H3 {
+            pool: IdlePool::H3 {
                 state: Arc::downgrade(&self.state),
                 _slot: slot,
                 leg,
@@ -3397,6 +3413,7 @@ impl H3Pool {
     fn spawn_dial(&self, dial: XhttpH3Dial, attempt: Arc<H3DialAttempt>) {
         let state = Arc::clone(&self.state);
         let clock = Arc::clone(&self.clock);
+        let timeout = self.idle_timeout;
         let budget = self.budget.clone();
         tokio::spawn(async move {
             let result = budget
@@ -3414,12 +3431,23 @@ impl H3Pool {
             pool_state.dialing = None;
             match result {
                 Ok(client) => {
+                    let mut lifecycle = ConnectionLifecycle::new(clock, Arc::new(Notify::new()));
+                    lifecycle.pool_idle = Some(Box::new(PoolIdle {
+                        pool: IdlePool::DesktopH3(Arc::downgrade(&state)),
+                        runtime: tokio::runtime::Handle::current(),
+                        budget,
+                        timeout,
+                        timer: StdMutex::new(None),
+                    }));
+                    let lifecycle = Arc::new(lifecycle);
+                    // The dial outlives its initiating caller. Expire an
+                    // unused fresh connection even if all waiters cancel.
+                    if let Some(idle) = &lifecycle.pool_idle {
+                        idle.arm(&lifecycle, true);
+                    }
                     pool_state.connections.push(H3PoolConnection {
                         client,
-                        lifecycle: Arc::new(ConnectionLifecycle::new(
-                            clock,
-                            Arc::new(tokio::sync::Notify::new()),
-                        )),
+                        lifecycle,
                         fresh: true,
                     });
                     attempt.complete(H3DialOutcome::Ready);
@@ -4090,13 +4118,7 @@ mod h2_params_runtime_tests {
         let active = pool.client(dial.clone()).await.unwrap();
         budget.set_pressure(false);
         let idle = pool.fresh_client(dial.clone()).await.unwrap();
-        let slots = idle
-            .activity
-            .lifecycle
-            .mobile_idle
-            .as_ref()
-            .unwrap()
-            .slots();
+        let slots = idle.activity.lifecycle.pool_idle.as_ref().unwrap().slots();
         let capacity = slots.available_permits();
         drop(idle);
         assert_eq!(slots.available_permits(), capacity - 1);

@@ -73,6 +73,8 @@ for engine in "$RSXR" "$GOXR"; do
 done
 python3 scripts/desktop_stress.py --server "$GOXR" --engine "$RSXR" \
   --output soak.jsonl --modes direct h3 grpc ws-mux --seconds 7200
+python3 scripts/desktop_stress.py --server "$GOXR" --engine "$RSXR" \
+  --output idle-h3.jsonl --modes h3 --connections 200 200 200 --idle-seconds 420
 ```
 
 Используйте Python 3.11+, OpenSSL и Linux с procfs. Тест ёмкости поднимает
@@ -83,3 +85,9 @@ python3 scripts/desktop_stress.py --server "$GOXR" --engine "$RSXR" \
 распространяются на все локальные пакеты внутри стенда, включая SOCKS.
 Тайм-аут в таких условиях учитывается как пропущенная попытка. После снятия
 потерь обязателен новый успешный обмен.
+
+В настольном профиле пул XHTTP/3 сохраняет до 32 свободных соединений
+на ядро. Остальные закрываются после освобождения последнего активного
+запроса. Для оставшихся действует прежний тайм-аут 300 секунд. Таймер
+срабатывает и при полном отсутствии новых запросов. Лимит относится
+только к простаивающим соединениям.
