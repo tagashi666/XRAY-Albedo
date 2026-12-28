@@ -50,7 +50,7 @@ async fn check(
         }
         XrayInboundSecurity::Reality => {
             stream["security"] = "reality".into();
-            stream["realitySettings"] = json!({"serverName":REALITY_SERVER_NAME,"fingerprint":"chrome",
+            stream["realitySettings"] = json!({"serverName":reality_server_name(),"fingerprint":"chrome",
                 "publicKey":REALITY_PUBLIC_KEY_BASE64,"shortId":REALITY_SHORT_ID_HEX});
         }
         XrayInboundSecurity::None => {}

@@ -31,9 +31,15 @@ const TEST_UUID: &str = "00010203-0405-0607-0809-0a0b0c0d0e0f";
 const TLS_SERVER_NAME: &str = "vless.test";
 const XRAY_CORE_EXPECTED_REVISION_ENV: &str = "XRAY_CORE_EXPECTED_REVISION";
 const PINNED_XRAY_CORE_REVISION: &str = "cb0b20ee851d7fd68a903756b0c6ae3cd6486349";
-// This external-origin legacy suite needs X25519MLKEM support. The hermetic
-// ML-DSA/Vision matrix uses its own local cover origin instead.
-const REALITY_SERVER_NAME: &str = "www.google.com";
+// The pinned suite supplies a loopback TLS origin. Standalone runs
+// without the oracle retain the existing external-origin profile.
+fn reality_server_name() -> &'static str {
+    if env::var_os("XRAY_VLESS_ENCRYPTION_ORACLE").is_some() {
+        "encryption-oracle.test"
+    } else {
+        "www.google.com"
+    }
+}
 const INNER_TLS_SERVER_NAME: &str = "inner.test";
 const REALITY_PRIVATE_KEY: &str = "aGSYystUbf59_9_6LKRxD27rmSW_-2_nyd9YG_Gwbks";
 const REALITY_PUBLIC_KEY_BASE64: &str = "E59WjnvZcQMu7tR7_BgyhycuEdBS-CtKxfImRCdAvFM";
@@ -1290,6 +1296,7 @@ struct TempDir {
 struct XrayServer {
     child: Child,
     _temp_dir: TempDir,
+    _origin: Option<vless_encryption::Origin>,
     addr: SocketAddr,
     stdout_path: PathBuf,
     stderr_path: PathBuf,
@@ -1605,6 +1612,7 @@ fn write_xray_vless_config(
     server_config: &XrayVlessServerConfig,
     tls_identity: Option<&GeneratedTlsIdentity>,
 ) {
+    let reality_name = reality_server_name();
     let client = match server_config.flow {
         Some(flow) => format!(r#"{{ "id": "{TEST_UUID}", "flow": "{flow}" }}"#),
         None => format!(r#"{{ "id": "{TEST_UUID}" }}"#),
@@ -1695,8 +1703,8 @@ fn write_xray_vless_config(
             r#""security": "reality",
         "realitySettings": {{
           "show": true,
-          "dest": "{REALITY_SERVER_NAME}:443",
-          "serverNames": ["{REALITY_SERVER_NAME}"],
+          "dest": "{reality_name}:443",
+          "serverNames": ["{reality_name}"],
           "privateKey": "{REALITY_PRIVATE_KEY}",
           "shortIds": ["{REALITY_SHORT_ID_HEX}"],
           "type": "tcp"
@@ -1749,6 +1757,7 @@ fn write_xray_vless_client_config(
     server_addr: SocketAddr,
     fingerprint: &str,
 ) {
+    let reality_name = reality_server_name();
     let config = format!(
         r#"{{
   "log": {{ "loglevel": "warning" }},
@@ -1775,7 +1784,7 @@ fn write_xray_vless_client_config(
         "network": "tcp",
         "security": "reality",
         "realitySettings": {{
-          "serverName": "{REALITY_SERVER_NAME}",
+          "serverName": "{reality_name}",
           "fingerprint": "{fingerprint}",
           "publicKey": "{REALITY_PUBLIC_KEY_BASE64}",
           "shortId": "{REALITY_SHORT_ID_HEX}",
@@ -1842,6 +1851,18 @@ async fn start_xray_vless_server_listening(
     let mut json: serde_json::Value =
         serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     customize(&mut json);
+    // Keep an explicitly configured origin (e.g. the encryption matrix).
+    let origin = if json["inbounds"][0]["streamSettings"]["realitySettings"]["dest"]
+        == "encryption-oracle.test:443"
+    {
+        let oracle = env::var_os("XRAY_VLESS_ENCRYPTION_ORACLE").expect("local origin helper");
+        let (origin, address) = vless_encryption::Origin::start(&oracle);
+        json["inbounds"][0]["streamSettings"]["realitySettings"]["dest"] =
+            address["address"].clone();
+        Some(origin)
+    } else {
+        None
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1894,6 +1915,7 @@ async fn start_xray_vless_server_listening(
 
     XrayServer {
         child,
+        _origin: origin,
         _temp_dir: temp_dir,
         addr,
         stdout_path,
@@ -1950,6 +1972,7 @@ async fn start_xray_vless_client(
 
     XrayServer {
         child,
+        _origin: None,
         _temp_dir: temp_dir,
         addr,
         stdout_path,
@@ -2087,6 +2110,7 @@ async fn xray_readiness_requires_its_own_startup_record_even_when_port_is_occupi
     let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let mut server = XrayServer {
         child,
+        _origin: None,
         _temp_dir: temp_dir,
         addr: tcp.local_addr().unwrap(),
         stdout_path,
@@ -2438,7 +2462,7 @@ fn rust_reality_vision_core_config(xray_addr: SocketAddr, fingerprint: &str) -> 
 /// Vision cannot ride gRPC.
 fn reality_security(fingerprint: &str) -> StreamSecurity {
     StreamSecurity::Reality(RealitySettings {
-        server_name: REALITY_SERVER_NAME.to_owned(),
+        server_name: reality_server_name().to_owned(),
         fingerprint: fingerprint.to_owned(),
         public_key: REALITY_PUBLIC_KEY,
         short_id: RealityShortId::try_from_slice(&REALITY_SHORT_ID)
@@ -4194,7 +4218,7 @@ async fn run_fragmented_xray_interop(reality: bool, legacy: bool, vision: bool) 
     }
     let (relay, observation) = fragment_observer(xray.addr).await;
     let mut stream = if reality {
-        json!({"security":"reality","realitySettings":{"serverName":REALITY_SERVER_NAME,"fingerprint":"chrome","publicKey":REALITY_PUBLIC_KEY_BASE64,"shortId":REALITY_SHORT_ID_HEX}})
+        json!({"security":"reality","realitySettings":{"serverName":reality_server_name(),"fingerprint":"chrome","publicKey":REALITY_PUBLIC_KEY_BASE64,"shortId":REALITY_SHORT_ID_HEX}})
     } else {
         json!({"security":"tls","tlsSettings":{"serverName":TLS_SERVER_NAME}})
     };

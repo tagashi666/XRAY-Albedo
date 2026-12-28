@@ -3,7 +3,28 @@ use std::io::{BufRead, BufReader};
 use xray_core_rs::{open_vless_tcp_stream_with_resolver_and_dialer, OutboundRouter, TcpOutbound};
 use xray_routing::{Network, Target, TargetAddr};
 
-struct Origin(Child);
+pub(super) struct Origin(Child);
+impl Origin {
+    pub(super) fn start(oracle: &std::ffi::OsStr) -> (Self, serde_json::Value) {
+        let mut origin = Origin(
+            Command::new(oracle)
+                .arg("origin")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut line = String::new();
+        BufReader::new(origin.0.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let address: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let socket: SocketAddr = address["address"].as_str().unwrap().parse().unwrap();
+        assert!(socket.ip().is_loopback() && socket.port() != 0);
+        (origin, address)
+    }
+}
+
 impl Drop for Origin {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -23,19 +44,7 @@ async fn full_xray_encrypted_raw_tls_reality() {
         PINNED_XRAY_CORE_REVISION
     );
     let oracle = env::var_os("XRAY_VLESS_ENCRYPTION_ORACLE").expect("guarded oracle binary");
-    let mut origin = Origin(
-        Command::new(&oracle)
-            .arg("origin")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let mut line = String::new();
-    BufReader::new(origin.0.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    let address: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let (_origin, address) = Origin::start(&oracle);
     for security in [
         XrayInboundSecurity::None,
         XrayInboundSecurity::Tls,
@@ -274,19 +283,7 @@ impl FullMatrix {
             PINNED_XRAY_CORE_REVISION
         );
         let oracle = env::var_os("XRAY_VLESS_ENCRYPTION_ORACLE").expect("guarded oracle binary");
-        let mut origin = Origin(
-            Command::new(&oracle)
-                .arg("origin")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
-        let mut line = String::new();
-        BufReader::new(origin.0.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let address: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let (origin, address) = Origin::start(&oracle);
         Self {
             checkout,
             oracle,

@@ -131,6 +131,7 @@ pub(super) async fn start_server(
     }
     XrayServer {
         child,
+        _origin: None,
         _temp_dir: temp_dir,
         addr,
         stdout_path,

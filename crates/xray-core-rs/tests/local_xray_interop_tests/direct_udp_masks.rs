@@ -93,6 +93,7 @@ async fn xray(config: Value, port: u16) -> XrayServer {
     wait_for_udp_listener(&mut child, addr, &stdout_path, &stderr_path).await;
     XrayServer {
         child,
+        _origin: None,
         _temp_dir: temp_dir,
         addr,
         stdout_path,
