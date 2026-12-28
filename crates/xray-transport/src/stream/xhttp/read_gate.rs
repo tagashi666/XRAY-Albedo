@@ -100,6 +100,8 @@ use futures_util::task::AtomicWaker;
 use tokio::sync::Notify;
 use tokio::time::{Duration, Instant};
 
+use crate::mobile_budget::Reservation;
+
 /// What the connections of a constrained host may hold unread together.
 pub(crate) const CONSTRAINED_UNREAD_LIMIT: usize = 8 * 1024 * 1024;
 
@@ -555,7 +557,15 @@ impl ReadGate {
             tokio::pin!(closed);
             closed.as_mut().enable();
             if !self.is_closed() {
+                // A Core can be stopped and restarted on one host runtime.
+                // Its last connection wakes this watch for teardown.
+                if self.connections().is_empty() {
+                    return;
+                }
                 closed.await;
+                if !self.is_closed() {
+                    continue;
+                }
             }
             let closure = self.closures.load(Ordering::SeqCst);
             let closed_at = Instant::now();
@@ -843,6 +853,9 @@ impl StreamState {
 
 /// The streams of one connection whose DATA counts against its gate.
 pub(crate) struct ConnectionStreams {
+    // XHTTP mobile charges DATA before polling the socket. Other users
+    // of this frame parser may manage their own window reservations.
+    pub(crate) charged: OnceLock<Mutex<Reservation>>,
     gate: Arc<ReadGate>,
     streams: Mutex<HashMap<u32, Arc<Mutex<StreamState>>>>,
     /// The stream level and the connection window that goes with it, on a
@@ -861,6 +874,13 @@ impl Drop for ConnectionStreams {
         if let Some(windows) = &mut self.windows {
             self.gate.parked_changed(*windows.stopped.get_mut(), 0);
             self.gate.behind_changed(*windows.behind.get_mut(), 0);
+        }
+        if self.gate.watching.load(Ordering::SeqCst)
+            && lock(&self.gate.connections)
+                .iter()
+                .all(|member| member.strong_count() == 0)
+        {
+            self.gate.on_close.notify_waiters();
         }
     }
 }
@@ -962,6 +982,7 @@ impl ConnectionStreams {
 
     fn build(gate: Arc<ReadGate>, windows: Option<StreamWindows>) -> Arc<Self> {
         let connection = Arc::new(Self {
+            charged: OnceLock::new(),
             gate: Arc::clone(&gate),
             streams: Mutex::new(HashMap::new()),
             windows,
@@ -1028,7 +1049,16 @@ impl ConnectionStreams {
         }
     }
 
+    pub(crate) fn refund_read(&self, bytes: usize) {
+        if let Some(charge) = self.charged.get() {
+            let mut held = lock(charge);
+            let remaining = held.bytes().checked_sub(bytes).expect("reserved DATA");
+            held.shrink_to(remaining);
+        }
+    }
+
     fn release(&self, bytes: usize) {
+        self.refund_read(bytes);
         self.gate.release(bytes);
         if let Some(windows) = &self.windows {
             windows.unread.fetch_sub(bytes, Ordering::Relaxed);
@@ -1179,22 +1209,25 @@ impl ConnectionStreams {
 
     /// DATA arrived for stream `id`: `bytes` count until its reader takes
     /// them. Nothing counts for a stream without a reader.
-    fn received(&self, id: u32, bytes: usize) {
-        let Some(stream) = lock(&self.streams).get(&id).cloned() else {
-            return;
+    fn received(&self, id: u32, bytes: usize) -> usize {
+        let streams = lock(&self.streams);
+        let Some(stream) = streams.get(&id) else {
+            return 0;
         };
         {
-            let mut state = lock(&stream);
+            let mut state = lock(stream);
             if state.was_reset {
-                return;
+                return 0;
             }
             state.unread += bytes;
+            self.add(bytes);
         }
-        self.add(bytes);
+        drop(streams);
         if self.gate.is_closed() {
             self.gate.ensure_watch();
         }
         self.evaluate();
+        bytes
     }
 }
 
@@ -1478,8 +1511,20 @@ impl FrameCounter {
         self.payload_left
     }
 
-    /// Bytes the connection just read.
-    pub(crate) fn observe(&mut self, connection: &ConnectionStreams, mut bytes: &[u8]) {
+    /// Headers and control payloads can still advance under budget pressure.
+    pub(crate) fn control_span(&self) -> usize {
+        if self.payload_left == 0 {
+            FRAME_HEADER_LEN - self.have
+        } else if self.data_of.is_none() {
+            self.payload_left
+        } else {
+            0
+        }
+    }
+
+    /// Bytes the connection just read. Returns only registered DATA.
+    pub(crate) fn observe(&mut self, connection: &ConnectionStreams, mut bytes: &[u8]) -> usize {
+        let mut charged = 0;
         while !bytes.is_empty() {
             if self.payload_left > 0 {
                 if self.pad_next {
@@ -1492,7 +1537,7 @@ impl FrameCounter {
                 let take = self.payload_left.min(bytes.len());
                 if let Some(id) = self.data_of {
                     let data = take.min(self.payload_left.saturating_sub(self.pad_left));
-                    connection.received(id, data);
+                    charged += connection.received(id, data);
                 }
                 self.payload_left -= take;
                 bytes = &bytes[take..];
@@ -1515,6 +1560,7 @@ impl FrameCounter {
             self.data_of = data.then_some(id);
             self.pad_next = data && h[4] & PADDED != 0;
         }
+        charged
     }
 }
 
@@ -1772,6 +1818,22 @@ mod tests {
             assert_eq!(gate.unread(), 0);
             drop(stream);
         });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mobile_stall_watch_leaves_after_the_last_socket() {
+        let gate = ReadGate::new(64 * 1024);
+        let connection = ConnectionStreams::new(gate.clone());
+        let stream = connection.register(1);
+        connection.received(1, 64 * 1024);
+        tokio::task::yield_now().await;
+        drop(stream);
+        tokio::time::advance(STALL_AFTER).await;
+        tokio::task::yield_now().await;
+        assert!(gate.watching.load(Ordering::SeqCst));
+        drop(connection);
+        tokio::task::yield_now().await;
+        assert!(!gate.watching.load(Ordering::SeqCst));
     }
 
     /// The runtime that hosts the watch stops while a connection of another

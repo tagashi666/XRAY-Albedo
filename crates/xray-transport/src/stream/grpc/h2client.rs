@@ -16,7 +16,7 @@
 
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
 use h2::client::{self, SendRequest};
@@ -29,8 +29,10 @@ use tokio::time::Duration;
 use super::config::{resolve_keepalive, GrpcConfig};
 use super::framing::HunkMode;
 use super::keepalive::{OpenCalls, Pings, WatchedIo};
+use super::mobile::Mobile;
 use super::path::grpc_request_path;
 use super::stream::GrpcStream;
+use crate::mobile_budget::Budget;
 use crate::stream::h2_bdp::{
     connection_window_for, grpc_bdp_limit, BdpEstimator, BdpPings, BdpSampler,
 };
@@ -137,6 +139,8 @@ const CONNECTION_WINDOW_SIZE: u32 = 16 * 1024 * 1024;
 /// instead lets the reset, and the connection's own `GOAWAY`, reach the peer.
 #[derive(Debug)]
 pub(crate) struct H2ConnectionDriver {
+    pub(super) budget: Budget,
+    pub(super) mobile: Option<Mobile>,
     task: JoinHandle<Result<(), h2::Error>>,
 }
 
@@ -178,7 +182,7 @@ impl H2Connection {
 
     pub(crate) fn idle_watch(&self) -> H2ConnectionIdleWatch {
         H2ConnectionIdleWatch {
-            driver: Arc::clone(&self.driver),
+            driver: Arc::downgrade(&self.driver),
             calls: Arc::clone(&self.calls),
         }
     }
@@ -189,7 +193,8 @@ impl H2Connection {
 /// alive merely because its old timer still exists.
 #[derive(Debug)]
 pub(crate) struct H2ConnectionIdleWatch {
-    driver: Arc<H2ConnectionDriver>,
+    // Retiring a pool must not pin its last mobile grant until the timer fires.
+    driver: Weak<H2ConnectionDriver>,
     calls: Arc<OpenCalls>,
 }
 
@@ -202,8 +207,26 @@ impl H2ConnectionIdleWatch {
         self.calls.has_been_idle_for(duration)
     }
 
+    pub(super) fn idle_timeout(&self, default: Duration) -> Duration {
+        let Some(driver) = self.driver.upgrade() else {
+            return default;
+        };
+        let budget = &driver.budget;
+        if !budget.is_mobile() {
+            return default;
+        }
+        let secs = if budget.under_pressure() {
+            2
+        } else if budget.is_low_memory() {
+            10
+        } else {
+            20
+        };
+        default.min(Duration::from_secs(secs))
+    }
+
     pub(crate) fn watches(&self, connection: &H2Connection) -> bool {
-        Arc::ptr_eq(&self.driver, &connection.driver)
+        self.driver.ptr_eq(&Arc::downgrade(&connection.driver))
     }
 }
 
@@ -258,15 +281,31 @@ pub(crate) async fn h2_handshake(
     // life (`penetrating_tls.rs`, `TlsRecordReadLimiter`).
     io.release_record_alignment();
 
+    let budget = Budget::current();
+    let mobile = Mobile::acquire(&budget)?;
+    let (stream_limit, connection_window) = if mobile.is_some() {
+        super::mobile::windows(&budget)
+    } else {
+        (grpc_bdp_limit(memory_class()), CONNECTION_WINDOW_SIZE)
+    };
     let mut builder = client::Builder::new();
-    builder.initial_connection_window_size(CONNECTION_WINDOW_SIZE);
+    builder.initial_connection_window_size(connection_window);
     if config.initial_windows_size > DEFAULT_WINDOW_SIZE {
-        builder.initial_window_size(config.initial_windows_size);
+        builder.initial_window_size(if mobile.is_some() {
+            config.initial_windows_size.min(stream_limit)
+        } else {
+            config.initial_windows_size
+        });
     }
 
     let keepalive = resolve_keepalive(config);
     let bdp = (config.initial_windows_size == 0).then(|| Arc::new(BdpSampler::default()));
-    let (io, last_read) = WatchedIo::new(io, keepalive, bdp.clone());
+    let (io, last_read) = WatchedIo::new(
+        io,
+        keepalive,
+        bdp.clone(),
+        mobile.as_ref().map(|m| Arc::clone(&m.streams)),
+    );
     let (send_request, mut connection) = builder
         .handshake::<_, Bytes>(io)
         .await
@@ -288,12 +327,19 @@ pub(crate) async fn h2_handshake(
     let bdp_pings = bdp.zip(ping_pong).map(|(sampler, ping_pong)| BdpPings {
         sampler,
         ping_pong,
-        estimator: BdpEstimator::new(DEFAULT_WINDOW_SIZE, grpc_bdp_limit(memory_class())),
+        estimator: BdpEstimator::new(DEFAULT_WINDOW_SIZE, stream_limit),
         idle_limit: None,
     });
 
     let driver = Arc::new(H2ConnectionDriver {
-        task: tokio::spawn(drive(connection, pings, bdp_pings)),
+        task: tokio::spawn(drive(
+            connection,
+            pings,
+            bdp_pings,
+            mobile.as_ref().map(|_| connection_window),
+        )),
+        budget,
+        mobile,
     });
     Ok(H2Connection {
         send_request,
@@ -316,12 +362,13 @@ async fn drive(
     mut connection: client::Connection<WatchedIo, Bytes>,
     pings: Option<Pings>,
     bdp: Option<BdpPings>,
+    mobile_connection_window: Option<u32>,
 ) -> Result<(), h2::Error> {
     let sampler = bdp.as_ref().map(|bdp| Arc::clone(&bdp.sampler));
     let connection = poll_fn(move |cx| {
         if let Some(sampler) = &sampler {
             if let Some(window) = sampler.take_window(cx.waker()) {
-                grow_windows(&mut connection, window, sampler);
+                grow_windows(&mut connection, window, sampler, mobile_connection_window);
             }
         }
         Pin::new(&mut connection).poll(cx)
@@ -356,8 +403,12 @@ fn grow_windows(
     connection: &mut client::Connection<WatchedIo, Bytes>,
     window: u32,
     sampler: &BdpSampler,
+    mobile_connection_window: Option<u32>,
 ) {
-    connection.set_target_window_size(connection_window_for(window, CONNECTION_WINDOW_SIZE));
+    connection.set_target_window_size(
+        mobile_connection_window
+            .unwrap_or_else(|| connection_window_for(window, CONNECTION_WINDOW_SIZE)),
+    );
     // h2 refuses a SETTINGS while our previous one is unacknowledged. Reading
     // its ACK polls the connection again, which retries.
     if connection.set_initial_window_size(window).is_err() {

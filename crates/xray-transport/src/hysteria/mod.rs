@@ -4,6 +4,8 @@
 pub(crate) mod carrier;
 mod client;
 mod gecko;
+mod mobile;
+pub(crate) use mobile::{mobile_quic_config, mobile_send_window};
 mod tcp;
 mod udp;
 

@@ -118,6 +118,12 @@ impl QueuedDatagram {
         }
     }
 
+    /// Attach the TUN charge to the allocation, including any joined-address header.
+    pub(crate) fn map_payload(mut self, track: impl FnOnce(Bytes) -> Bytes) -> Self {
+        self.payload = track(std::mem::take(&mut self.payload));
+        self
+    }
+
     pub(crate) fn into_payload(mut self) -> Bytes {
         std::mem::take(&mut self.payload)
     }

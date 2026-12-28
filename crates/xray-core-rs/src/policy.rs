@@ -10,6 +10,10 @@ use crate::connection::ConnectionTraffic;
 use crate::outbound::TcpOutbound;
 
 mod relay_buffer;
+
+pub(crate) fn trim_idle_buffers() {
+    relay_buffer::PROCESS_POOL.trim();
+}
 #[cfg(target_os = "linux")]
 mod splice;
 mod split_relay;

@@ -30,7 +30,10 @@ use tokio::sync::Notify;
 use tokio::time::{Duration, Instant};
 
 use super::config::GrpcKeepalive;
+use crate::mobile_budget::{Budget, Category};
 use crate::stream::h2_bdp::{BdpSampler, DataArrivals};
+use crate::stream::xhttp::read_gate::{ConnectionStreams, FrameCounter};
+use crate::stream::xhttp::MobileRead;
 use crate::BoxedTransportStream;
 
 /// When the peer last put anything on the connection.
@@ -97,6 +100,7 @@ pub(super) struct WatchedIo {
     /// Dropped once the estimate stops, or absent when `initialWindowsSize`
     /// pinned the windows.
     data: Option<DataArrivals>,
+    gate: Option<(Arc<ConnectionStreams>, FrameCounter, MobileRead)>,
 }
 
 impl WatchedIo {
@@ -109,12 +113,18 @@ impl WatchedIo {
         io: BoxedTransportStream,
         keepalive: Option<GrpcKeepalive>,
         bdp: Option<Arc<BdpSampler>>,
+        streams: Option<Arc<ConnectionStreams>>,
     ) -> (Self, Option<Arc<LastRead>>) {
         let last_read = keepalive.map(|_| Arc::new(LastRead::new()));
         let watched = Self {
             io,
             last_read: last_read.clone(),
             data: bdp.map(DataArrivals::new),
+            gate: streams.map(|streams| {
+                let reader =
+                    MobileRead::new(Budget::current(), Arc::clone(&streams), Category::Grpc);
+                (streams, FrameCounter::default(), reader)
+            }),
         };
         (watched, last_read)
     }
@@ -128,12 +138,51 @@ impl AsyncRead for WatchedIo {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let before = output.filled().len();
-        let polled = Pin::new(&mut this.io).poll_read(cx, output);
+        // Pause only between frames. A partial DATA frame still needs to
+        // finish before h2 will hand its bytes to a reader.
+        let mut available = output.remaining();
+        if let Some((streams, counter, mobile)) = &mut this.gate {
+            let gate = streams.gate();
+            let left = counter.frame_left();
+            if gate.is_closed() && counter.control_span() != 0 {
+                available = available.min(counter.control_span());
+            } else {
+                if left > 0 && mobile.has_prepaid() {
+                    if gate.is_closed() {
+                        available = available.min(left);
+                    }
+                } else if !gate.poll_open(cx) {
+                    if let Some(clock) = &this.last_read {
+                        clock.mark();
+                    }
+                    return Poll::Pending;
+                }
+                available = std::task::ready!(mobile.poll_room(cx, counter, available));
+            }
+        }
+        let polled = if available < output.remaining() {
+            let mut chunk = ReadBuf::new(output.initialize_unfilled_to(available));
+            let polled = Pin::new(&mut this.io).poll_read(cx, &mut chunk);
+            let count = chunk.filled().len();
+            output.advance(count);
+            polled
+        } else {
+            Pin::new(&mut this.io).poll_read(cx, output)
+        };
         // Only bytes count. A `Ready(Ok(()))` that filled nothing is the end of
         // the socket, which is the opposite of the peer being alive, and
         // stamping it would hold a dead connection off the ping that is
         // supposed to notice.
-        if matches!(polled, Poll::Ready(Ok(()))) && output.filled().len() > before {
+        let received = matches!(polled, Poll::Ready(Ok(()))) && output.filled().len() > before;
+        if let Some((streams, counter, mobile)) = &mut this.gate {
+            let data = if received {
+                counter.observe(streams, &output.filled()[before..])
+            } else {
+                0
+            };
+            mobile.finish(counter, data);
+        }
+        if received {
             if let Some(last_read) = &this.last_read {
                 last_read.mark();
             }

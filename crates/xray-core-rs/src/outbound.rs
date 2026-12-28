@@ -3557,6 +3557,7 @@ impl OutboundSelectionOverlay {
 /// transport pools for the lifetime of the core.
 #[derive(Debug)]
 pub struct OutboundFactory {
+    mobile_budget: xray_transport::mobile_budget::Budget,
     hysteria_stream_limits: crate::HysteriaStreamLimits,
     network_changes: Option<crate::NetworkChanges>,
     /// The flow limits of each WireGuard device and MASQUE tunnel.
@@ -3590,6 +3591,7 @@ impl OutboundFactory {
             .into_boxed_slice();
         let selection = Arc::new(OutboundSelectionOverlay::new(Arc::clone(&graph)));
         Self {
+            mobile_budget: xray_transport::mobile_budget::Budget::current(),
             hysteria_stream_limits,
             network_changes: None,
             tunnel_flow_limits: xray_wireguard::FlowLimits::default(),
@@ -3601,6 +3603,18 @@ impl OutboundFactory {
                 PARALLEL_VMESS_CONNECTIONS,
             )),
         }
+    }
+
+    pub(crate) fn with_mobile_budget(
+        mut self,
+        budget: xray_transport::mobile_budget::Budget,
+    ) -> Self {
+        self.mobile_budget = budget;
+        self
+    }
+
+    pub fn mobile_budget(&self) -> &xray_transport::mobile_budget::Budget {
+        &self.mobile_budget
     }
 
     /// Sets the flow limits of the WireGuard devices and MASQUE tunnels this
@@ -4862,7 +4876,10 @@ impl OutboundFactory {
             .entry(node)
             .map_err(CachedOutboundError::into_core_error)?
             .tcp
-            .get_or_init(|| self.compile_tcp_outbound(node));
+            .get_or_init(|| {
+                self.mobile_budget
+                    .sync_scope(|| self.compile_tcp_outbound(node))
+            });
         clone_cached_outbound(cached)
     }
 
@@ -4875,7 +4892,10 @@ impl OutboundFactory {
             .entry(node)
             .map_err(CachedOutboundError::into_core_error)?
             .udp
-            .get_or_init(|| self.compile_udp_outbound(node));
+            .get_or_init(|| {
+                self.mobile_budget
+                    .sync_scope(|| self.compile_udp_outbound(node))
+            });
         clone_cached_outbound(cached)
     }
 
@@ -4888,7 +4908,10 @@ impl OutboundFactory {
             .entry(node)
             .map_err(CachedOutboundError::into_core_error)?
             .dns
-            .get_or_init(|| self.compile_dns_outbound(node));
+            .get_or_init(|| {
+                self.mobile_budget
+                    .sync_scope(|| self.compile_dns_outbound(node))
+            });
         clone_cached_outbound(cached)
     }
 
@@ -6119,23 +6142,25 @@ async fn open_plain_tcp_stream_with_resolvers_and_dialer(
                 )
                 .await?)
         }
+        // A VLESS dial may include a scoped H2/H3 or KCP handshake. Keep
+        // that state out of the common future held by every idle TCP task.
         TcpOutbound::Vless(outbound) if requires_local_resolution => {
-            open_vless_tcp_stream_with_resolver_and_dialer(
+            Box::pin(open_vless_tcp_stream_with_resolver_and_dialer(
                 outbound,
                 target,
                 bootstrap_resolver,
                 transport_dialer,
-            )
+            ))
             .await
         }
         TcpOutbound::Vless(outbound) => {
-            open_vless_tcp_stream_with_resolved_server_and_dialer(
+            Box::pin(open_vless_tcp_stream_with_resolved_server_and_dialer(
                 outbound,
                 target,
                 &[],
                 &download,
                 transport_dialer,
-            )
+            ))
             .await
         }
         TcpOutbound::Chained { .. } => {

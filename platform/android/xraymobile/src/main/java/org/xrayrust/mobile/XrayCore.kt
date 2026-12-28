@@ -49,6 +49,7 @@ enum class XrayFfiCapability(val mask: Long) {
     VlessProfileImport(1L shl 30),
     RuntimeWorkerThreads(1L shl 31),
     NetworkChange(1L shl 32),
+    MemoryPressure(1L shl 33),
 }
 
 /**
@@ -83,6 +84,9 @@ data class XrayFfiInfo(
     fun supports(capability: XrayFfiCapability): Boolean =
         capabilityMask and capability.mask == capability.mask
 }
+
+internal fun XrayFfiInfo.supportsMemoryPressure(): Boolean =
+    version.major == 1 && version.minor >= 21 && supports(XrayFfiCapability.MemoryPressure)
 
 private inline fun <T> wireEnumValue(
     entries: Iterable<T>,
@@ -875,6 +879,15 @@ class XrayCore private constructor(handle: Long) : Closeable {
     }
 
     /**
+     * Report a host memory warning, then pass false when the host recovers.
+     * The core can still detect pressure from its own usage. Requires ABI 1.21.
+     */
+    fun setMemoryPressure(active: Boolean) {
+        requireFeature(21, XrayFfiCapability.MemoryPressure)
+        withDataPathHandle { nativeSetMemoryPressure(it, active) }
+    }
+
+    /**
      * Sends one HTTP(S) GET through a leaf outbound of the running core and returns its latency
      * or typed failure. A null or empty [outboundTag] uses the default outbound; routing rules and
      * selector overrides are bypassed, and health snapshots are not updated.
@@ -1161,6 +1174,7 @@ class XrayCore private constructor(handle: Long) : Closeable {
     private external fun nativeRebindHysteria(handle: Long): Long
     private external fun nativeRebindWireGuard(handle: Long): Long
     private external fun nativeNetworkChanged(handle: Long): LongArray
+    private external fun nativeSetMemoryPressure(handle: Long, active: Boolean)
     private external fun nativeSetTunAdmission(handle: Long, callback: NativeTunAdmission, timeoutMs: Int, failOpen: Boolean)
 
     private external fun nativeSetTunMtu(handle: Long, mtu: Int)

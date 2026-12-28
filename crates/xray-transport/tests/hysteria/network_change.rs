@@ -87,6 +87,18 @@ impl SocketProtector for Protector {
 #[tokio::test]
 #[ignore = "requires pinned Xray/native Hysteria; use the interop scripts"]
 async fn blackholed_old_path_recovers_existing_tcp_udp_without_idle_timeout() {
+    check_recovery().await;
+}
+
+#[tokio::test]
+#[ignore = "requires pinned Xray/native Hysteria; use the interop scripts"]
+async fn mobile_rebind_preserves_live_tcp_and_udp_and_returns_all_quota() {
+    let budget = xray_transport::mobile_budget::Budget::low_memory();
+    budget.scope(check_recovery()).await;
+    assert_eq!(budget.snapshot().used, 0);
+}
+
+async fn check_recovery() {
     timeout(Duration::from_secs(25), async {
         let server = ReferenceServer::start().await;
         let relay = Relay::start(server.address).await;

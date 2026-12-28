@@ -48,6 +48,7 @@ use tokio::{
     time::Instant,
 };
 
+use crate::mobile_budget::{Budget, Category, Reservation};
 use crate::{udp_noise::UdpNoiseConfig, SocketProtector, TransportError, TransportStream};
 use engine::{Engine, State, WriteBlocked};
 use mask::{Action, Masks};
@@ -193,14 +194,14 @@ pub async fn connect(
         let conn = crate::turn::connect(turn, peer, protector)
             .await
             .map_err(TransportError::Kcp)?;
-        return Ok(KcpStream::start(
+        return KcpStream::start(
             KcpSocket::Turn(conn),
             peer,
             masks,
             next_conversation(),
             engine_config,
             None,
-        ));
+        );
     }
     if let (Some(realm), Some(env)) = (&config.realm, realm) {
         if candidates.is_empty() {
@@ -217,14 +218,14 @@ pub async fn connect(
         let peer = Box::pin(crate::realm::establish(&udp, realm, env))
             .await
             .map_err(|error| TransportError::Kcp(io::Error::other(error)))?;
-        return Ok(KcpStream::start(
+        return KcpStream::start(
             KcpSocket::Realm(udp),
             peer,
             masks,
             next_conversation(),
             engine_config,
             watch(changes),
-        ));
+        );
     }
     if let Some(xicmp) = &config.xicmp {
         let peer = candidates.first().copied().ok_or_else(|| {
@@ -236,14 +237,14 @@ pub async fn connect(
         let client = crate::xicmp::XicmpClient::connect(xicmp, peer.ip(), protector)
             .await
             .map_err(|error| TransportError::Kcp(io::Error::other(error)))?;
-        return Ok(KcpStream::start(
+        return KcpStream::start(
             KcpSocket::Xicmp(Box::new(client)),
             crate::canonicalize_socket_addr(peer),
             masks,
             next_conversation(),
             engine_config,
             None,
-        ));
+        );
     }
     if let Some(xdns) = &config.xdns {
         let peer = candidates.first().copied().ok_or_else(|| {
@@ -255,28 +256,28 @@ pub async fn connect(
         let client = crate::xdns::XdnsClient::connect_with_env(xdns, realm, protector)
             .await
             .map_err(|error| TransportError::Kcp(io::Error::other(error)))?;
-        return Ok(KcpStream::start(
+        return KcpStream::start(
             KcpSocket::Xdns(Box::new(client)),
             crate::canonicalize_socket_addr(peer),
             masks,
             next_conversation(),
             engine_config,
             None,
-        ));
+        );
     }
     let mut last = None;
     for &candidate in candidates {
         let peer = crate::canonicalize_socket_addr(candidate);
         match open_socket(peer, protector.as_deref()) {
             Ok(socket) => {
-                return Ok(KcpStream::start(
+                return KcpStream::start(
                     KcpSocket::Udp(socket),
                     peer,
                     masks,
                     next_conversation(),
                     engine_config,
                     watch(follow()),
-                ))
+                )
             }
             Err(error) => last = Some(error),
         }
@@ -444,6 +445,9 @@ impl Inner {
 }
 
 struct Shared {
+    // Lives until the driver's final drain, even when the owner cancels.
+    _engine_bytes: Option<Reservation>,
+    budget: Budget,
     since: Instant,
     inner: Mutex<Inner>,
     /// Wakes the driver's data updater.
@@ -473,6 +477,7 @@ impl Shared {
 /// terminates as Xray's does, in the background.
 pub struct KcpStream {
     shared: Arc<Shared>,
+    waiting: Option<Pin<Box<dyn std::future::Future<Output = Option<Reservation>> + Send>>>,
 }
 
 impl std::fmt::Debug for KcpStream {
@@ -489,8 +494,22 @@ impl KcpStream {
         conv: u16,
         config: engine::Config,
         network: Option<NetworkWatch>,
-    ) -> Self {
+    ) -> Result<Self, TransportError> {
+        let budget = Budget::current();
+        let engine_bytes = if budget.is_mobile() {
+            let bytes = RECEIVE_BUFFER + GAP_BYTES.max(config.mtu as usize) + 2048;
+            Some(budget.try_reserve(Category::KcpRx, bytes).ok_or_else(|| {
+                TransportError::Kcp(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "mKCP receive budget exhausted",
+                ))
+            })?)
+        } else {
+            None
+        };
         let shared = Arc::new(Shared {
+            _engine_bytes: engine_bytes,
+            budget,
             since: Instant::now(),
             inner: Mutex::new(Inner {
                 engine: Engine::new(conv, config),
@@ -502,7 +521,10 @@ impl KcpStream {
         });
         let driver = Driver::new(Arc::clone(&shared), socket, peer, masks, network);
         tokio::spawn(driver.run());
-        Self { shared }
+        Ok(Self {
+            shared,
+            waiting: None,
+        })
     }
 }
 
@@ -554,19 +576,48 @@ impl AsyncWrite for KcpStream {
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let mut inner = self.shared.lock();
-        match inner.engine.write(data) {
-            Ok(count) => {
-                self.shared.signal(inner);
-                Poll::Ready(Ok(count))
+        let this = self.get_mut();
+        loop {
+            let mut inner = this.shared.lock();
+            let grant = if inner.engine.state() == State::Active {
+                if let Some(waiting) = &mut this.waiting {
+                    inner.writer = Some(cx.waker().clone());
+                    drop(inner);
+                    let grant = std::task::ready!(waiting.as_mut().poll(cx));
+                    this.waiting = None;
+                    if grant.is_none() {
+                        return Poll::Ready(Err(io::ErrorKind::OutOfMemory.into()));
+                    }
+                    inner = this.shared.lock();
+                    grant
+                } else {
+                    None
+                }
+            } else {
+                this.waiting = None;
+                None
+            };
+            match inner.engine.write_reserved(data, grant) {
+                Ok(count) => {
+                    inner.writer = None;
+                    this.shared.signal(inner);
+                    return Poll::Ready(Ok(count));
+                }
+                Err(WriteBlocked::Full) => {
+                    inner.writer = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                Err(WriteBlocked::Budget(bytes)) => {
+                    drop(inner);
+                    this.waiting =
+                        Some(Box::pin(this.shared.budget.reserve(Category::KcpTx, bytes)));
+                }
+                Err(WriteBlocked::Closed) => {
+                    return Poll::Ready(Err(inner
+                        .failure
+                        .map_or_else(|| io::ErrorKind::BrokenPipe.into(), Failure::error)))
+                }
             }
-            Err(WriteBlocked::Full) => {
-                inner.writer = Some(cx.waker().clone());
-                Poll::Pending
-            }
-            Err(WriteBlocked::Closed) => Poll::Ready(Err(inner
-                .failure
-                .map_or_else(|| io::ErrorKind::BrokenPipe.into(), Failure::error))),
         }
     }
 
@@ -604,6 +655,7 @@ impl TransportStream for KcpStream {
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 /// Xray reads a datagram into an 8192-byte buffer.
 const RECEIVE_BUFFER: usize = 8192;
+const GAP_BYTES: usize = 2048;
 
 /// Xray's data updater: running while data or acks are pending.
 struct DataUpdater {

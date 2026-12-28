@@ -11,6 +11,7 @@ use super::segment::{
     encode_data, AckSegment, CmdSegment, DataHeader, DataSegment, Segment, CMD_PING, CMD_TERMINATE,
     DATA_OVERHEAD, OPTION_CLOSE,
 };
+use crate::mobile_budget::{Budget, Category, Reservation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
@@ -110,6 +111,9 @@ impl RoundTrip {
 /// A data segment waiting for its ack.
 #[derive(Debug)]
 struct Unacked {
+    // Lives across retransmissions. Removing the segment (selective or
+    // cumulative ACK, abort, drop) returns both payload and encoding room.
+    _charge: Option<Reservation>,
     number: u32,
     timestamp: u32,
     payload: Vec<u8>,
@@ -119,6 +123,7 @@ struct Unacked {
 
 #[derive(Debug)]
 struct SendingWorker {
+    budget: Budget,
     window: VecDeque<Unacked>,
     total_in_flight_size: u32,
     first_unacknowledged: u32,
@@ -131,15 +136,27 @@ struct SendingWorker {
 }
 
 impl SendingWorker {
-    fn new(config: &Config) -> Self {
+    fn new(config: &Config, budget: Budget) -> Self {
+        // Keep Xray's uint32 arithmetic and its one extra segment. Bound
+        // locally queued bytes independently of either wire-level behavior.
+        let mut window_size = config.sending_buffer_size();
+        if budget.is_mobile() {
+            let cap = if budget.is_low_memory() {
+                64 * 1024
+            } else {
+                128 * 1024
+            };
+            window_size = window_size.min((cap / config.mtu.max(128)).saturating_sub(1));
+        }
         Self {
+            budget,
             window: VecDeque::new(),
             total_in_flight_size: 0,
             first_unacknowledged: 0,
             next_number: 0,
             remote_next_number: 32,
             control_window: config.sending_in_flight_size(),
-            window_size: config.sending_buffer_size(),
+            window_size,
             first_unacknowledged_updated: false,
             closed: false,
         }
@@ -253,19 +270,33 @@ impl SendingWorker {
         }
     }
 
-    fn push(&mut self, payload: Vec<u8>) -> bool {
+    fn push(&mut self, payload: &[u8], grant: Option<Reservation>) -> Result<(), WriteBlocked> {
         if self.closed || self.window.len() as u32 > self.window_size {
-            return false;
+            return Err(WriteBlocked::Full);
         }
+        let charge = if self.budget.is_mobile() {
+            // Reserve before allocating. A datagram encoded by flush may
+            // coexist with its original until the driver sends the batch.
+            let bytes = payload.len().saturating_mul(2).saturating_add(128);
+            let mut permit = grant
+                .filter(|p| p.bytes() >= bytes)
+                .or_else(|| self.budget.try_reserve(Category::KcpTx, bytes))
+                .ok_or(WriteBlocked::Budget(bytes))?;
+            permit.shrink_to(bytes);
+            Some(permit)
+        } else {
+            None
+        };
         self.window.push_back(Unacked {
+            _charge: charge,
             number: self.next_number,
             timestamp: 0,
-            payload,
+            payload: payload.to_vec(),
             timeout: 0,
             transmit: 0,
         });
         self.next_number = self.next_number.wrapping_add(1);
-        true
+        Ok(())
     }
 
     fn on_packet_loss(&mut self, loss_rate: u32, rto: u32, config: &Config) {
@@ -375,18 +406,39 @@ impl AckList {
 }
 
 #[derive(Debug)]
+struct Received {
+    bytes: Vec<u8>,
+    _charge: Option<Reservation>,
+}
+
+#[derive(Debug)]
 struct ReceivingWorker {
+    budget: Budget,
+    gap_bytes: usize,
+    position: usize,
     /// Bytes handed over from the window and not read yet.
-    left_over: VecDeque<u8>,
-    window: HashMap<u32, Vec<u8>>,
+    left_over: VecDeque<Received>,
+    window: HashMap<u32, Received>,
     acks: AckList,
     next_number: u32,
     window_size: u32,
 }
 
 impl ReceivingWorker {
-    fn new(config: &Config) -> Self {
+    fn new(config: &Config, budget: Budget) -> Self {
+        let mut window_size = config.receiving_in_flight_size();
+        if budget.is_mobile() {
+            let cap = if budget.is_low_memory() {
+                64 * 1024
+            } else {
+                128 * 1024
+            };
+            window_size = window_size.min((cap / config.mtu.max(128)).max(1));
+        }
         Self {
+            budget,
+            gap_bytes: super::GAP_BYTES.max(config.mtu as usize),
+            position: 0,
             left_over: VecDeque::new(),
             window: HashMap::new(),
             acks: AckList {
@@ -398,12 +450,14 @@ impl ReceivingWorker {
                 mtu: config.mtu,
             },
             next_number: 0,
-            window_size: config.receiving_in_flight_size(),
+            window_size,
         }
     }
 
     fn release(&mut self) {
         self.left_over = VecDeque::new();
+        self.window.clear();
+        self.position = 0;
     }
 
     fn process_segment(&mut self, segment: DataSegment) {
@@ -411,8 +465,32 @@ impl ReceivingWorker {
             return;
         }
         self.acks.clear(segment.sending_next);
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.window.entry(segment.number) {
+            // The very next segment has guaranteed space in the engine's
+            // base reservation. Otherwise a queue full of out-of-order
+            // segments could prevent receipt of the very gap it waits on.
+            let gap = segment.number == self.next_number
+                && self.left_over.is_empty()
+                && segment.payload.len() <= self.gap_bytes;
+            let charge = if self.budget.is_mobile() && !gap {
+                let Some(permit) = self
+                    .budget
+                    .try_reserve(Category::KcpRx, segment.payload.len().saturating_add(160))
+                else {
+                    // Withhold the ACK. The sender retains this segment and
+                    // retries after another reader returns capacity.
+                    return;
+                };
+                Some(permit)
+            } else {
+                None
+            };
+            slot.insert(Received {
+                bytes: segment.payload,
+                _charge: charge,
+            });
+        }
         self.acks.add(segment.number, segment.timestamp);
-        self.window.entry(segment.number).or_insert(segment.payload);
     }
 
     fn is_data_available(&self) -> bool {
@@ -424,14 +502,23 @@ impl ReceivingWorker {
         if self.left_over.is_empty() {
             while let Some(payload) = self.window.remove(&self.next_number) {
                 self.next_number = self.next_number.wrapping_add(1);
-                self.left_over.extend(payload);
+                self.left_over.push_back(payload);
             }
         }
-        let count = out.len().min(self.left_over.len());
-        for (slot, byte) in out.iter_mut().zip(self.left_over.drain(..count)) {
-            *slot = byte;
+        let mut copied = 0;
+        while let Some(segment) = self.left_over.front() {
+            let bytes = &segment.bytes[self.position..];
+            let take = bytes.len().min(out.len() - copied);
+            out[copied..copied + take].copy_from_slice(&bytes[..take]);
+            copied += take;
+            if take < bytes.len() {
+                self.position += take;
+                break;
+            }
+            self.position = 0;
+            self.left_over.pop_front();
         }
-        count
+        copied
     }
 
     fn update_necessary(&self) -> bool {
@@ -475,6 +562,8 @@ pub(super) enum WriteBlocked {
     Closed,
     /// The sending window is full.
     Full,
+    /// Another engine holds the shared transmit quota.
+    Budget(usize),
 }
 
 impl Engine {
@@ -494,8 +583,8 @@ impl Engine {
                 min_rtt: config.tti,
                 updated_timestamp: 0,
             },
-            receiving: ReceivingWorker::new(&config),
-            sending: SendingWorker::new(&config),
+            receiving: ReceivingWorker::new(&config, Budget::current()),
+            sending: SendingWorker::new(&config, Budget::current()),
             out: Vec::new(),
             input_ready: false,
             output_ready: false,
@@ -543,7 +632,8 @@ impl Engine {
         self.state = state;
         self.state_begin_time = current;
         match state {
-            State::Active | State::ReadyToClose => {}
+            State::Active => {}
+            State::ReadyToClose => self.receiving.release(),
             State::PeerClosed | State::Terminating | State::PeerTerminating => {
                 self.sending.close_write();
             }
@@ -602,14 +692,26 @@ impl Engine {
 
     /// Queues as much of `data` as the sending window takes, in segments of
     /// at most the MSS.
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(super) fn write(&mut self, data: &[u8]) -> Result<usize, WriteBlocked> {
+        self.write_reserved(data, None)
+    }
+
+    pub(super) fn write_reserved(
+        &mut self,
+        data: &[u8],
+        mut grant: Option<Reservation>,
+    ) -> Result<usize, WriteBlocked> {
         let chunk = (self.mss as usize).min(MAX_SEGMENT_PAYLOAD);
         let mut written = 0;
         for piece in data.chunks(chunk) {
             if self.state != State::Active {
                 break;
             }
-            if !self.sending.push(piece.to_vec()) {
+            if let Err(blocked) = self.sending.push(piece, grant.take()) {
+                if written == 0 {
+                    return Err(blocked);
+                }
                 break;
             }
             written += piece.len();
@@ -649,6 +751,11 @@ impl Engine {
             match segment {
                 Segment::Data(segment) => {
                     self.handle_option(segment.option, current);
+                    if self.state == State::ReadyToClose || self.state.terminating() {
+                        // The caller has stopped reading. Continue the close
+                        // handshake but never refill abandoned read queues.
+                        continue;
+                    }
                     self.receiving.process_segment(segment);
                     if self.receiving.is_data_available() {
                         self.input_ready = true;

@@ -290,6 +290,20 @@ impl TunRuntimeProfile {
         }
     }
 
+    fn mobile_budget(self) -> xray_transport::mobile_budget::Budget {
+        use xray_transport::mobile_budget::Budget;
+        if self == Self::LowMemory {
+            return Budget::low_memory();
+        }
+        match self
+            .transport_memory_class()
+            .unwrap_or_else(xray_transport::host_memory_class)
+        {
+            xray_transport::MemoryClass::Standard => Budget::standard(),
+            xray_transport::MemoryClass::Constrained => Budget::mobile(),
+        }
+    }
+
     /// The TCP flows each WireGuard device and MASQUE tunnel carries at
     /// once, the queue for more, and each flow's buffers: phones keep the
     /// 32 MiB that 16 flows of 1 MiB took before, in 64 smaller flows; a
@@ -792,6 +806,7 @@ impl Core {
             transport_dialer
                 .as_ref()
                 .clone()
+                .with_mobile_budget(tun_runtime_options.profile.mobile_budget())
                 .with_realm_resolver(
                     dns.bootstrap
                         .clone()
@@ -855,6 +870,7 @@ impl Core {
             tun_queue_options.inbound_queue_depth,
             tun_queue_options.outbound_queue_depth,
         ));
+        tun::attach_packet_budget(&tun, outbound_router.factory().mobile_budget());
 
         Ok(Self {
             live: watch::Sender::new(handlers::Live::new(config.clone(), outbound_router.clone())),
@@ -1002,8 +1018,6 @@ impl Core {
             }
         }
 
-        // Before any outbound exists: transports read it as they connect.
-        xray_transport::set_memory_class(tun_runtime_options.profile.transport_memory_class());
         let outbound_graph = Arc::new(OutboundGraph::new(Arc::clone(config)));
         outbound_graph.validate_proxy_chains()?;
         let outbound_factory = Arc::new(
@@ -1011,11 +1025,25 @@ impl Core {
                 outbound_graph,
                 tun_runtime_options.hysteria_stream_limits,
             )
+            .with_mobile_budget(transport_dialer.mobile_budget().clone())
             .with_tunnel_flow_limits(tun_runtime_options.profile.tunnel_flow_limits())
             .with_network_changes(transport_dialer.network_changes().clone()),
         );
         let outbound_router = Arc::new(OutboundRouter::with_revision(outbound_factory, revision));
         Ok(outbound_router)
+    }
+
+    /// Forward an OS memory-pressure transition. No active flow is closed.
+    pub fn set_memory_pressure(&self, active: bool) {
+        let budget = self.transport_dialer.mobile_budget();
+        budget.set_pressure(active);
+        if active && budget.is_mobile() {
+            policy::trim_idle_buffers();
+        }
+    }
+
+    pub fn mobile_budget_snapshot(&self) -> xray_transport::mobile_budget::Snapshot {
+        self.transport_dialer.mobile_budget().snapshot()
     }
 
     pub fn state(&self) -> CoreState {

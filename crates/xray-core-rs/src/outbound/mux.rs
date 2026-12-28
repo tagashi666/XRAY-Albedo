@@ -144,6 +144,7 @@ pub(super) fn target() -> Target {
 
 #[derive(Debug)]
 pub(super) struct Pool {
+    isolate_stalls: bool,
     concurrency: u16,
     max_reuse_times: u16,
     flow_ids: wire::FlowIds,
@@ -162,6 +163,7 @@ impl Pool {
     }
     pub(super) fn with_max_reuse(concurrency: u16, max_reuse_times: u32) -> Self {
         Self {
+            isolate_stalls: xray_transport::mobile_budget::Budget::current().is_mobile(),
             concurrency,
             max_reuse_times: max_reuse_times.clamp(1, u32::from(u16::MAX)) as u16,
             flow_ids: wire::FlowIds::default(),
@@ -242,7 +244,7 @@ impl Pool {
                     continue;
                 }
                 live += 1;
-                if !state.exhausted() {
+                if !(state.exhausted() || self.isolate_stalls && state.backpressured()) {
                     open += 1;
                 }
             }
@@ -280,9 +282,46 @@ impl Pool {
         Ok(child.expect("admission requires an allocated child"))
     }
     fn allocate_existing(&self, target: &Target, global_id: [u8; 8]) -> Option<Child> {
-        lock(&self.parents)
+        let parents = lock(&self.parents);
+        if !self.isolate_stalls || target.network != RoutingNetwork::Tcp {
+            return parents
+                .iter()
+                .find_map(|p| p.allocate(target, self.concurrency, global_id));
+        }
+        // A new bulk flow can block already quiet peers before we know
+        // that it will stall. Prefer a different parent once those peers
+        // have exchanged their first bytes. Allow at most one speculative
+        // extra connection. At capacity, still use all non-blocked slots.
+        let mut available = 0;
+        for parent in parents.iter().rev() {
+            let state = lock(&parent.shared.state);
+            if state.closed || state.retired || state.exhausted() || state.backpressured() {
+                continue;
+            }
+            available += 1;
+            if state.children.values().any(|e| {
+                e.received
+                    && !e.dropped
+                    && !e.ended
+                    && e.rx.is_empty()
+                    && e.tx.is_empty()
+                    && !e.inflight
+            }) {
+                continue;
+            }
+            drop(state);
+            if let Some(child) = parent.allocate_if_ready(target, self.concurrency, global_id, true)
+            {
+                return Some(child);
+            }
+        }
+        if available < 2 && parents.len() < MAX_LIVE_PARENTS {
+            return None;
+        }
+        parents
             .iter()
-            .find_map(|parent| parent.allocate(target, self.concurrency, global_id))
+            .rev()
+            .find_map(|p| p.allocate_if_ready(target, self.concurrency, global_id, true))
     }
     pub(super) fn close(&self) {
         self.closed.store(true, Ordering::Release);
@@ -349,6 +388,14 @@ struct State {
     retired: bool,
 }
 impl State {
+    // Mux frames are ordered. Never assign a fresh interactive stream to
+    // a mobile parent whose reader is blocked by a full child queue.
+    fn backpressured(&self) -> bool {
+        self.children
+            .values()
+            .any(|e| !e.dropped && !e.read_eof && e.rx.len() >= CHILD_QUEUE)
+    }
+
     /// Session IDs are never recycled, so the parent opens no more children.
     fn exhausted(&self) -> bool {
         self.next >= self.max_children
@@ -379,6 +426,7 @@ struct Entry {
     /// The parent is gone: both directions fail and queued data is dropped.
     failed: bool,
     read_eof: bool,
+    received: bool,
     accepted: u64,
     sent: u64,
     read_waker: Option<Waker>,
@@ -423,8 +471,18 @@ impl Parent {
         concurrency: u16,
         global_id: [u8; 8],
     ) -> Option<Child> {
+        self.allocate_if_ready(target, concurrency, global_id, false)
+    }
+    fn allocate_if_ready(
+        self: &Arc<Self>,
+        target: &Target,
+        concurrency: u16,
+        global_id: [u8; 8],
+        isolate_stalls: bool,
+    ) -> Option<Child> {
         let mut state = lock(&self.shared.state);
         if state.closed
+            || (isolate_stalls && state.backpressured())
             || state.retired
             || state.children.len() >= usize::from(concurrency)
             || state.exhausted()
@@ -447,6 +505,7 @@ impl Parent {
                 dropped: false,
                 failed: false,
                 read_eof: false,
+                received: false,
                 accepted: 0,
                 sent: 0,
                 read_waker: None,
@@ -578,6 +637,7 @@ impl AsyncRead for Child {
             }
             let n = out.remaining().min(packet.bytes.len());
             out.put_slice(&packet.bytes.split_to(n));
+            entry.received = true;
             this.source = packet.source.clone();
             if packet.bytes.is_empty() {
                 entry.rx.pop_front();
@@ -1262,6 +1322,79 @@ mod tests {
         assert!(stalled.await.is_err());
         pool.join().await;
     }
+    #[tokio::test]
+    async fn mobile_mux_keeps_quiet_stream_responsive_when_next_download_stalls() {
+        let pool = xray_transport::mobile_budget::Budget::mobile().sync_scope(|| Pool::new(8));
+        let target = destination(RoutingNetwork::Tcp);
+        let (first, mut a) = pair();
+        let mut quiet = pool.open(&target, async { Ok(first) }).await.unwrap();
+        quiet.flush().await.unwrap();
+        a.write_all(&keep(quiet.token.id, b"a")).await.unwrap();
+        assert_eq!(quiet.read_u8().await.unwrap(), b'a');
+        let (next, mut b) = pair();
+        let mut slow = pool.open(&target, async { Ok(next) }).await.unwrap();
+        slow.flush().await.unwrap();
+        assert!(!Arc::ptr_eq(&quiet.token.parent, &slow.token.parent));
+        for _ in 0..=CHILD_QUEUE {
+            b.write_all(&keep(slow.token.id, b"s")).await.unwrap();
+        }
+        timeout(Duration::from_secs(2), async {
+            while queued(&slow) != Some(CHILD_QUEUE) {
+                tokio::task::yield_now().await;
+            }
+            a.write_all(&keep(quiet.token.id, b"b")).await.unwrap();
+            assert_eq!(quiet.read_u8().await.unwrap(), b'b');
+        })
+        .await
+        .unwrap();
+        pool.close();
+        pool.join().await;
+    }
+
+    #[tokio::test]
+    async fn mobile_mux_avoids_four_stalled_parents_without_dropping_data() {
+        let pool = xray_transport::mobile_budget::Budget::mobile().sync_scope(|| Pool::new(8));
+        let target = destination(RoutingNetwork::Tcp);
+        let mut stalled = Vec::new();
+        for _ in 0..4 {
+            let (stream, mut peer) = pair();
+            let mut child = pool.open(&target, async { Ok(stream) }).await.unwrap();
+            child.flush().await.unwrap();
+            for _ in 0..=CHILD_QUEUE {
+                peer.write_all(&keep(child.token.id, b"s")).await.unwrap();
+            }
+            timeout(Duration::from_secs(2), async {
+                while queued(&child) != Some(CHILD_QUEUE) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            stalled.push((child, peer));
+        }
+        let (stream, mut peer) = pair();
+        let mut short = pool.open(&target, async { Ok(stream) }).await.unwrap();
+        short.flush().await.unwrap();
+        peer.write_all(&keep(short.token.id, b"x")).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(2), short.read_u8())
+                .await
+                .unwrap()
+                .unwrap(),
+            b'x'
+        );
+        for (mut child, _peer) in stalled {
+            let mut data = [0; CHILD_QUEUE + 1];
+            timeout(Duration::from_secs(2), child.read_exact(&mut data))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(data, [b's'; CHILD_QUEUE + 1]);
+        }
+        pool.close();
+        pool.join().await;
+    }
+
     fn queued(child: &Child) -> Option<usize> {
         let state = lock(&child.token.parent.shared.state);
         let entry = state.children.get(&child.token.id)?;

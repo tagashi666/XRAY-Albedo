@@ -237,6 +237,8 @@ async fn tun_endpoint_stats_track_accepted_and_dropped_packets() {
         TunStats {
             inbound_packets: 1,
             outbound_packets: 1,
+            inbound_queued_bytes: 1,
+            outbound_queued_bytes: 1,
             dropped_packets: 2,
             inbound_dropped_packets: 2,
             outbound_dropped_packets: 0,
@@ -270,6 +272,7 @@ async fn tun_endpoint_stats_track_outbound_dropped_packets() {
         TunStats {
             inbound_packets: 0,
             outbound_packets: 1,
+            outbound_queued_bytes: 1,
             dropped_packets: 2,
             inbound_dropped_packets: 0,
             outbound_dropped_packets: 2,

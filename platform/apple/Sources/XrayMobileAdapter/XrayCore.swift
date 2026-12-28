@@ -177,6 +177,9 @@ public struct XrayFFICapabilities: OptionSet, Equatable, Sendable {
     public static let networkChange = Self(
         rawValue: UInt64(XRAY_FFI_CAPABILITY_NETWORK_CHANGE)
     )
+    public static let memoryPressure = Self(
+        rawValue: UInt64(XRAY_FFI_CAPABILITY_MEMORY_PRESSURE)
+    )
 }
 
 /// What `XrayCore.networkChanged()` asked to move to the new network: requests
@@ -1695,6 +1698,77 @@ public final class XrayCore: @unchecked Sendable {
             )
         }
         return byteCount
+    }
+
+    private func requireMemoryPressure() throws {
+        let version = Self.ffiInfo.version
+        guard version.minor >= 21 else {
+            throw XrayCoreError.incompatibleFFIMinorVersion(required: 21, actual: version.minor)
+        }
+        try requireCapability(.memoryPressure)
+    }
+
+    /// Forward both the warning and recovery edges to the same core.
+    public func setMemoryPressure(_ active: Bool) throws {
+        try requireMemoryPressure()
+        try withSharedHandle { handle in
+            var error: OpaquePointer?
+            try check(
+                xray_core_set_memory_pressure(handle, active ? 1 : 0, &error),
+                error: error
+            )
+        }
+    }
+
+    /// QA reads this snapshot explicitly. There is no polling on the data path.
+    public func mobileCounters() throws -> [String: UInt64] {
+        try requireMemoryPressure()
+        try requireCapability(.tunStats)
+        return try withDataPathHandle { handle in
+            var error: OpaquePointer?
+            var stats = XrayTunStats()
+            stats.struct_size = MemoryLayout<XrayTunStats>.size
+            try check(xray_tun_stats(handle, &stats, &error), error: error)
+            return [
+                "tcp_listeners": stats.tcp_listeners,
+                "tcp_opening": stats.tcp_opening,
+                "tcp_established": stats.tcp_established,
+                "tcp_closing": stats.tcp_closing,
+                "tcp_waiting": stats.tcp_waiting,
+                "tcp_flow_limit": stats.tcp_flow_limit,
+                "tcp_open_limit": stats.tcp_open_limit,
+                "tcp_rejected_flow_limit": stats.tcp_rejected_flow_limit,
+                "tcp_rejected_open_limit": stats.tcp_rejected_open_limit,
+                "tcp_rejected_memory": stats.tcp_rejected_memory,
+                "tcp_dial_errors": stats.tcp_dial_errors,
+                "tcp_dial_timeouts": stats.tcp_dial_timeouts,
+                "tcp_queue_timeouts": stats.tcp_queue_timeouts,
+                "tcp_handshake_timeouts": stats.tcp_handshake_timeouts,
+                "inbound_queued_bytes": stats.inbound_queued_bytes,
+                "outbound_queued_bytes": stats.outbound_queued_bytes,
+                "udp_queued_bytes": stats.udp_queued_bytes,
+                "mobile_budget_used_bytes": stats.mobile_budget_used_bytes,
+                "mobile_budget_peak_bytes": stats.mobile_budget_peak_bytes,
+                "mobile_budget_limit_bytes": stats.mobile_budget_limit_bytes,
+                "mobile_budget_pressure": stats.mobile_budget_pressure,
+                "mobile_budget_denied": stats.mobile_budget_denied,
+                "tun_tcp_budget_bytes": stats.tun_tcp_budget_bytes,
+                "tun_udp_budget_bytes": stats.tun_udp_budget_bytes,
+                "tun_packet_budget_bytes": stats.tun_packet_budget_bytes,
+                "xhttp_upload_budget_bytes": stats.xhttp_upload_budget_bytes,
+                "h2_budget_bytes": stats.h2_budget_bytes,
+                "h3_budget_bytes": stats.h3_budget_bytes,
+                "kcp_tx_budget_bytes": stats.kcp_tx_budget_bytes,
+                "kcp_rx_budget_bytes": stats.kcp_rx_budget_bytes,
+                "hy2_budget_bytes": stats.hy2_budget_bytes,
+                "hy2_udp_budget_bytes": stats.hy2_udp_budget_bytes,
+                "grpc_budget_bytes": stats.grpc_budget_bytes,
+                "active_tcp_flows": stats.active_tcp_flows,
+                "active_udp_flows": stats.active_udp_flows,
+                "tcp_pending_total_bytes": stats.tcp_pending_total_bytes,
+                "udp_budget_drops": stats.udp_budget_drops,
+            ]
+        }
     }
 
     public func stats() throws -> XrayTunStatsSnapshot {

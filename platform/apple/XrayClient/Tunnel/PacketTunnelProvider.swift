@@ -48,6 +48,18 @@ final class PacketTunnelProvider: XrayPacketTunnelProvider {
     // Reference-app instrumentation only. CPU belongs to this extension,
     // including all live and terminated threads; no SDK or FFI ABI change.
     override func handleAppMessage(_ data: Data, completionHandler: ((Data?) -> Void)?) {
+        if data == Data("albedo-qa-memory".utf8) {
+            guard let core = activeCore, let counters = try? core.mobileCounters() else {
+                completionHandler?(nil)
+                return
+            }
+            completionHandler?(try? JSONSerialization.data(withJSONObject: [
+                "monotonic_ns": DispatchTime.now().uptimeNanoseconds,
+                "peak_footprint_bytes": UInt64(lifetimeFootprintPeak()),
+                "counters": counters
+            ] as [String: Any]))
+            return
+        }
         guard data == Data("v08-process-cpu".utf8) else {
             super.handleAppMessage(data, completionHandler: completionHandler)
             return

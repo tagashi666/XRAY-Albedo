@@ -212,16 +212,16 @@ pub(super) async fn process(
     let route = if flows.contains_key(&key) {
         Route::Existing
     } else if let Some(pending) = budget.dns_routes.pending.get(&key) {
-        if !budget.udp_queue_has_room(&pending.queued, packet.payload.len())
-            || pending
-                .tx
-                .try_send(QueuedDatagram::new(
-                    Bytes::copy_from_slice(&packet.payload),
-                    Arc::clone(&pending.queued),
-                ))
-                .is_err()
-        {
+        if !budget.udp_queue_has_room(&pending.queued, packet.payload.len()) {
             budget.record_udp_channel_drop();
+        } else if let Some(datagram) =
+            budget::queued_datagram(&budget.mobile, &pending.queued, &packet.payload, None)
+        {
+            if pending.tx.try_send(datagram).is_err() {
+                budget.record_udp_channel_drop();
+            }
+        } else {
+            budget.record_udp_budget_drop();
         }
         return done();
     } else if let Some(choice) = budget.dns_routes.choices.take(key, TokioInstant::now()) {
@@ -261,9 +261,16 @@ pub(super) async fn process(
             } else {
                 let (tx, rx) = mpsc::channel::<QueuedDatagram>(UDP_BRIDGE_CHANNEL_DEPTH);
                 let queued = budget.udp_queued_bytes_for_new_flow();
-                let first = Bytes::copy_from_slice(&packet.payload);
+                let Some(first) = budget::copy_udp(&budget.mobile, &packet.payload) else {
+                    budget.record_udp_budget_drop();
+                    return done();
+                };
                 let original = if key.target.port == 443 {
-                    Bytes::copy_from_slice(&original)
+                    let Some(copy) = budget::copy_udp(&budget.mobile, &original) else {
+                        budget.record_udp_budget_drop();
+                        return done();
+                    };
+                    copy
                 } else {
                     Bytes::new()
                 };

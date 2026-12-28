@@ -195,6 +195,8 @@ struct RebindRequest {
 pub(super) struct Shared {
     connection: Mutex<Option<Connection>>,
     send_window: QuicSendWindow,
+    mobile: bool,
+    windows: Arc<Mutex<Option<super::mobile::Windows>>>,
     endpoint: Mutex<Option<Endpoint>>,
     // Last h3 SendRequest drop closes its connection. Retain it after auth.
     auth_sender: Mutex<Option<AuthSender>>,
@@ -217,9 +219,41 @@ pub(super) struct Shared {
 }
 
 impl Shared {
+    fn tcp_count(&self) -> usize {
+        self.limits
+            .max_tcp_streams
+            .saturating_sub(self.tcp_slots.available_permits())
+    }
+
+    pub(super) fn admit_tcp(&self) -> Result<(), HysteriaError> {
+        if self.mobile {
+            let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(windows) = &mut *windows {
+                windows.admit(&self.connection()?, self.tcp_count())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn bulk(&self, joining: bool) {
+        if !self.mobile {
+            return;
+        }
+        let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(windows), Ok(connection)) = (windows.as_mut(), self.connection()) {
+            if joining {
+                windows.join(&connection, self.tcp_count());
+            } else {
+                windows.leave(&connection);
+            }
+        }
+    }
+
     // Called only after another MiB has been written, never from an idle timer.
-    // Keep local queues small, but allow high-BDP paths to use the previous cap.
     pub(super) fn track_send_window(&self) {
+        if self.mobile {
+            return;
+        }
         let guard = self.connection.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(connection) = guard.as_ref() {
             self.send_window.track(connection);
@@ -278,6 +312,10 @@ impl Shared {
             task.abort();
         }
         self.udp.close();
+        self.windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 
     fn rebind_socket(&self) -> Result<(), HysteriaError> {
@@ -314,6 +352,13 @@ impl Shared {
         // On the captured runtime. Quinn retains at most the current and
         // previous carrier, the previous one until a few seconds after an
         // authenticated packet arrives on the new one.
+        let cap = |socket| {
+            if self.mobile {
+                crate::quic_receive_batch::cap(socket, 1)
+            } else {
+                socket
+            }
+        };
         let result = if self.carrier.enabled() {
             let wire_peer = self.carrier.next_hop_peer(
                 logical_peer,
@@ -328,17 +373,23 @@ impl Shared {
             )
             .map_err(|_| HysteriaError::Connect)?;
             endpoint
-                .rebind_abstract(socket)
+                .rebind_abstract(cap(socket))
                 .map(|()| *self.wire_peer.lock().unwrap_or_else(|e| e.into_inner()) = wire_peer)
         } else {
             #[cfg(target_os = "macos")]
             {
                 let socket = crate::connected_quic::wrap(socket, logical_peer)
                     .map_err(|_| HysteriaError::Connect)?;
-                endpoint.rebind_abstract(socket)
+                endpoint.rebind_abstract(cap(socket))
             }
             #[cfg(not(target_os = "macos"))]
-            endpoint.rebind(socket)
+            {
+                use quinn::Runtime as _;
+                let socket = quinn::TokioRuntime
+                    .wrap_udp_socket(socket)
+                    .map_err(|_| HysteriaError::Connect)?;
+                endpoint.rebind_abstract(cap(socket))
+            }
         };
         result.map_err(|_| HysteriaError::Connect)
     }
@@ -414,6 +465,12 @@ impl HysteriaClient {
         tls: &TlsConnector,
         auth: HeaderValue,
     ) -> Result<Self, HysteriaError> {
+        let windows = super::mobile::Windows::acquire(&config.quic)?;
+        let datagram_buffer = if windows.is_some() {
+            super::mobile::DATAGRAM_QUEUE
+        } else {
+            QUIC_DATAGRAM_BUFFER
+        };
         let tls_config = tls
             .h3_client_config_for(&config.tls, b"h3", config.quic.chrome_parrot)
             .map_err(|_| HysteriaError::TlsConfiguration)?;
@@ -461,11 +518,7 @@ impl HysteriaClient {
                 network_changes: None,
             },
             b"h3",
-            Some((
-                QUIC_DATAGRAM_BUFFER,
-                QUIC_DATAGRAM_BUFFER,
-                QUIC_DATAGRAM_FRAME_SIZE,
-            )),
+            Some((datagram_buffer, datagram_buffer, QUIC_DATAGRAM_FRAME_SIZE)),
             Some(&config.carrier),
             session.clone(),
             Some(&switch),
@@ -477,7 +530,9 @@ impl HysteriaClient {
             }
             _ => HysteriaError::Connect,
         })?;
-        connection.set_send_window(QUIC_SEND_WINDOW_FLOOR);
+        if windows.is_none() {
+            connection.set_send_window(QUIC_SEND_WINDOW_FLOOR);
+        }
         let mut pending = Connecting {
             endpoint: Some(endpoint),
             connection,
@@ -489,9 +544,16 @@ impl HysteriaClient {
             .await
             .map_err(|_| HysteriaError::Authentication)?;
         let driver_connection = pending.connection.clone();
+        let mobile = windows.is_some();
+        let windows = Arc::new(Mutex::new(windows));
+        let driver_windows = Arc::clone(&windows);
         pending.driver = Some(tokio::spawn(async move {
             let _ = poll_fn(|cx| driver.poll_close(cx)).await;
             driver_connection.close(VarInt::from_u32(0x100), b"");
+            driver_windows
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
         }));
         let padding = random_padding(256, 2048);
         let request = Request::builder()
@@ -532,6 +594,8 @@ impl HysteriaClient {
         let shared = Arc::new(Shared {
             connection: Mutex::new(Some(pending.connection.clone())),
             send_window: QuicSendWindow::new(),
+            mobile,
+            windows,
             endpoint: Mutex::new(pending.endpoint.take()),
             auth_sender: Mutex::new(Some(sender)),
             h3_driver: pending.driver.take().expect("started H3 driver"),
@@ -569,7 +633,11 @@ impl HysteriaClient {
                     rebind.pending.store(false, Ordering::Release);
                 }
                 let Some(shared) = owner.upgrade() else { break };
-                if shared.rebind_socket().is_err() && requested {
+                let rebound = shared.rebind_socket();
+                if requested && rebound.is_ok() {
+                    shared.udp.path_changed();
+                }
+                if rebound.is_err() && requested {
                     // A scheduled hop failure retains the protected old path,
                     // matching Xray. A host network update cannot keep a stale carrier.
                     shared.close();

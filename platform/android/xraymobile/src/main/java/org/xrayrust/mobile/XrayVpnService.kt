@@ -1,6 +1,8 @@
 package org.xrayrust.mobile
 
 import android.Manifest
+import android.app.ActivityManager
+import android.content.ComponentCallbacks2
 import android.content.pm.PackageManager
 import android.content.pm.PackageManager.NameNotFoundException
 import android.net.ConnectivityManager
@@ -22,7 +24,8 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.concurrent.Callable
 import java.util.concurrent.Executor
-import java.util.concurrent.ExecutorService
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
 import java.util.concurrent.SynchronousQueue
@@ -32,6 +35,12 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+
+// UI_HIDDEN and BACKGROUND on their own indicate a visibility change.
+@Suppress("DEPRECATION")
+internal fun isXrayMemoryWarning(level: Int): Boolean =
+    level in ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW until ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+        level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
 
 enum class XrayTunBackend {
     FileDescriptor,
@@ -574,7 +583,12 @@ open class XrayVpnService : VpnService() {
     )
     private val dnsBootstrapResolver = BoundedAndroidDnsBootstrapResolver()
     private val networkControlLock = Any()
-    private var networkControlWorker: ExecutorService? = null
+    private var networkControlWorker: ScheduledExecutorService? = null
+
+    // Only the serial control worker writes this state and owns the timer.
+    // The start worker checks the flag after publishing a replacement core.
+    @Volatile private var pressureActive = false
+    private var pressureRecovery: ScheduledFuture<*>? = null
 
     // Set by onDestroy before the workers shut down; a late start worker must not recreate them.
     @Volatile
@@ -865,6 +879,9 @@ open class XrayVpnService : VpnService() {
                 session.shutdown()
                 return XrayTunnelStartOutcome.Cancelled
             } else {
+                if (pressureActive) {
+                    runCatching { networkControlExecutor().execute { applyMemoryPressure() } }
+                }
                 return XrayTunnelStartOutcome.Started(session)
             }
         } catch (error: Throwable) {
@@ -971,6 +988,60 @@ open class XrayVpnService : VpnService() {
 
     fun protectSocket(fd: Int): Boolean = protect(fd)
 
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (isXrayMemoryWarning(level)) memoryWarning()
+    }
+
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        memoryWarning()
+    }
+
+    private fun memoryWarning() {
+        // Never block a platform callback on a core being stopped. A
+        // concurrent onDestroy may already have shut the executor down.
+        runCatching {
+            val worker = networkControlExecutor()
+            worker.execute {
+                if (destroyed) return@execute
+                pressureActive = true
+                applyMemoryPressure()
+                pressureRecovery?.cancel(false)
+                schedulePressureCheck(worker)
+            }
+        }
+    }
+
+    private fun schedulePressureCheck(worker: ScheduledExecutorService) {
+        pressureRecovery = worker.schedule({
+            if (!destroyed) {
+                val low = runCatching {
+                    val state = ActivityManager.MemoryInfo()
+                    getSystemService(ActivityManager::class.java)?.getMemoryInfo(state)
+                    state.lowMemory
+                }.getOrDefault(false)
+                if (low) {
+                    schedulePressureCheck(worker)
+                } else {
+                    pressureActive = false
+                    pressureRecovery = null
+                    applyMemoryPressure()
+                }
+            }
+        }, 30, TimeUnit.SECONDS)
+    }
+
+    private fun applyMemoryPressure() {
+        val session = lifecycle.runningSession() ?: return
+        if (!session.active.get() || !XrayCore.ffiInfo().supportsMemoryPressure()) return
+        // setMemoryPressure uses the same shared handle lock as networkChanged.
+        // The session may have stopped since runningSession() returned.
+        runCatching { session.core.setMemoryPressure(pressureActive) }
+    }
+
     override fun onDestroy() {
         destroyed = true
         stopXrayTunnel()
@@ -1032,9 +1103,9 @@ open class XrayVpnService : VpnService() {
     }
 
     // Created on first use; after onDestroy the start is cancelled instead of leaking a new worker.
-    private fun networkControlExecutor(): ExecutorService = synchronized(networkControlLock) {
+    private fun networkControlExecutor(): ScheduledExecutorService = synchronized(networkControlLock) {
         if (destroyed) throw XrayStartCancelledException()
-        networkControlWorker ?: Executors.newSingleThreadExecutor { runnable ->
+        networkControlWorker ?: Executors.newSingleThreadScheduledExecutor { runnable ->
             Thread(runnable, "xray-vpn-network").apply { isDaemon = true }
         }.also { networkControlWorker = it }
     }

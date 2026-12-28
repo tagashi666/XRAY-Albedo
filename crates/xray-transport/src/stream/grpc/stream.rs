@@ -11,10 +11,12 @@
 //! once per call, which is the seam the pool splits on — it keeps the
 //! connection and repeats the call.
 
+use crate::mobile_budget::{Category, Reservation};
+use crate::stream::xhttp::read_gate::StreamUnread;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{ready, Context, Poll};
 
 use bytes::Bytes;
@@ -62,8 +64,10 @@ enum Downlink {
 /// `RecvStream` sends nothing at all. Owning the pair is what makes dropping
 /// this struct tell the peer the call is over.
 pub struct GrpcStream {
-    downlink: Downlink,
-    uplink: SendStream<Bytes>,
+    downlink: Arc<Mutex<Downlink>>,
+    uplink: Arc<Mutex<SendStream<Bytes>>>,
+    unread: Option<StreamUnread>,
+    read_charge: Option<Reservation>,
     decoder: HunkDecoder,
     /// A decoded `Hunk` payload part-way through being handed to the caller.
     ///
@@ -199,9 +203,37 @@ impl GrpcStream {
         driver: Arc<H2ConnectionDriver>,
         open_call: OpenCall,
     ) -> Self {
+        let unread = driver
+            .mobile
+            .as_ref()
+            .map(|m| m.streams.register(uplink.stream_id().as_u32()));
+        let downlink = Arc::new(Mutex::new(Downlink::Awaiting(response)));
+        let uplink = Arc::new(Mutex::new(uplink));
+        let read_charge = unread.as_ref().map(|unread| {
+            let tx = Arc::downgrade(&uplink);
+            let rx = Arc::downgrade(&downlink);
+            unread.on_reset(Box::new(move |_| {
+                if let Some(tx) = tx.upgrade() {
+                    tx.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .send_reset(h2::Reason::CANCEL);
+                }
+                if let Some(rx) = rx.upgrade() {
+                    *rx.lock().unwrap_or_else(|e| e.into_inner()) = Downlink::Rejected(
+                        "gRPC reader stalled with the mobile read gate closed".to_owned(),
+                    );
+                }
+            }));
+            driver
+                .budget
+                .try_reserve(Category::Grpc, 0)
+                .expect("empty reservation")
+        });
         Self {
-            downlink: Downlink::Awaiting(response),
+            downlink,
             uplink,
+            unread,
+            read_charge,
             decoder: HunkDecoder::new(mode),
             pending_read: Vec::new(),
             pending_read_pos: 0,
@@ -258,6 +290,19 @@ impl GrpcStream {
         self.driver.is_finished()
     }
 
+    fn fail_budget(&mut self) -> io::Error {
+        *self.downlink.lock().unwrap_or_else(|e| e.into_inner()) =
+            Downlink::Rejected("gRPC decoder budget exhausted".to_owned());
+        self.uplink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send_reset(h2::Reason::CANCEL);
+        self.decoder.discard();
+        self.read_charge = None;
+        self.unread = None;
+        io::ErrorKind::OutOfMemory.into()
+    }
+
     fn deliver(&mut self, output: &mut ReadBuf<'_>) -> bool {
         let remaining = &self.pending_read[self.pending_read_pos..];
         let take = remaining.len().min(output.remaining());
@@ -270,6 +315,9 @@ impl GrpcStream {
         if self.pending_read_pos == self.pending_read.len() {
             self.pending_read = Vec::new();
             self.pending_read_pos = 0;
+            if let Some(charge) = &mut self.read_charge {
+                charge.shrink_to(self.decoder.retained());
+            }
         }
         true
     }
@@ -328,8 +376,12 @@ impl GrpcStream {
         preserve_accepted_input: bool,
     ) -> Poll<io::Result<Uplink>> {
         while !self.pending_write.is_empty() {
-            self.uplink.reserve_capacity(self.pending_write.len());
-            let granted = match ready!(self.uplink.poll_capacity(cx)) {
+            let capacity = {
+                let mut tx = self.uplink.lock().unwrap_or_else(|e| e.into_inner());
+                tx.reserve_capacity(self.pending_write.len());
+                tx.poll_capacity(cx)
+            };
+            let granted = match ready!(capacity) {
                 Some(Ok(granted)) => granted,
                 Some(Err(error)) => return Poll::Ready(Err(h2_io_error("uplink stalled", &error))),
                 None => return Poll::Ready(Ok(Uplink::Closed)),
@@ -342,6 +394,8 @@ impl GrpcStream {
                 self.remember_accepted_input();
             }
             self.uplink
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .send_data(self.pending_write.split_to(take), false)
                 .map_err(|error| h2_io_error("could not send a Hunk", &error))?;
             self.pending_write_started = true;
@@ -412,7 +466,8 @@ impl GrpcStream {
     /// Waits for the trailers the end of the h2 stream may have behind it, and
     /// hands them to [`Self::finish_downlink`].
     fn poll_finish_downlink(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let Downlink::Reading(recv) = &mut self.downlink else {
+        let mut downlink = self.downlink.lock().unwrap_or_else(|e| e.into_inner());
+        let Downlink::Reading(recv) = &mut *downlink else {
             // Unreachable: only the reading arm can report the end of data.
             // `eof` is still set rather than left alone, because the caller
             // treats `Ok(())` with nothing delivered as end of stream and
@@ -429,6 +484,7 @@ impl GrpcStream {
         // `Downlink`.
         let trailers = ready!(recv.poll_trailers(cx))
             .map_err(|error| h2_io_error("could not read the gRPC trailers", &error))?;
+        drop(downlink);
 
         // Kept rather than passed straight on, because this call is the only
         // one that ever yields them — see [`Self::trailers`]. Guarded so that a
@@ -749,8 +805,20 @@ impl AsyncRead for GrpcStream {
                 // returns `(0, nil)` (`hunkconn.go:91-105`). `Ok(0)` from an
                 // `AsyncRead` means EOF, so it must never reach the caller —
                 // ask for the next message instead.
-                Some(payload) if payload.is_empty() => continue,
+                Some(payload) if payload.is_empty() => {
+                    if let Some(charge) = &mut this.read_charge {
+                        charge.shrink_to(this.decoder.retained());
+                    }
+                    continue;
+                }
                 Some(payload) => {
+                    if let Some(charge) = &mut this.read_charge {
+                        let needed = this.decoder.retained() + payload.capacity();
+                        if !charge.try_grow(needed.saturating_sub(charge.bytes())) {
+                            return Poll::Ready(Err(this.fail_budget()));
+                        }
+                        charge.shrink_to(needed);
+                    }
                     this.pending_read = payload;
                     this.pending_read_pos = 0;
                     continue;
@@ -758,7 +826,8 @@ impl AsyncRead for GrpcStream {
                 None => {}
             }
 
-            let recv = match &mut this.downlink {
+            let mut downlink = this.downlink.lock().unwrap_or_else(|e| e.into_inner());
+            let recv = match &mut *downlink {
                 Downlink::Awaiting(response) => {
                     let response = ready!(Pin::new(response).poll(cx))
                         .map_err(|error| h2_io_error("no gRPC response", &error))?;
@@ -766,7 +835,7 @@ impl AsyncRead for GrpcStream {
                     if let Err(reason) = validate_response_head(head.status, &head.headers) {
                         // Drop the receive half and retain only the verdict.
                         // In particular, no queued DATA reaches the decoder.
-                        this.downlink = Downlink::Rejected(reason);
+                        *downlink = Downlink::Rejected(reason);
                         continue;
                     }
                     // `is_end_stream()` is exactly "this header block carried
@@ -782,7 +851,7 @@ impl AsyncRead for GrpcStream {
                     // `the_reset_behind_a_trailers_only_response` is for.
                     this.head_ended_the_call = body.is_end_stream();
                     this.response_head = Some(head.headers);
-                    this.downlink = Downlink::Reading(body);
+                    *downlink = Downlink::Reading(body);
                     continue;
                 }
                 Downlink::Rejected(reason) => {
@@ -793,17 +862,28 @@ impl AsyncRead for GrpcStream {
 
             match ready!(recv.poll_data(cx)) {
                 Some(Ok(chunk)) => {
-                    // The window has to be handed back explicitly or the peer
-                    // stalls the moment it has sent 65535 bytes, which is the
-                    // connection and stream default. h2 releases the stream
-                    // and connection windows together here.
+                    // Move the chunk under the decoder's quota *before*
+                    // returning h2 credit. Waiting for the whole Hunk first
+                    // would deadlock at 65,535 bytes on the opening window.
+                    if let Some(charge) = &mut this.read_charge {
+                        if !this.decoder.push_charged(&chunk, charge) {
+                            drop(downlink);
+                            return Poll::Ready(Err(this.fail_budget()));
+                        }
+                    } else {
+                        this.decoder.push(&chunk);
+                    }
                     recv.flow_control()
                         .release_capacity(chunk.len())
                         .map_err(|error| h2_io_error("could not release the window", &error))?;
-                    this.decoder.push(&chunk);
+                    drop(downlink);
+                    if let Some(unread) = &this.unread {
+                        unread.consumed(chunk.len());
+                    }
                     this.downlink_carried_data = true;
                 }
                 Some(Err(error)) => {
+                    drop(downlink);
                     if !this.the_reset_behind_a_trailers_only_response(&error) {
                         return Poll::Ready(Err(h2_io_error("downlink failed", &error)));
                     }
@@ -817,6 +897,7 @@ impl AsyncRead for GrpcStream {
                 // those trailers have been taken. `data()` yielding `None` is
                 // the only end there is.
                 None => {
+                    drop(downlink);
                     ready!(this.poll_finish_downlink(cx))?;
                     return Poll::Ready(Ok(()));
                 }
@@ -867,7 +948,10 @@ impl AsyncWrite for GrpcStream {
             // `reserve_capacity` is a total, not an increment. Restating zero
             // releases any capacity h2 assigned between the cancelled poll and
             // this one before the replacement makes its own reservation.
-            this.uplink.reserve_capacity(0);
+            this.uplink
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reserve_capacity(0);
             this.pending_write = Bytes::new();
             this.accepted = None;
             this.accepted_input = None;
@@ -944,7 +1028,8 @@ impl AsyncWrite for GrpcStream {
         ready!(this.poll_drain_uplink_for_end_of_call(cx))?;
 
         if !this.send_closed {
-            if let Err(error) = this.uplink.send_data(Bytes::new(), true) {
+            let mut uplink = this.uplink.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(error) = uplink.send_data(Bytes::new(), true) {
                 // Which failure this was is asked of the stream, not of the
                 // error: h2 keeps `Error::Kind` private and offers no accessor
                 // for the `UserError` inside it, while `reason`, `is_reset`
@@ -958,7 +1043,7 @@ impl AsyncWrite for GrpcStream {
                 // illegal", which must keep surfacing. The pre-check is the
                 // wrong way round on purpose: it would register a waker on
                 // every clean shutdown to catch a case that never happened.
-                if this.uplink.poll_reset(cx).is_pending() {
+                if uplink.poll_reset(cx).is_pending() {
                     return Poll::Ready(Err(h2_io_error(
                         "could not half-close the gRPC call",
                         &error,

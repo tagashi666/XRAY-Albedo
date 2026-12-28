@@ -49,6 +49,7 @@ fn ffi_header_declares_lifecycle_error_and_tun_abi() {
         "xray_core_close_connection",
         "xray_core_rebind_wireguard",
         "xray_core_rebind_hysteria",
+        "xray_core_set_memory_pressure",
         "xray_core_network_changed",
         "xray_core_probe_outbound_url",
         "xray_core_cancel_outbound_probes",
@@ -155,8 +156,10 @@ fn ffi_header_declares_lifecycle_error_and_tun_abi() {
     ));
     assert!(header.contains("  uint64_t udp_oversize_datagrams;\n  /* ABI 1.19: TUN path counters"));
     assert!(header.contains(
-        "  uint64_t tun_loop_turns;\n  uint64_t tun_stack_polls;\n  uint64_t tun_fd_read_calls;\n  uint64_t tun_fd_read_would_block;\n  uint64_t tun_fd_write_calls;\n} XrayTunStats;"
+        "  uint64_t tun_loop_turns;\n  uint64_t tun_stack_polls;\n  uint64_t tun_fd_read_calls;\n  uint64_t tun_fd_read_would_block;\n  uint64_t tun_fd_write_calls;\n"
     ));
+    assert!(header.contains("  uint64_t tcp_listeners;\n  uint64_t tcp_opening;\n"));
+    assert!(header.contains("  uint64_t grpc_budget_bytes;\n} XrayTunStats;"));
 }
 
 #[test]
@@ -1325,6 +1328,7 @@ const EXPORTED_SYMBOLS: &[&str] = &[
     "xray_core_close_connection",
     "xray_core_rebind_wireguard",
     "xray_core_rebind_hysteria",
+    "xray_core_set_memory_pressure",
     "xray_core_network_changed",
     "xray_core_probe_outbound_url",
     "xray_core_cancel_outbound_probes",
@@ -1479,6 +1483,7 @@ static void use_xray_ffi_api(void) {
   (void)xray_core_close_connection(handle, 1, &error);
   (void)xray_core_rebind_wireguard(handle, &stats_probe, &error);
   (void)xray_core_rebind_hysteria(handle, &stats_probe, &error);
+  (void)xray_core_set_memory_pressure(handle, 1, &error);
   (void)xray_core_network_changed(handle, &stats_probe, &stats_probe, &error);
   {
     uint64_t probe_delay_ms = 0;

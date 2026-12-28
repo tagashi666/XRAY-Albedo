@@ -12,6 +12,91 @@ fn config() -> Config {
     }
 }
 
+#[test]
+fn mobile_send_reservations_follow_bytes_until_ack_even_after_retransmit() {
+    for budget in [Budget::mobile(), Budget::low_memory()] {
+        for count in [24, 48] {
+            budget.sync_scope(|| {
+                let mut clients: Vec<_> = (0..count).map(|_| Engine::new(7, config())).collect();
+                for client in &mut clients {
+                    client.write(&[7; 8192]).unwrap();
+                    client.flush(0);
+                    drop_out(client); // drop every packet on the first attempt
+                }
+                let held = budget.snapshot().used;
+                assert!(held >= count * 8192);
+                for client in &mut clients {
+                    let before = budget.snapshot().used;
+                    client.flush(101);
+                    assert_eq!(before, budget.snapshot().used);
+                    let mut peer = Engine::new(7, config());
+                    deliver(client, &mut peer, 102);
+                    assert_eq!(read_all(&mut peer).unwrap(), [7; 8192]);
+                    peer.flush(103);
+                    deliver(&mut peer, client, 104);
+                    assert!(budget.snapshot().used < before);
+                }
+                assert_eq!(budget.snapshot().used, 0);
+                for client in &mut clients {
+                    let _ = client.write(&[5; 128 * 1024]);
+                }
+                assert!(budget.snapshot().used <= budget.limit(Category::KcpTx));
+                assert!(budget.snapshot().denied > 0);
+                for client in &mut clients {
+                    client.abort(105);
+                }
+                assert_eq!(budget.snapshot().used, 0);
+            });
+        }
+    }
+}
+
+#[test]
+fn mobile_receive_keeps_missing_segment_room_and_charges_the_unread_tail() {
+    let budget = Budget::low_memory();
+    budget.sync_scope(|| {
+        let (mut client, mut peer) = pair();
+        let data: Vec<_> = (0..6000).map(|i| (i % 251) as u8).collect();
+        client.write(&data).unwrap();
+        client.flush(0);
+        let mut segments = drop_out(&mut client);
+        let missing = segments.remove(0);
+        peer.input(segments.clone(), 1);
+        let used = || budget.snapshot().by_category[Category::KcpRx as usize];
+        let held = used();
+        assert!(held > 0);
+        peer.input(segments, 2);
+        assert_eq!(used(), held);
+        let full = budget
+            .try_reserve(Category::KcpRx, budget.limit(Category::KcpRx) - held)
+            .unwrap();
+        peer.input(vec![missing], 3);
+        let mut first = [0; 31];
+        assert_eq!(peer.read(&mut first), Some(31));
+        assert_eq!(first, data[..31]);
+        drop(full);
+        assert_eq!(used(), held);
+        assert_eq!(read_all(&mut peer).unwrap(), data[31..]);
+        assert_eq!(used(), 0);
+    });
+    assert_eq!(budget.snapshot().used, 0);
+}
+
+#[test]
+fn mobile_cancelled_reader_releases_fragments_and_cannot_refill_during_close() {
+    let budget = Budget::mobile();
+    budget.sync_scope(|| {
+        let (mut client, mut peer) = pair();
+        client.write(&[1; 8192]).unwrap();
+        client.flush(0);
+        let sent = deliver(&mut client, &mut peer, 1);
+        assert!(budget.snapshot().by_category[Category::KcpRx as usize] > 0);
+        peer.close(2);
+        peer.input(sent, 3);
+        assert_eq!(budget.snapshot().by_category[Category::KcpRx as usize], 0);
+    });
+}
+
 fn pair() -> (Engine, Engine) {
     (Engine::new(7, config()), Engine::new(7, config()))
 }

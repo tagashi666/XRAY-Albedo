@@ -362,6 +362,7 @@ impl GrpcConnectionPool {
     ) {
         let pool = Arc::clone(self);
         let network_changes = dialer.network_changes().clone();
+        let budget = dialer.mobile_budget().clone();
         tokio::spawn(async move {
             let timeout = pool.cold_dial_timeout;
             // Followed from before the dial, so no change is missed between
@@ -377,7 +378,7 @@ impl GrpcConnectionPool {
                         TlsAlpnPolicy::Http2,
                     )
                     .await?;
-                h2_handshake(io, &config).await
+                budget.scope(h2_handshake(io, &config)).await
             });
             let dialled = tokio::select! {
                 dialled = dial => dialled,
@@ -467,7 +468,7 @@ impl GrpcConnectionPool {
         generation: u64,
     ) {
         let pool = Arc::downgrade(self);
-        let timeout = self.connection_idle_timeout;
+        let timeout = idle.idle_timeout(self.connection_idle_timeout);
         tokio::spawn(async move {
             let mut following = true;
             loop {

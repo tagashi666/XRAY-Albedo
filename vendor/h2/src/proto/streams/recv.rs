@@ -1050,7 +1050,11 @@ impl Recv {
         // * Normal drop without reading: buf=in_flight -> full release
         if to_release > 0 {
             stream.in_flight_recv_data -= to_release;
-            self.release_connection_capacity(to_release, task);
+            // RecvStream can drop before the final flow-control handle.
+            // In arrival mode recv_data already refunded these DATA bytes.
+            if !self.refund_on_arrival {
+                self.release_connection_capacity(to_release, task);
+            }
         }
     }
 
@@ -1574,6 +1578,45 @@ mod tests {
         assert_eq!(recv.flow.available().as_size(), available);
         assert_eq!(recv.flow.window_size(), window_size - 1101);
         assert_eq!(recv.connection_unclaimed(), Some(1101));
+    }
+
+    #[test]
+    fn dropping_unread_data_returns_connection_credit_exactly_once() {
+        for refund in [false, true] {
+            let mut cfg = config();
+            cfg.local_refund_on_arrival = refund;
+            let mut recv = Recv::new(peer::Dyn::Client, &cfg);
+            let mut counts = Counts::new(peer::Dyn::Client, &cfg);
+            let mut store = Store::new();
+            let key = open_stream(&mut recv, &mut store);
+            let mut stream = store.resolve(key);
+            let available = recv.flow.available().as_size();
+            let window = recv.flow.window_size();
+
+            for len in [100, 1001] {
+                recv.recv_data(data(len), &mut stream).unwrap();
+                assert!(counts.record_data_frame(len).is_ok());
+            }
+            // The caller took the first frame and released only 40 bytes.
+            let first = stream.pending_recv.pop_front(&mut recv.buffer);
+            assert!(matches!(first, Some(Event::Data(_))));
+            counts.release_data_frame(100);
+            recv.release_capacity(40, &mut stream, &mut None).unwrap();
+
+            // RecvStream drops before the last flow-control handle.
+            recv.clear_recv_buffer(&mut stream, &mut None, &mut counts);
+            assert!(stream.pending_recv.is_empty());
+            assert_eq!(stream.in_flight_recv_data, 60);
+            let held = if refund { 0 } else { 60 };
+            assert_eq!(recv.in_flight_data, held);
+            assert_eq!(recv.flow.available().as_size(), available - held);
+
+            recv.release_closed_capacity(&mut stream, &mut None, &mut counts);
+            assert_eq!(stream.in_flight_recv_data, 0);
+            assert_eq!(recv.in_flight_data, 0);
+            assert_eq!(recv.flow.available().as_size(), available);
+            assert_eq!(recv.flow.window_size(), window - 1101);
+        }
     }
 
     #[test]

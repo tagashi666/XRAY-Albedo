@@ -9,6 +9,11 @@ android {
     defaultConfig {
         applicationId = "org.xrayrust.devicehost"
         minSdk = 24
+        // A local phone kit may contain only the arm64 library. Avoid IDE
+        // injected ABI options, which also mark the APK as testOnly.
+        if (providers.gradleProperty("albedoArm64Only").orNull == "true") {
+            ndk { abiFilters += "arm64-v8a" }
+        }
         targetSdk = 35
         manifestPlaceholders["deviceProbePackage"] = "org.xrayrust.deviceprobe"
         manifestPlaceholders["hostLabel"] = "Xray Device Gate"

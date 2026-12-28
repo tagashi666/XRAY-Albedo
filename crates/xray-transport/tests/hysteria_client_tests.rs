@@ -36,6 +36,8 @@ enum Mode {
     Sink,
     /// Accepts every TCP stream and holds it until the connection ends.
     Hold,
+    /// Keep a full downlink window on every stream until the peer reads.
+    StalledDownloads,
 }
 
 struct Mock {
@@ -158,6 +160,18 @@ impl Mock {
                         .await
                         .unwrap();
                     send.finish().unwrap();
+                }
+            }
+            if matches!(mode, Mode::StalledDownloads) {
+                while let Ok((mut send, recv)) = connection.accept_bi().await {
+                    tokio::spawn(async move {
+                        let _recv = recv;
+                        if send.write_all(&[0; 3]).await.is_ok() {
+                            let _ = send.write_all(&[0x5a; 32 * 1024]).await;
+                            let _ = send.finish();
+                            let _ = send.stopped().await;
+                        }
+                    });
                 }
             }
             if matches!(mode, Mode::Hold) {
@@ -334,6 +348,40 @@ async fn tcp_response_deadline_resets_stream_and_releases_slot() {
         Err(HysteriaError::Timeout)
     ));
     client.close();
+}
+
+#[tokio::test]
+async fn mobile_hy2_sixteen_stalled_downloads_still_allow_a_live_stream() {
+    use xray_transport::mobile_budget::{Budget, Category};
+    for budget in [Budget::mobile(), Budget::low_memory()] {
+        for chrome_parrot in [false, true] {
+            let (server, tls) = Mock::start(Mode::StalledDownloads);
+            let mut config = server.config();
+            config.quic.chrome_parrot = chrome_parrot;
+            let client = budget
+                .scope(HysteriaClient::connect(config, &tls))
+                .await
+                .unwrap();
+            let baseline = budget.snapshot().used;
+            assert!(baseline > 0);
+            timeout(DEADLINE, async {
+                let mut stalled = Vec::new();
+                for _ in 0..16 {
+                    stalled.push(client.open_tcp(&target()).await.unwrap());
+                }
+                let mut victim = client.open_tcp(&target()).await.unwrap();
+                let mut bytes = vec![0; 32 * 1024];
+                victim.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(bytes, vec![0x5a; bytes.len()]);
+                assert!(budget.snapshot().used > baseline);
+                assert!(budget.snapshot().peak <= budget.limit(Category::Hy2));
+            })
+            .await
+            .unwrap();
+            client.close();
+            assert_eq!(budget.snapshot().used, 0);
+        }
+    }
 }
 
 #[tokio::test]

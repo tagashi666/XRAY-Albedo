@@ -28,7 +28,7 @@ use http::{header, HeaderName, HeaderValue, Method, Request, Version};
 use rand::{rngs::OsRng, RngCore};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
-use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
+use tokio::sync::{oneshot, watch, Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use xray_routing::Target;
@@ -39,7 +39,8 @@ use super::h1::{start_chunked_request, start_fixed_request, H1Error, H1Request, 
 use super::h2::{connect_h2_with_options, H2Client, H2Error, H2ReceiveWindow, H2ResponseBody};
 use super::h2_params::{decode_h2_params, H2ClientParams};
 use super::h3::{
-    connect_h3_candidates, H3Client, H3ConnectConfig, H3Error, H3QuicConfig, H3ResponseBody,
+    connect_h3_candidates, mobile_connection_limit, H3Client, H3ConnectConfig, H3Error,
+    H3QuicConfig, H3ResponseBody,
 };
 use super::padding::draw_range;
 use super::request::{
@@ -47,7 +48,8 @@ use super::request::{
     XhttpRequestError, XhttpStreamBody,
 };
 use super::session::{generate_session_id, XhttpSessionIdError};
-use super::uplink_pipe::{packet_pipe, PacketPipeReader};
+use super::uplink_pipe::{packet_pipe, packet_pipe_with_budget, Packet, PacketPipeReader};
+use crate::mobile_budget::{Budget, Reservation};
 use crate::{
     utls_tls::TlsAlpnPolicy, BoxedTransportStream, ConnectorConfig, HappyEyeballsConfig,
     TransportDialer, TransportError, TransportStream,
@@ -84,6 +86,7 @@ type OpenReadFuture =
 #[derive(Debug)]
 struct PreparedRequest {
     request: XhttpRequest,
+    reservation: Option<Reservation>,
     /// True only when this transport inserted `Accept-Encoding: gzip`.
     /// Keeping this separate from the headers is security- and parity-
     /// relevant: an explicit non-empty caller header must never trigger
@@ -304,6 +307,7 @@ impl XhttpTransport {
         let xmux = Arc::new(XmuxManager::new(
             xmux_policy,
             H2PoolSettings {
+                budget: Budget::current(),
                 window: H2ReceiveWindow::for_config(&config, crate::memory_class()),
                 params_raw: config.h2_params.clone(),
                 stream_window_configured: config.h2_stream_receive_window_configured,
@@ -693,7 +697,7 @@ impl XhttpTransport {
                 )
             }
             XhttpHttpVersion::Http3 => {
-                let checkout = client.h3_client(dial.http3()?).await?;
+                let checkout = client.h3_client(dial.http3()?, H3Leg::Download).await?;
                 let request = h3_request(&prepared.request, &self.endpoint, None)?;
                 let (upload, pending) = checkout.client.start_streaming(request).await?;
                 let opening: OpenReadFuture = Box::pin(async move {
@@ -792,7 +796,7 @@ impl XhttpTransport {
             }
             XhttpHttpVersion::Http3 => {
                 let monitor_client = Arc::clone(&client);
-                let checkout = client.h3_client(dial.http3()?).await?;
+                let checkout = client.h3_client(dial.http3()?, H3Leg::Upload).await?;
                 let request = h3_request(&prepared.request, &self.endpoint, None)?;
                 let (upload, pending) = checkout.client.start_streaming(request).await?;
                 let monitor_failure = Arc::clone(&failure);
@@ -850,7 +854,20 @@ impl XhttpTransport {
         let response_cap = usize::try_from(self.config.max_buffered_posts)
             .map_err(|_| XhttpTransportError::WorkerLimitTooLarge)?
             .clamp(PACKET_RESPONSE_CAP_FALLBACK, MAX_PACKET_RESPONSE_TASKS);
-        let (uplink, worker_input) = packet_pipe(max_packet);
+        let budget = &self.xmux.h2_settings.budget;
+        let mobile = budget.is_mobile() && self.http_version != XhttpHttpVersion::Http1;
+        let (uplink, worker_input) = if mobile {
+            packet_pipe_with_budget(max_packet, Some(budget.clone()))
+        } else {
+            packet_pipe(max_packet)
+        };
+        // Status-only responses have no POST body but still own a request
+        // task and a transport stream until they are drained.
+        let response_cap = if mobile {
+            response_cap.min(if budget.is_low_memory() { 2 } else { 4 })
+        } else {
+            response_cap
+        };
         let worker_failure = Arc::clone(&failure);
         let response_failure = Arc::clone(&failure);
         let transport = self.clone();
@@ -913,7 +930,7 @@ impl XhttpTransport {
                 (opening, vec![checkout.activity])
             }
             XhttpHttpVersion::Http3 => {
-                let checkout = client.h3_client(dial.http3()?).await?;
+                let checkout = client.h3_client(dial.http3()?, H3Leg::Download).await?;
                 let request = h3_request(&prepared.request, &self.endpoint, None)?;
                 let pending = checkout.client.start_fixed(request, Bytes::new()).await?;
                 let opening: OpenReadFuture = Box::pin(async move {
@@ -986,7 +1003,9 @@ impl XhttpTransport {
                         packet_response_result(completed)?;
                     }
 
-                    let Some(body) = take_packet_input(&mut input, &mut responses).await? else {
+                    let Some((body, reservation)) =
+                        take_packet_input(&mut input, &mut responses).await?
+                    else {
                         while !responses.is_empty() {
                             join_packet_response(&mut responses).await?;
                         }
@@ -999,7 +1018,8 @@ impl XhttpTransport {
                         &mut rotated_upload_usage,
                     )
                     .await?;
-                    let request = self.compose_packet(&session, &sequence.to_string(), body)?;
+                    let mut request = self.compose_packet(&session, &sequence.to_string(), body)?;
+                    request.reservation = reservation;
                     sequence = sequence.wrapping_add(1);
                     let (uploaded, uploaded_rx) = oneshot::channel();
                     let transport = self.clone();
@@ -1186,7 +1206,7 @@ impl XhttpTransport {
         mut prepared: PreparedRequest,
         uploaded: oneshot::Sender<Result<(), StoredFailure>>,
     ) -> Result<(), XhttpTransportError> {
-        let body = take_fixed_packet_body(&mut prepared.request)?;
+        let body = take_fixed_packet_body(&mut prepared.request, prepared.reservation.take())?;
         let auto_gzip = prepared.auto_gzip;
         let exchange = async {
             let mut force_fresh = false;
@@ -1319,9 +1339,9 @@ impl XhttpTransport {
         mut prepared: PreparedRequest,
         uploaded: oneshot::Sender<Result<(), StoredFailure>>,
     ) -> Result<(), XhttpTransportError> {
-        let body = take_fixed_packet_body(&mut prepared.request)?;
+        let body = take_fixed_packet_body(&mut prepared.request, prepared.reservation.take())?;
         let auto_gzip = prepared.auto_gzip;
-        let checkout = match client.h3_client(dial).await {
+        let checkout = match client.h3_client(dial, H3Leg::Upload).await {
             Ok(checkout) => checkout,
             Err(error) => {
                 let _ = uploaded.send(Err(StoredFailure::from_error(&error)));
@@ -1336,7 +1356,13 @@ impl XhttpTransport {
             }
         };
         drop(prepared);
-        let (mut upload, pending) = match checkout.client.start_streaming(request).await {
+        let mut body = Some(body);
+        let packet = if self.xmux.h2_settings.budget.is_mobile() {
+            body.take()
+        } else {
+            None
+        };
+        let (mut upload, pending) = match checkout.client.start_with_packet(request, packet).await {
             Ok(exchange) => exchange,
             Err(error) => {
                 let error = XhttpTransportError::Http3(error);
@@ -1347,11 +1373,12 @@ impl XhttpTransport {
 
         let mut uploaded = Some(uploaded);
         let mut upload_future = Box::pin(async move {
-            upload
-                .write_all(&body)
-                .await
-                .map_err(XhttpTransportError::Io)?;
-            drop(body);
+            if let Some(body) = body {
+                upload
+                    .write_all(&body)
+                    .await
+                    .map_err(XhttpTransportError::Io)?;
+            }
             upload.shutdown().await.map_err(XhttpTransportError::Io)
         });
         let mut response_future = Box::pin(pending.open());
@@ -1409,7 +1436,11 @@ impl XhttpTransport {
             request.headers.set("Connection", "close");
         }
         let auto_gzip = prepare_auto_gzip(&mut request, true);
-        Ok(PreparedRequest { request, auto_gzip })
+        Ok(PreparedRequest {
+            request,
+            auto_gzip,
+            reservation: None,
+        })
     }
 
     fn compose_packet(
@@ -1432,7 +1463,11 @@ impl XhttpTransport {
         // pass through their transports and therefore receive auto-gzip.
         let auto_gzip =
             prepare_auto_gzip(&mut request, self.http_version != XhttpHttpVersion::Http1);
-        Ok(PreparedRequest { request, auto_gzip })
+        Ok(PreparedRequest {
+            request,
+            auto_gzip,
+            reservation: None,
+        })
     }
 
     fn draw(&self, range: super::config::NormalizedRange) -> Result<u32, XhttpTransportError> {
@@ -1540,10 +1575,32 @@ fn fixed_packet_body(request: &XhttpRequest) -> Result<&[u8], XhttpTransportErro
     }
 }
 
-fn take_fixed_packet_body(request: &mut XhttpRequest) -> Result<Bytes, XhttpTransportError> {
+// Bytes::split_to retains the same owner even when the H2 worker has
+// finished. Return its reservation only after the last queued slice leaves.
+struct ReservedBody {
+    body: Vec<u8>,
+    _reservation: Reservation,
+}
+
+impl AsRef<[u8]> for ReservedBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
+    }
+}
+
+fn take_fixed_packet_body(
+    request: &mut XhttpRequest,
+    reservation: Option<Reservation>,
+) -> Result<Bytes, XhttpTransportError> {
     match std::mem::replace(&mut request.body, XhttpRequestBody::None) {
         XhttpRequestBody::None => Ok(Bytes::new()),
-        XhttpRequestBody::Bytes(body) => Ok(Bytes::from(body)),
+        XhttpRequestBody::Bytes(body) => Ok(match reservation {
+            Some(held) => Bytes::from_owner(ReservedBody {
+                body,
+                _reservation: held,
+            }),
+            None => Bytes::from(body),
+        }),
         XhttpRequestBody::Streaming => Err(XhttpTransportError::BackgroundTask(
             "packet composer returned a streaming body".to_owned(),
         )),
@@ -1893,10 +1950,10 @@ async fn join_packet_response(
 async fn take_packet_input(
     input: &mut PacketPipeReader,
     responses: &mut JoinSet<Result<(), StoredFailure>>,
-) -> Result<Option<Vec<u8>>, XhttpTransportError> {
+) -> Result<Option<Packet>, XhttpTransportError> {
     loop {
         if responses.is_empty() {
-            return Ok(input.take().await);
+            return Ok(input.take_reserved().await);
         }
         tokio::select! {
             response = responses.join_next() => {
@@ -1907,7 +1964,7 @@ async fn take_packet_input(
                 })?;
                 packet_response_result(response)?;
             }
-            body = input.take() => {
+            body = input.take_reserved() => {
                 return Ok(body);
             }
         }
@@ -2475,7 +2532,11 @@ impl XmuxManager {
                 Arc::clone(&self.clock),
                 self.h2_idle_timeout,
             ),
-            h3_pool: H3Pool::new(Arc::clone(&self.clock), self.h2_idle_timeout),
+            h3_pool: H3Pool::new(
+                Arc::clone(&self.clock),
+                self.h2_idle_timeout,
+                self.h2_settings.budget.clone(),
+            ),
             open_usage: AtomicI32::new(0),
             left_usage: AtomicI32::new(left_usage),
             left_requests: AtomicI32::new(left_requests),
@@ -2531,8 +2592,12 @@ impl XmuxClient {
         self.h2_pool.fresh_client(dial).await
     }
 
-    async fn h3_client(&self, dial: XhttpH3Dial) -> Result<H3Checkout, XhttpTransportError> {
-        self.h3_pool.client(dial).await
+    async fn h3_client(
+        &self,
+        dial: XhttpH3Dial,
+        leg: H3Leg,
+    ) -> Result<H3Checkout, XhttpTransportError> {
+        self.h3_pool.client(dial, leg).await
     }
 }
 
@@ -2619,6 +2684,7 @@ impl H1Pool {
 
 #[derive(Clone)]
 struct H2PoolSettings {
+    budget: Budget,
     window: H2ReceiveWindow,
     params_raw: Option<String>,
     stream_window_configured: bool,
@@ -2660,6 +2726,7 @@ impl H2Checkout {
 }
 
 struct ConnectionLifecycle {
+    mobile_h3: Option<Box<H3Idle>>,
     active: AtomicUsize,
     retired: AtomicBool,
     last_idle: StdMutex<Instant>,
@@ -2671,6 +2738,7 @@ impl ConnectionLifecycle {
     fn new(clock: XhttpClock, activity_notify: Arc<tokio::sync::Notify>) -> Self {
         let now = clock();
         Self {
+            mobile_h3: None,
             active: AtomicUsize::new(0),
             retired: AtomicBool::new(false),
             last_idle: StdMutex::new(now),
@@ -2681,6 +2749,9 @@ impl ConnectionLifecycle {
 
     fn checkout(self: &Arc<Self>) -> ConnectionActivityLease {
         self.active.fetch_add(1, Ordering::AcqRel);
+        if let Some(idle) = &self.mobile_h3 {
+            lock_unpoisoned(&idle.timer).take();
+        }
         ConnectionActivityLease {
             lifecycle: Arc::clone(self),
         }
@@ -2715,6 +2786,9 @@ impl Drop for ConnectionActivityLease {
     fn drop(&mut self) {
         if self.lifecycle.active.fetch_sub(1, Ordering::AcqRel) == 1 {
             *lock_unpoisoned(&self.lifecycle.last_idle) = (self.lifecycle.clock)();
+            if let Some(idle) = &self.lifecycle.mobile_h3 {
+                idle.arm(&self.lifecycle);
+            }
         }
         self.lifecycle.activity_notify.notify_waiters();
     }
@@ -2829,9 +2903,16 @@ impl H2Pool {
     async fn fresh_client(&self, dial: XhttpDial) -> Result<H2Checkout, XhttpTransportError> {
         let (params, window, read_idle, connection_window) = self.connect_plan()?;
         let io = dial().await.map_err(XhttpTransportError::Dial)?;
-        let client = connect_h2_with_options(io, read_idle, window, connection_window, &params)
-            .await
-            .map_err(XhttpTransportError::Http2)?;
+        let client = connect_h2_with_options(
+            io,
+            read_idle,
+            window,
+            connection_window,
+            &params,
+            &self.h2_settings.budget,
+        )
+        .await
+        .map_err(XhttpTransportError::Http2)?;
         let lifecycle = Arc::new(ConnectionLifecycle::new(
             Arc::clone(&self.clock),
             Arc::clone(&self.activity_notify),
@@ -2861,10 +2942,11 @@ impl H2Pool {
         let state = Arc::clone(&self.state);
         let clock = Arc::clone(&self.clock);
         let activity_notify = Arc::clone(&self.activity_notify);
+        let budget = self.h2_settings.budget.clone();
         tokio::spawn(async move {
             let result = async {
                 let io = dial().await.map_err(XhttpTransportError::Dial)?;
-                connect_h2_with_options(io, read_idle, window, connection_window, &params)
+                connect_h2_with_options(io, read_idle, window, connection_window, &params, &budget)
                     .await
                     .map_err(XhttpTransportError::Http2)
             }
@@ -2947,7 +3029,94 @@ impl H2DialAttempt {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum H3Leg {
+    Download,
+    Upload,
+}
+
+/// A long-lived GET cannot consume an upload's place. This matters when
+/// the peer only accepts one bidirectional stream on a QUIC connection.
+struct H3Slots {
+    idle: Arc<Semaphore>,
+    handshakes: Arc<Semaphore>,
+    downloads: Arc<Semaphore>,
+    uploads: Arc<Semaphore>,
+}
+
+impl H3Slots {
+    fn for_core(budget: &Budget) -> Arc<Self> {
+        budget.shared(|| {
+            let count = mobile_connection_limit(budget);
+            let uploads = count / 5;
+            Arc::new(Self {
+                idle: Arc::new(Semaphore::new(if budget.is_low_memory() { 8 } else { 16 })),
+                handshakes: Arc::new(Semaphore::new(if budget.is_low_memory() { 4 } else { 8 })),
+                downloads: Arc::new(Semaphore::new(count - uploads)),
+                uploads: Arc::new(Semaphore::new(uploads)),
+            })
+        })
+    }
+
+    fn for_leg(&self, leg: H3Leg) -> Arc<Semaphore> {
+        match leg {
+            H3Leg::Download => self.downloads.clone(),
+            H3Leg::Upload => self.uploads.clone(),
+        }
+    }
+}
+
+struct H3Idle {
+    runtime: tokio::runtime::Handle,
+    state: std::sync::Weak<AsyncMutex<H3PoolState>>,
+    budget: Budget,
+    _slot: OwnedSemaphorePermit,
+    leg: H3Leg,
+    timeout: Duration,
+    timer: StdMutex<Option<AbortTaskGuard>>,
+}
+
+impl H3Idle {
+    fn arm(&self, lifecycle: &Arc<ConnectionLifecycle>) {
+        let mut timer = lock_unpoisoned(&self.timer);
+        if lifecycle.is_active() {
+            return;
+        }
+        let pool = self.state.clone();
+        let owner = Arc::downgrade(lifecycle);
+        // A cold Xmux slot must not strand every POST permit in a different
+        // outbound's idle pool. Only a small shared set may wait for reuse.
+        let reusable = H3Slots::for_core(&self.budget)
+            .idle
+            .clone()
+            .try_acquire_owned()
+            .ok();
+        let timeout = if self.budget.under_pressure() || reusable.is_none() {
+            Duration::ZERO
+        } else {
+            self.timeout
+        };
+        let deadline = Instant::now() + timeout;
+        // A one-shot timer belongs to the idle member, never to the Core.
+        // Checkout cancels it. Weak references let pool teardown cancel it too.
+        *timer = Some(AbortTaskGuard::new(self.runtime.spawn(async move {
+            let _idle_slot = reusable;
+            tokio::time::sleep_until(deadline).await;
+            let Some(pool) = pool.upgrade() else { return };
+            let mut state = pool.lock().await;
+            let Some(owner) = owner.upgrade() else { return };
+            state.connections.retain(|entry| {
+                !Arc::ptr_eq(&owner, &entry.lifecycle)
+                    || owner.is_active()
+                    || owner.idle_for((owner.clock)()) < timeout
+            });
+        })));
+    }
+}
+
 struct H3Pool {
+    budget: Budget,
+    activity: Arc<Notify>,
     state: Arc<AsyncMutex<H3PoolState>>,
     clock: XhttpClock,
     idle_timeout: Duration,
@@ -2971,15 +3140,100 @@ struct H3Checkout {
 }
 
 impl H3Pool {
-    fn new(clock: XhttpClock, idle_timeout: Duration) -> Self {
+    fn new(clock: XhttpClock, idle_timeout: Duration, budget: Budget) -> Self {
         Self {
+            budget,
+            activity: Arc::new(Notify::new()),
             state: Arc::new(AsyncMutex::new(H3PoolState::default())),
             clock,
             idle_timeout,
         }
     }
 
-    async fn client(&self, dial: XhttpH3Dial) -> Result<H3Checkout, XhttpTransportError> {
+    async fn mobile_client(
+        &self,
+        dial: XhttpH3Dial,
+        leg: H3Leg,
+    ) -> Result<H3Checkout, XhttpTransportError> {
+        let admission = H3Slots::for_core(&self.budget);
+        let slots = admission.for_leg(leg);
+        let timeout = self
+            .idle_timeout
+            .min(Duration::from_secs(if self.budget.is_low_memory() {
+                1
+            } else {
+                2
+            }));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let slot = loop {
+            let changed = self.activity.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut state = self.state.lock().await;
+                let now = (self.clock)();
+                state.connections.retain(|entry| {
+                    entry.client.is_live()
+                        && (entry.lifecycle.is_active() || entry.lifecycle.idle_for(now) < timeout)
+                });
+                if let Some(entry) = state.connections.iter().find(|entry| {
+                    !entry.lifecycle.is_active()
+                        && entry
+                            .lifecycle
+                            .mobile_h3
+                            .as_ref()
+                            .is_some_and(|idle| idle.leg == leg)
+                }) {
+                    return Ok(H3Checkout {
+                        client: entry.client.clone(),
+                        activity: entry.lifecycle.checkout(),
+                    });
+                }
+            }
+            // No shared dial task here. Dropping this caller cancels its
+            // queue position and any in-progress handshake immediately.
+            tokio::select! {
+                permit = slots.clone().acquire_owned() => break permit.map_err(|_| H3Error::BudgetExhausted)?,
+                () = &mut changed => continue,
+                () = tokio::time::sleep_until(deadline) => return Err(H3Error::BudgetExhausted.into()),
+            }
+        };
+        // TLS handshakes have a separate transient cost. Do not start one
+        // per flow on a cold pool during a synchronized burst.
+        let handshake = tokio::time::timeout_at(deadline, admission.handshakes.acquire())
+            .await
+            .map_err(|_| H3Error::BudgetExhausted)?
+            .map_err(|_| H3Error::BudgetExhausted)?;
+        let client = self.budget.scope(async { dial().await }).await?;
+        drop(handshake);
+        let mut lifecycle = ConnectionLifecycle::new(self.clock.clone(), self.activity.clone());
+        lifecycle.mobile_h3 = Some(Box::new(H3Idle {
+            runtime: tokio::runtime::Handle::current(),
+            state: Arc::downgrade(&self.state),
+            budget: self.budget.clone(),
+            _slot: slot,
+            leg,
+            timeout,
+            timer: StdMutex::new(None),
+        }));
+        let lifecycle = Arc::new(lifecycle);
+        let activity = lifecycle.checkout();
+        self.state.lock().await.connections.push(H3PoolConnection {
+            client: client.clone(),
+            lifecycle,
+            fresh: false,
+        });
+        Ok(H3Checkout { client, activity })
+    }
+
+    async fn client(
+        &self,
+        dial: XhttpH3Dial,
+        leg: H3Leg,
+    ) -> Result<H3Checkout, XhttpTransportError> {
+        if self.budget.is_mobile() {
+            return self.mobile_client(dial, leg).await;
+        }
         loop {
             let mut state = self.state.lock().await;
             let now = (self.clock)();
@@ -3019,8 +3273,12 @@ impl H3Pool {
     fn spawn_dial(&self, dial: XhttpH3Dial, attempt: Arc<H3DialAttempt>) {
         let state = Arc::clone(&self.state);
         let clock = Arc::clone(&self.clock);
+        let budget = self.budget.clone();
         tokio::spawn(async move {
-            let result = dial().await.map_err(XhttpTransportError::Http3);
+            let result = budget
+                .scope(async { dial().await })
+                .await
+                .map_err(XhttpTransportError::Http3);
             let mut pool_state = state.lock().await;
             let still_current = pool_state
                 .dialing
@@ -3103,7 +3361,7 @@ mod packet_buffer_tests {
         let mut responses = JoinSet::new();
 
         writer.write_all(b"vless-header").await.unwrap();
-        let body = take_packet_input(&mut input, &mut responses)
+        let (body, _) = take_packet_input(&mut input, &mut responses)
             .await
             .unwrap()
             .unwrap();
@@ -3114,7 +3372,7 @@ mod packet_buffer_tests {
         responses.spawn(async { Ok(()) });
         let full = vec![0x42_u8; MAX_PACKET];
         writer.write_all(&full).await.unwrap();
-        let body = take_packet_input(&mut input, &mut responses)
+        let (body, _) = take_packet_input(&mut input, &mut responses)
             .await
             .unwrap()
             .unwrap();
@@ -3132,7 +3390,101 @@ mod packet_buffer_tests {
 
         drop(writer);
         let closed = take_packet_input(&mut input, &mut responses).await.unwrap();
-        assert_eq!(closed, None);
+        assert!(closed.is_none());
+    }
+
+    #[tokio::test]
+    async fn mobile_packet_up_holds_quota_through_last_h2_slice_and_cancellation() {
+        use crate::mobile_budget::Category;
+        use futures_util::FutureExt;
+        for budget in [Budget::mobile(), Budget::low_memory()] {
+            let category = Category::XhttpUpload;
+            let ceiling = budget.limit(category);
+            let per_post = ceiling / 32;
+            let mut queue = Vec::new();
+            // Frozen line: 16 workers each hold one full POST in flight
+            // and one behind it in their pipe, configured for 2 MiB.
+            for index in 0..16 {
+                let (mut writer, mut reader) =
+                    packet_pipe_with_budget(2 << 20, Some(budget.clone()));
+                let payload = vec![index; per_post];
+                writer.write_all(&payload).await.unwrap();
+                let (body, reservation) = reader.take_reserved().await.unwrap();
+                let ptr = body.as_ptr();
+                let mut request = XhttpRequest {
+                    method: "POST".to_owned(),
+                    target: "/upload".to_owned(),
+                    headers: XhttpHeaderMap::new(),
+                    body: XhttpRequestBody::Bytes(body),
+                };
+                let bytes = take_fixed_packet_body(&mut request, reservation).unwrap();
+                assert_eq!(bytes.as_ref(), payload);
+                assert_eq!(bytes.as_ptr(), ptr);
+                let last_slice = bytes.slice(per_post - 1..);
+                drop(bytes);
+                writer.write_all(&payload).await.unwrap();
+                queue.push((writer, reader, last_slice));
+            }
+            assert_eq!(budget.snapshot().used, ceiling);
+            let (mut waiting, mut reader) = packet_pipe_with_budget(2 << 20, Some(budget.clone()));
+            assert!(waiting.write(b"retry").now_or_never().is_none());
+            let (writer, pending, last_slice) = queue.pop().unwrap();
+            drop(last_slice);
+            assert_eq!(budget.snapshot().used, ceiling - per_post);
+            waiting.write_all(b"retry").await.unwrap();
+            let next = reader.take_reserved().await.unwrap();
+            assert_eq!(next.0, b"retry");
+            drop((writer, pending, next, queue, waiting, reader));
+            assert_eq!(budget.snapshot().used, 0);
+            assert_eq!(budget.snapshot().peak, ceiling);
+        }
+    }
+
+    #[tokio::test]
+    async fn mobile_h3_admission_cancels_waiters_and_reserves_the_upload_leg() {
+        use futures_util::FutureExt;
+        let budget = Budget::low_memory();
+        let pool = H3Pool::new(
+            Arc::new(Instant::now),
+            Duration::from_secs(300),
+            budget.clone(),
+        );
+        let slots = H3Slots::for_core(&budget);
+        let all = slots.downloads.available_permits();
+        let held = slots
+            .downloads
+            .clone()
+            .acquire_many_owned(all as u32)
+            .await
+            .unwrap();
+        let dials = Arc::new(AtomicUsize::new(0));
+        let dial: XhttpH3Dial = {
+            let attempts = dials.clone();
+            Arc::new(move || {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                Box::pin(std::future::pending())
+            })
+        };
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+            assert!(pool
+                .client(dial.clone(), H3Leg::Download)
+                .now_or_never()
+                .is_none());
+        }
+        assert_eq!(dials.load(Ordering::Relaxed), 0);
+        let uploads = slots.uploads.available_permits();
+        assert!(pool
+            .client(dial.clone(), H3Leg::Upload)
+            .now_or_never()
+            .is_none());
+        assert_eq!(dials.load(Ordering::Relaxed), 1);
+        assert_eq!(slots.uploads.available_permits(), uploads);
+        drop(held);
+        assert_eq!(slots.downloads.available_permits(), all);
+        assert!(pool.client(dial, H3Leg::Download).now_or_never().is_none());
+        assert_eq!(dials.load(Ordering::Relaxed), 2);
+        assert_eq!(slots.downloads.available_permits(), all);
     }
 
     #[test]
@@ -3146,7 +3498,7 @@ mod packet_buffer_tests {
             body: XhttpRequestBody::Bytes(payload),
         };
 
-        let taken = take_fixed_packet_body(&mut request).unwrap();
+        let taken = take_fixed_packet_body(&mut request, None).unwrap();
         assert_eq!(taken.as_ptr(), ptr);
         assert_eq!(taken.len(), 256);
         assert!(matches!(request.body, XhttpRequestBody::None));
@@ -3385,6 +3737,7 @@ mod xmux_reservation_tests {
         let manager = XmuxManager::new(
             policy,
             H2PoolSettings {
+                budget: Budget::current(),
                 window: H2ReceiveWindow::Fixed(
                     super::super::config::DEFAULT_H2_STREAM_RECEIVE_WINDOW,
                 ),
@@ -3425,6 +3778,88 @@ mod h2_params_runtime_tests {
     use super::*;
 
     #[tokio::test]
+    async fn mobile_h2_pooled_and_fresh_reads_share_the_gate_and_keep_uploads_live() {
+        use super::super::read_gate::ReadGate;
+        use crate::mobile_budget::Category;
+        use tokio::io::AsyncReadExt;
+        let dial: XhttpDial = Arc::new(|| {
+            let (io, server_io) = tokio::io::duplex(128 * 1024);
+            tokio::spawn(async move {
+                let mut server = h2::server::handshake(server_io).await.unwrap();
+                while let Some(Ok((mut request, mut respond))) = server.accept().await {
+                    tokio::spawn(async move {
+                        let stall = request.uri().path() == "/stall";
+                        let mut uploaded = 0;
+                        while let Some(Ok(bytes)) = request.body_mut().data().await {
+                            uploaded += bytes.len();
+                            request
+                                .body_mut()
+                                .flow_control()
+                                .release_capacity(bytes.len())
+                                .unwrap();
+                        }
+                        let Ok(mut send) = respond.send_response(http::Response::new(()), false)
+                        else {
+                            return;
+                        };
+                        let body = if stall {
+                            Bytes::from(vec![42; 48 * 1024])
+                        } else {
+                            Bytes::from(uploaded.to_string())
+                        };
+                        let _ = send.send_data(body, true);
+                    });
+                }
+            });
+            Box::pin(async move { Ok(Box::new(io) as BoxedTransportStream) })
+        });
+        for (budget, configured, params) in [
+            (Budget::mobile(), false, None),
+            (Budget::low_memory(), true, None),
+            (Budget::mobile(), false, Some(r#"{"MaxReceiveBufferPerStream":8388608,"MaxReceiveBufferPerConnection":16777216}"#.to_owned())),
+        ] {
+            let pool = H2Pool::new(
+                None,
+                H2PoolSettings {
+                    budget: budget.clone(),
+                    window: if configured { H2ReceiveWindow::Fixed(8 << 20) } else { H2ReceiveWindow::for_host(crate::MemoryClass::Constrained) },
+                    params_raw: params,
+                    stream_window_configured: configured,
+                },
+                Arc::new(Instant::now),
+                Duration::from_secs(300),
+            );
+            let limit = budget.limit(Category::H2);
+            let gate = budget.shared(|| ReadGate::new(limit - limit / 8));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let pooled = pool.client(dial.clone()).await.unwrap();
+                let fresh = pool.fresh_client(dial.clone()).await.unwrap();
+                let mut stalled = Vec::new();
+                for checkout in [&pooled, &fresh] {
+                    for _ in 0..12 {
+                        let request = Request::get("https://example.test/stall").body(()).unwrap();
+                        stalled.push(checkout.client.send_fixed(request, Bytes::new()).await.unwrap());
+                    }
+                    let expected = stalled.len() * 48 * 1024;
+                    while gate.unread() < expected { tokio::task::yield_now().await; }
+                    assert_eq!(gate.unread(), expected);
+                    assert_eq!(budget.snapshot().by_category[Category::H2 as usize], expected);
+                    let request = Request::post("https://example.test/up").body(()).unwrap();
+                    let mut short = checkout.client.send_fixed(request, Bytes::from(vec![7; 128 * 1024])).await.unwrap();
+                    let mut body = Vec::new();
+                    short.read_to_end(&mut body).await.unwrap();
+                    assert_eq!(body, b"131072");
+                }
+                drop(stalled);
+                while gate.unread() != 0 { tokio::task::yield_now().await; }
+                drop((pooled, fresh));
+                assert_eq!(budget.snapshot().used, 0);
+                assert!(pool.client(dial.clone()).await.unwrap().was_pooled);
+            }).await.expect("stalled H2 downloads blocked a short upload");
+        }
+    }
+
+    #[tokio::test]
     async fn strict_max_concurrent_requests_waits_instead_of_dialing_again() {
         let dials = Arc::new(AtomicUsize::new(0));
         let dial: XhttpDial = {
@@ -3446,6 +3881,7 @@ mod h2_params_runtime_tests {
         let pool = H2Pool::new(
             Some(Duration::from_secs(45)),
             H2PoolSettings {
+                budget: Budget::current(),
                 window: H2ReceiveWindow::Fixed(4 << 20),
                 params_raw: Some(r#"{"StrictMaxConcurrentRequests": true}"#.to_owned()),
                 stream_window_configured: false,

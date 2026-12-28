@@ -5,7 +5,7 @@ pub(crate) mod h1;
 mod h2;
 mod h2_params;
 mod h3;
-mod read_gate;
+pub(crate) mod read_gate;
 // XDRIVE's storages over HTTP/3 take XHTTP's connections and send their own
 // requests on them.
 pub(crate) use h3::{connect_h3_candidates, H3Client};
@@ -22,7 +22,7 @@ pub use config::{
 };
 pub(crate) use h2::{
     connect_h2, connect_h2_with_go_defaults, connect_h2_with_keepalive, H2Client, H2Error,
-    H2ReceiveWindow, H2ResponseBody, H2Upload,
+    H2ReceiveWindow, H2ResponseBody, H2Upload, MobileRead,
 };
 pub(crate) use h3::{
     configure_quic_datagram_socket, connect_quic_transport, connect_quic_transport_with_datagrams,

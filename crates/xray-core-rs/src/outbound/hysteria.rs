@@ -393,7 +393,9 @@ impl HysteriaOutbound {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             let attempt = tokio::time::timeout(
                 attempt_timeout(attempts - index, left.saturating_sub(realm_budget)) + realm_budget,
-                HysteriaClient::connect(config, dialer.tls_connector()),
+                dialer
+                    .mobile_budget()
+                    .scope(HysteriaClient::connect(config, dialer.tls_connector())),
             )
             .await;
             match attempt.unwrap_or(Err(HysteriaError::Timeout)) {

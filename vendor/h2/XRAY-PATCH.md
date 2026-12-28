@@ -101,13 +101,17 @@ refusal, the untouched connection window and a closed stream.
 `client::Builder::refund_on_arrival(hold)` enables Go Chromium
 `refundOnArrival` behavior. The connection-level credit is returned when DATA
 arrives and held from WINDOW_UPDATE while unclaimed capacity stays at or below
-`hold`; stream credit is still released as the application consumes data.
-`release_capacity` does not return the connection credit a second time. The
-XHTTP H2 client enables it by default and passes Chromium's
-`window/2 - window/64` hold; explicit `h2Params.MaxReceiveBufferPerConnection`
-values of at least 65,535 leave it off. Unit tests in
-`proto/streams/flow_control.rs` and `proto/streams/recv.rs` cover the hold and
-single refund.
+`hold`. The application releases stream credit as it consumes data.
+Reading DATA, dropping an unread response and closing its last handle must
+each leave any previously returned connection credit intact. A regression
+test drops queued DATA while a caller still holds part of an earlier frame
+and checks both credit policies.
+
+Desktop XHTTP H2 enables this by default with Chromium's
+`window/2 - window/64` hold. Explicit
+`h2Params.MaxReceiveBufferPerConnection` values of at least 65,535 and
+the mobile XHTTP read gate disable it. See `proto/streams/flow_control.rs`
+and `proto/streams/recv.rs` for the hold and single-refund tests.
 
 ## Fuzzing build
 

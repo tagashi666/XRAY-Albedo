@@ -93,10 +93,12 @@ pub(super) async fn bridge(
                     } else {
                         udp_leg_reply_source(key, Some(&source), several)
                     };
-                    let event = source.map(|source| StackEvent::UdpDatagram {
-                        client: key.client.into_endpoint(),
-                        source,
-                        payload,
+                    let event = source.and_then(|source| {
+                        Some(StackEvent::UdpDatagram {
+                            client: key.client.into_endpoint(),
+                            source,
+                            payload: budget::charge_udp_reply(&context, payload)?,
+                        })
                     });
                     async move {
                         let Some(event) = event else {

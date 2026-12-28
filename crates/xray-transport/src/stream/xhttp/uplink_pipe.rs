@@ -17,7 +17,7 @@
 //! 1,000,000 bytes by default, for every flow that has ever sent a burst. The
 //! worker also copied each POST out of it into a second buffer.
 
-use std::future::poll_fn;
+use std::future::{poll_fn, Future};
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -25,6 +25,11 @@ use std::task::{ready, Context, Poll, Waker};
 
 use tokio::io::AsyncWrite;
 use tokio::task::coop;
+
+use crate::mobile_budget::{Budget, Category, Reservation};
+
+type WaitForBody = Pin<Box<dyn Future<Output = Option<Reservation>> + Send>>;
+pub(super) type Packet = (Vec<u8>, Option<Reservation>);
 
 /// The smallest allocation of a POST body, the size of the buffers Xray-core's
 /// pipe is made of. A body is allocated at the length of the one before it,
@@ -35,7 +40,21 @@ pub(super) const FIRST_BODY_BYTES: usize = 8 * 1024;
 
 /// A pipe that holds at most `capacity` bytes, and at least one.
 pub(super) fn packet_pipe(capacity: usize) -> (PacketPipeWriter, PacketPipeReader) {
+    packet_pipe_with_budget(capacity, None)
+}
+
+/// One reservation follows the allocation from its first write through the
+/// last DATA slice kept by the wire engine. Only H2/H3 use this path.
+pub(super) fn packet_pipe_with_budget(
+    capacity: usize,
+    budget: Option<Budget>,
+) -> (PacketPipeWriter, PacketPipeReader) {
+    // Don't let a few large configured POSTs monopolize the shared quota.
+    let capacity = budget.as_ref().map_or(capacity, |budget| {
+        capacity.min(budget.limit(Category::XhttpUpload) / 32)
+    });
     let shared = Arc::new(Mutex::new(State {
+        reservation: None,
         body: Vec::new(),
         spare: Vec::new(),
         last_body_len: 0,
@@ -48,12 +67,15 @@ pub(super) fn packet_pipe(capacity: usize) -> (PacketPipeWriter, PacketPipeReade
     (
         PacketPipeWriter {
             shared: Arc::clone(&shared),
+            budget,
+            waiting: None,
         },
         PacketPipeReader { shared },
     )
 }
 
 struct State {
+    reservation: Option<Reservation>,
     /// What has been written and not taken. Unallocated while empty.
     body: Vec<u8>,
     /// The emptied buffer of a body that has been sent, for the next body.
@@ -73,6 +95,14 @@ struct State {
 impl State {
     /// Makes room for `additional` more bytes, which fit the capacity.
     fn reserve(&mut self, additional: usize) -> io::Result<()> {
+        if let Some(reservation) = &self.reservation {
+            if self.body.capacity() < reservation.bytes() {
+                self.body
+                    .try_reserve_exact(reservation.bytes() - self.body.len())
+                    .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
+            }
+            return Ok(());
+        }
         let needed = self.body.len() + additional;
         if needed <= self.body.capacity() {
             return Ok(());
@@ -108,6 +138,8 @@ fn remember(slot: &mut Option<Waker>, waker: &Waker) {
 
 /// The flow's side: accepts bytes while fewer than the capacity are waiting.
 pub(super) struct PacketPipeWriter {
+    budget: Option<Budget>,
+    waiting: Option<WaitForBody>,
     shared: Arc<Mutex<State>>,
 }
 
@@ -133,12 +165,14 @@ impl AsyncWrite for PacketPipeWriter {
         // As `tokio::io::duplex` does: a flow that never finds the pipe full
         // still yields to the tasks it shares a thread with.
         let coop = ready!(coop::poll_proceed(cx));
-        let mut state = lock(&self.shared);
+        let this = self.get_mut();
+        let mut state = lock(&this.shared);
         if state.writer_closed || state.reader_closed {
+            this.waiting = None;
             coop.made_progress();
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        let accepted = input.len().min(state.capacity - state.body.len());
+        let mut accepted = input.len().min(state.capacity - state.body.len());
         if accepted == 0 {
             if input.is_empty() {
                 coop.made_progress();
@@ -146,6 +180,47 @@ impl AsyncWrite for PacketPipeWriter {
             }
             remember(&mut state.writer, cx.waker());
             return Poll::Pending;
+        }
+        if let Some(budget) = &this.budget {
+            let used = state.body.len();
+            let capacity = state.capacity;
+            let target = (used + accepted)
+                .max(FIRST_BODY_BYTES)
+                .max(state.body.capacity().saturating_mul(2))
+                .min(capacity);
+            if let Some(held) = state.reservation.as_mut() {
+                let current = held.bytes();
+                if used + accepted > current && !held.try_grow(target - current) {
+                    // The worker can send this partial POST. Waiting for more
+                    // quota while holding it could starve all other writers.
+                    accepted = accepted.min(current - used);
+                    if accepted == 0 {
+                        remember(&mut state.writer, cx.waker());
+                        return Poll::Pending;
+                    }
+                }
+            } else {
+                let held = if this.waiting.is_none() {
+                    budget.try_reserve(Category::XhttpUpload, target)
+                } else {
+                    None
+                };
+                let held = match held {
+                    Some(held) => held,
+                    None => {
+                        let wait = this.waiting.get_or_insert_with(|| {
+                            Box::pin(budget.reserve(Category::XhttpUpload, target))
+                        });
+                        remember(&mut state.writer, cx.waker());
+                        let grant = ready!(wait.as_mut().poll(cx));
+                        this.waiting = None;
+                        grant.ok_or(io::ErrorKind::OutOfMemory)?
+                    }
+                };
+                // A new call may present a different buffer after cancellation.
+                accepted = accepted.min(held.bytes());
+                state.reservation = Some(held);
+            }
         }
         coop.made_progress();
         if let Err(error) = state.reserve(accepted) {
@@ -189,6 +264,10 @@ impl PacketPipeReader {
     /// It is pending only while the pipe is empty and takes nothing until it
     /// returns, so dropping the future loses no input.
     pub(super) async fn take(&mut self) -> Option<Vec<u8>> {
+        self.take_reserved().await.map(|(body, _)| body)
+    }
+
+    pub(super) async fn take_reserved(&mut self) -> Option<Packet> {
         poll_fn(|cx| self.poll_take(cx)).await
     }
 
@@ -202,7 +281,7 @@ impl PacketPipeReader {
         drop(replaced);
     }
 
-    fn poll_take(&mut self, cx: &mut Context<'_>) -> Poll<Option<Vec<u8>>> {
+    fn poll_take(&mut self, cx: &mut Context<'_>) -> Poll<Option<Packet>> {
         let coop = ready!(coop::poll_proceed(cx));
         let mut state = lock(&self.shared);
         if state.body.is_empty() {
@@ -222,28 +301,30 @@ impl PacketPipeReader {
         }
         coop.made_progress();
         let body = std::mem::take(&mut state.body);
+        let reservation = state.reservation.take();
         state.last_body_len = body.len();
         let writer = state.writer.take();
         drop(state);
         if let Some(writer) = writer {
             writer.wake();
         }
-        Poll::Ready(Some(body))
+        Poll::Ready(Some((body, reservation)))
     }
 }
 
 impl Drop for PacketPipeReader {
     fn drop(&mut self) {
-        let (unsent, spare, writer) = {
+        let (unsent, spare, reservation, writer) = {
             let mut state = lock(&self.shared);
             state.reader_closed = true;
             (
                 std::mem::take(&mut state.body),
                 std::mem::take(&mut state.spare),
+                state.reservation.take(),
                 state.writer.take(),
             )
         };
-        drop((unsent, spare));
+        drop((unsent, spare, reservation));
         if let Some(writer) = writer {
             writer.wake();
         }

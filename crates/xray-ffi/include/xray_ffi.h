@@ -108,6 +108,47 @@ typedef struct XrayTunStats {
   uint64_t tun_fd_read_calls;
   uint64_t tun_fd_read_would_block;
   uint64_t tun_fd_write_calls;
+  /* After the ABI 1.20 prefix. Supply the actual allocation size. Older libraries leave this tail untouched, so zero-initialize first. */
+  uint64_t tcp_listeners;
+  uint64_t tcp_opening;
+  uint64_t tcp_established;
+  uint64_t tcp_closing;
+  /* Waiting for a dial permit. tcp_opening counts occupied permits only. */
+  uint64_t tcp_waiting;
+  /* Current admission ceiling including burst capacity. Active sessions are preserved if this ceiling decreases. */
+  uint64_t tcp_flow_limit;
+  uint64_t tcp_open_limit;
+  /* Cumulative refusals and failures since the TUN was created. */
+  uint64_t tcp_rejected_flow_limit;
+  uint64_t tcp_rejected_open_limit;
+  uint64_t tcp_rejected_memory;
+  uint64_t tcp_dial_errors;
+  uint64_t tcp_dial_timeouts;
+  uint64_t tcp_queue_timeouts;
+  uint64_t tcp_handshake_timeouts;
+  /* Bytes currently in each endpoint queue and in UDP bridge queues. */
+  uint64_t inbound_queued_bytes;
+  uint64_t outbound_queued_bytes;
+  uint64_t udp_queued_bytes;
+  /* Live byte reservations across this Core, not OS resident memory. Zero if unrestricted. */
+  uint64_t mobile_budget_used_bytes;
+  uint64_t mobile_budget_peak_bytes;
+  uint64_t mobile_budget_limit_bytes;
+  /* One while the Core is under memory pressure. */
+  uint64_t mobile_budget_pressure;
+  /* Failed allocation attempts, including retries. Not a count of lost flows. */
+  uint64_t mobile_budget_denied;
+  uint64_t tun_tcp_budget_bytes;
+  uint64_t tun_udp_budget_bytes;
+  uint64_t tun_packet_budget_bytes;
+  uint64_t xhttp_upload_budget_bytes;
+  uint64_t h2_budget_bytes;
+  uint64_t h3_budget_bytes;
+  uint64_t kcp_tx_budget_bytes;
+  uint64_t kcp_rx_budget_bytes;
+  uint64_t hy2_budget_bytes;
+  uint64_t hy2_udp_budget_bytes;
+  uint64_t grpc_budget_bytes;
 } XrayTunStats;
 
 typedef enum XrayTunFdPacketFormat {
@@ -264,6 +305,7 @@ typedef enum XrayFfiCapability {
 #define XRAY_FFI_CAPABILITY_RUNTIME_WORKER_THREADS 0x80000000ULL
 /* ABI 1.20: xray_core_network_changed. */
 #define XRAY_FFI_CAPABILITY_NETWORK_CHANGE 0x100000000ULL
+#define XRAY_FFI_CAPABILITY_MEMORY_PRESSURE 0x200000000ULL
 
 /* ABI 1.9. Outcome written by xray_core_probe_outbound_url through an int32_t.
  * Failure kinds mirror the outbound health snapshot's lastFailureKind. */
@@ -429,6 +471,14 @@ XrayStatus xray_core_rebind_hysteria(
     XrayCoreHandle *handle,
     uint64_t *accepted,
     XrayError **error);
+/* ABI 1.21. Pass 1 on warning or critical pressure and 0 after recovery.
+ * A shared call with the same handle lifetime rules as network_changed.
+ * It does not close active connections or wait for network I/O. */
+XrayStatus xray_core_set_memory_pressure(
+    XrayCoreHandle *handle,
+    uint8_t active,
+    XrayError **error);
+
 /* ABI 1.20, NETWORK_CHANGE. The OS network changed, Wi-Fi to cellular or back:
  * the one call a host makes for the event. Nothing the core keeps of the old
  * network serves a new flow.

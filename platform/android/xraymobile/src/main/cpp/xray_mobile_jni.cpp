@@ -13,10 +13,32 @@
 
 #include "xray_ffi.h"
 
+// Older Android cores do not export the ABI 1.21 symbol. A strong ELF
+// relocation would fail before Kotlin could inspect the capability mask.
+#if defined(XRAY_FFI_CAPABILITY_MEMORY_PRESSURE) && defined(__ELF__)
+#pragma weak xray_core_set_memory_pressure
+#endif
+
 namespace {
 
 constexpr uint32_t kExpectedFfiMajorVersion = 1;
 constexpr uint32_t kMinimumFfiMinorVersion = 1;
+constexpr uint64_t kMemoryPressureMask = 1ULL << 33;
+
+bool has_memory_pressure() {
+#if defined(XRAY_FFI_CAPABILITY_MEMORY_PRESSURE)
+  static_assert(XRAY_FFI_CAPABILITY_MEMORY_PRESSURE == kMemoryPressureMask);
+#if defined(__ELF__)
+  if (xray_core_set_memory_pressure == nullptr) return false;
+#endif
+  return xray_ffi_version_major() == kExpectedFfiMajorVersion &&
+         xray_ffi_version_minor() >= 21 &&
+         (xray_ffi_capabilities() & kMemoryPressureMask) != 0;
+#else
+  return false;
+#endif
+}
+
 constexpr jint kTunDiagnosticTcpSlowFlow = 1;
 constexpr jint kTunDiagnosticTcpFlowSummary = 2;
 constexpr jint kTunDiagnosticTcpRemoteWriteSlow = 3;
@@ -510,7 +532,9 @@ Java_org_xrayrust_mobile_XrayCore_nativeFfiVersionMinor(JNIEnv *, jclass) {
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_org_xrayrust_mobile_XrayCore_nativeFfiCapabilities(JNIEnv *, jclass) {
-  return static_cast<jlong>(xray_ffi_capabilities());
+  uint64_t mask = xray_ffi_capabilities();
+  if (!has_memory_pressure()) mask &= ~kMemoryPressureMask;
+  return static_cast<jlong>(mask);
 }
 
 // These byte owners contain profile credentials. Wipe before deallocation on
@@ -833,6 +857,27 @@ Java_org_xrayrust_mobile_XrayCore_nativeRebindWireGuard(
   check_status(env, status, error);
   return static_cast<jlong>(accepted);
 } XRAY_JNI_CATCH_RETURN(env, 0)
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_xrayrust_mobile_XrayCore_nativeSetMemoryPressure(
+    JNIEnv *env, jobject, jlong handle, jboolean active) try {
+  if (!has_memory_pressure()) {
+    jclass exception = env->FindClass("java/lang/UnsupportedOperationException");
+    if (exception != nullptr) env->ThrowNew(exception, "memory pressure requires xray ABI 1.21");
+    return;
+  }
+#if defined(XRAY_FFI_CAPABILITY_MEMORY_PRESSURE)
+  NativeCore *native = core_from_handle(handle);
+  if (native == nullptr || native->core == nullptr) return;
+  XrayError *error = nullptr;
+  const XrayStatus status = xray_core_set_memory_pressure(
+      native->core, active == JNI_TRUE ? 1 : 0, &error);
+  check_status(env, status, error);
+#else
+  (void)handle;
+  (void)active;
+#endif
+} XRAY_JNI_CATCH_VOID(env)
 
 // {wireguard_accepted, quic_accepted}; zeros for a handle already closed.
 extern "C" JNIEXPORT jlongArray JNICALL

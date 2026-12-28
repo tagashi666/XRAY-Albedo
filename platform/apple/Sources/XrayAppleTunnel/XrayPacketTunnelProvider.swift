@@ -3190,6 +3190,10 @@ private final class XrayPacketTunnelRuntime: @unchecked Sendable {
     private let lock = NSLock()
     private var pump: XrayPacketTunnelPump?
     private var debugStatsTimer: DispatchSourceTimer?
+    private let memoryEvents = DispatchSource.makeMemoryPressureSource(
+        eventMask: [.normal, .warning, .critical],
+        queue: DispatchQueue(label: "org.xrayrust.apple.packet-tunnel.pressure")
+    )
     private var tunFdLoopWatch: XrayTunFdLoopWatch?
     private var networkObserver: XrayPacketTunnelNetworkObserver?
     private var isStopped = false
@@ -3199,6 +3203,12 @@ private final class XrayPacketTunnelRuntime: @unchecked Sendable {
         self.core = core
         self.pump = pump
         usesTunFileDescriptor = pump == nil
+        memoryEvents.setEventHandler { [weak self] in
+            guard let self, let core = self.runningCore() else { return }
+            let flags = self.memoryEvents.data
+            try? core.setMemoryPressure(flags.contains(.warning) || flags.contains(.critical))
+        }
+        memoryEvents.resume()
     }
 
 #if DEBUG
@@ -3313,6 +3323,7 @@ private final class XrayPacketTunnelRuntime: @unchecked Sendable {
             return
         }
         isStopped = true
+        memoryEvents.cancel()
         timer = debugStatsTimer
         debugStatsTimer = nil
         let fdLoopWatch = tunFdLoopWatch

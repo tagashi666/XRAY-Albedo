@@ -1768,6 +1768,60 @@ mod stream_grpc_h2_tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn mobile_maximum_hunk_progresses_from_the_protocol_window() {
+        use xray_transport::mobile_budget::Budget;
+        for budget in [Budget::mobile(), Budget::low_memory()] {
+            let payload: Vec<u8> = (0..MAX_HUNK_PAYLOAD_LEN).map(|i| (i % 251) as u8).collect();
+            let (client_io, server_io) = duplex(64 * 1024);
+            tokio::spawn(serve_one_call(
+                server_io,
+                Script::Say(hunks(&[&payload]), trailers("0")),
+            ));
+            let mut stream = within_deadline(budget.scope(open(client_io))).await;
+            let baseline = budget.snapshot().used;
+            let mut buf = vec![0; payload.len()];
+            within_deadline(stream.read_exact(&mut buf[..1]))
+                .await
+                .unwrap();
+            assert!(budget.snapshot().used >= baseline + MAX_HUNK_PAYLOAD_LEN);
+            within_deadline(stream.read_exact(&mut buf[1..]))
+                .await
+                .unwrap();
+            assert_eq!(buf, payload);
+            assert_eq!(budget.snapshot().used, baseline);
+            drop(stream);
+            assert_eq!(budget.snapshot().used, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn mobile_dropping_an_incomplete_hunk_returns_its_credit() {
+        use xray_transport::mobile_budget::Budget;
+        let budget = Budget::low_memory();
+        let mut frame = encode_hunk(&vec![1; 512 * 1024]);
+        frame.truncate(128 * 1024);
+        let (client_io, server_io) = duplex(64 * 1024);
+        tokio::spawn(serve_one_call(
+            server_io,
+            Script::SayAndHold(vec![frame.into()]),
+        ));
+        let mut stream = within_deadline(budget.scope(open(client_io))).await;
+        let baseline = budget.snapshot().used;
+        let consumer = tokio::spawn(async move {
+            let _ = stream.read_exact(&mut [0; 1]).await;
+        });
+        within_deadline(async {
+            while budget.snapshot().used < baseline + 128 * 1024 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        consumer.abort();
+        let _ = consumer.await;
+        assert_eq!(budget.snapshot().used, 0);
+    }
+
     /// The header goes out even when the value is empty, which is not an edge
     /// case but Xray's default: `grpcSettings.user_agent` of `"golang"` maps to
     /// `""` (`Xray-core/transport/internet/grpc/dial.go:202-203`), and grpc-go
@@ -5274,6 +5328,25 @@ mod stream_grpc_pool_tests {
         }
     }
 
+    #[tokio::test]
+    async fn mobile_initial_windows_size_limits_the_advertised_static_window() {
+        use xray_transport::mobile_budget::Budget;
+        for (budget, limit) in [
+            (Budget::mobile(), 256 << 10),
+            (Budget::low_memory(), 128 << 10),
+        ] {
+            for size in [0, 1, 65_535, 65_536, 524_288, i32::MAX as u32] {
+                let wire = within_deadline(budget.scope(client_settings_for_window(size))).await;
+                let expected = if size <= 65_535 {
+                    vec![]
+                } else {
+                    vec![(SETTINGS_INITIAL_WINDOW_SIZE, size.min(limit))]
+                };
+                assert_eq!(wire, expected);
+            }
+        }
+    }
+
     /// The SETTINGS frame the client opens `window` with.
     async fn client_settings_for_window(window: u32) -> Vec<(u16, u32)> {
         let (client_io, mut server_io) = duplex(64 * 1024);
@@ -5284,8 +5357,13 @@ mod stream_grpc_pool_tests {
         // and its SETTINGS without waiting for the peer's
         // (`h2-0.4.15/src/client.rs:1305-1350`). The dial is held rather than
         // dropped so the connection is not torn down mid-read.
+        let budget = xray_transport::mobile_budget::Budget::current();
         let dial = tokio::spawn(async move {
-            let _held = open_grpc_h2_stream(Box::new(client_io) as BoxedTransportStream, &config)
+            let _held = budget
+                .scope(open_grpc_h2_stream(
+                    Box::new(client_io) as BoxedTransportStream,
+                    &config,
+                ))
                 .await
                 .expect("the POST opens");
             std::future::pending::<()>().await;
@@ -5949,5 +6027,24 @@ mod stream_grpc_flow_control_tests {
             )
             .expect("the second flow reads");
         assert_eq!(received, VICTIM_PAYLOAD, "the second flow's own bytes");
+    }
+
+    #[tokio::test]
+    async fn mobile_stalled_reader_allows_a_sibling_on_the_same_pool() {
+        let budget = xray_transport::mobile_budget::Budget::low_memory();
+        let addr = spawn_peer().await;
+        let dialer = TransportDialer::system()
+            .unwrap()
+            .with_mobile_budget(budget.clone());
+        let transport = TransportLayer::Grpc(GrpcTransport::new(config()));
+        let _stalled = open_flow(&dialer, &transport, addr).await;
+        let mut victim = open_flow(&dialer, &transport, addr).await;
+        let mut buf = vec![0; VICTIM_PAYLOAD.len()];
+        tokio::time::timeout(DEADLINE, victim.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(buf, VICTIM_PAYLOAD);
+        assert!(budget.snapshot().used > 0);
     }
 }

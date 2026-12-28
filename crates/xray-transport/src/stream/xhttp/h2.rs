@@ -26,6 +26,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant};
 
 use super::read_gate::{self, ConnectionStreams, FrameCounter, ReadGate, StreamUnread};
+use crate::mobile_budget::{Budget, Category, Reservation};
 use crate::stream::h2_bdp::{BdpEstimator, BdpPings, BdpSampler};
 use crate::{BoxedTransportStream, MemoryClass};
 
@@ -411,8 +412,48 @@ pub async fn connect_h2_with_options(
     window: H2ReceiveWindow,
     connection_window: u32,
     params: &H2ClientParams,
+    budget: &Budget,
 ) -> Result<H2Client, H2Error> {
-    connect_h2_with_policy(io, read_idle, window, connection_window, params, None).await
+    if !budget.is_mobile() {
+        return connect_h2_with_policy(
+            io,
+            read_idle,
+            window,
+            connection_window,
+            params,
+            None,
+            None,
+        )
+        .await;
+    }
+
+    // All Xmux slots, including fresh dials after GOAWAY, share one gate
+    // inside this Core. Explicit windows are ceilings on constrained hosts.
+    let limit = budget.limit(Category::H2);
+    // Keep headroom for frame completions on concurrently reading sockets.
+    let gate = budget.shared(|| ReadGate::new(limit - limit / 8));
+    let connection_window = connection_window.min(limit as u32);
+    let max_stream = window.max().min((limit / 2) as u32);
+    let window = if max_stream <= read_gate::PROTOCOL_WINDOW as u32 {
+        H2ReceiveWindow::Fixed(max_stream)
+    } else {
+        H2ReceiveWindow::constrained(max_stream)
+    };
+    let mut params = params.clone();
+    // ConnectionStreams maintains the target as readers consume DATA.
+    // Refunding on arrival as well would return that credit twice.
+    params.refund_on_arrival = false;
+    params.max_read_frame_size = params.max_read_frame_size.min(CHROMIUM_READ_FRAME_SIZE);
+    connect_h2_with_policy(
+        io,
+        read_idle,
+        window,
+        connection_window,
+        &params,
+        Some(gate),
+        Some(budget.clone()),
+    )
+    .await
 }
 
 /// Opens H2 with fixed per-stream receive credit and optional keepalive.
@@ -453,7 +494,16 @@ pub(crate) async fn connect_h2_with_go_defaults(
         max_read_frame_size: GO_MAX_FRAME_SIZE,
         ..H2ClientParams::default()
     };
-    connect_h2_with_policy(io, read_idle, window, connection_window, &params, gate).await
+    connect_h2_with_policy(
+        io,
+        read_idle,
+        window,
+        connection_window,
+        &params,
+        gate,
+        None,
+    )
+    .await
 }
 
 /// [`connect_h2_with_window`] whose reads pause while the connections
@@ -473,6 +523,7 @@ pub async fn connect_h2_with_gate(
         connection_window,
         &H2ClientParams::default(),
         gate,
+        None,
     )
     .await
 }
@@ -484,6 +535,7 @@ async fn connect_h2_with_policy(
     connection_window: u32,
     params: &H2ClientParams,
     gate: Option<Arc<ReadGate>>,
+    budget: Option<Budget>,
 ) -> Result<H2Client, H2Error> {
     // XHTTP cannot use Vision direct mode, so retaining TLS record boundaries
     // after the stream has moved into h2 is pure overhead.
@@ -511,6 +563,7 @@ async fn connect_h2_with_policy(
         io,
         read_idle.is_some(),
         streams.clone(),
+        budget,
         params.write_byte_timeout,
     );
     let windows = streams
@@ -662,7 +715,102 @@ impl LastRead {
     }
 }
 
+type WaitForRead = Pin<Box<dyn Future<Output = Option<Reservation>> + Send>>;
+
+/// A read may end mid-frame. Keep enough credit to finish that frame,
+/// because h2 cannot expose any of its DATA to the reader until then.
+pub(crate) struct MobileRead {
+    category: Category,
+    budget: Budget,
+    streams: Arc<ConnectionStreams>,
+    waiting: Option<WaitForRead>,
+    prepaid: usize,
+}
+
+impl MobileRead {
+    pub(crate) fn new(budget: Budget, streams: Arc<ConnectionStreams>, category: Category) -> Self {
+        let empty = budget.try_reserve(category, 0).expect("zero byte grant");
+        streams
+            .charged
+            .set(Mutex::new(empty))
+            .expect("one reader per H2 connection");
+        Self {
+            category,
+            budget,
+            streams,
+            waiting: None,
+            prepaid: 0,
+        }
+    }
+
+    pub(crate) fn has_prepaid(&self) -> bool {
+        self.prepaid > 0
+    }
+
+    pub(crate) fn poll_room(
+        &mut self,
+        cx: &mut Context<'_>,
+        counter: &FrameCounter,
+        available: usize,
+    ) -> Poll<usize> {
+        const FRAME: usize = CHROMIUM_READ_FRAME_SIZE as usize;
+        let batch = available.min(FRAME);
+        if self.prepaid > 0 || batch == 0 {
+            return Poll::Ready(batch.min(self.prepaid));
+        }
+        let charge = self.streams.charged.get().expect("metered connection");
+        // On the common path reserve a batch plus the largest possible tail.
+        // On exhaustion read just the next header or non-DATA frame. This
+        // keeps PING, WINDOW_UPDATE and status-only uploads moving.
+        let wanted = batch + FRAME;
+        if self.waiting.is_none() {
+            if charge
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .try_grow(wanted)
+            {
+                self.prepaid = wanted;
+                return Poll::Ready(batch);
+            }
+            if counter.control_span() != 0 {
+                return Poll::Ready(batch.min(counter.control_span()));
+            }
+        }
+        let wait = self.waiting.get_or_insert_with(|| {
+            Box::pin(
+                self.budget
+                    .reserve(self.category, counter.frame_left().min(FRAME)),
+            )
+        });
+        let grant = ready!(wait.as_mut().poll(cx)).expect("one H2 frame fits the category");
+        self.waiting = None;
+        self.prepaid = grant.bytes();
+        charge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .merge(grant);
+        Poll::Ready(batch.min(self.prepaid))
+    }
+
+    pub(crate) fn finish(&mut self, counter: &FrameCounter, data: usize) {
+        let unused = self.prepaid - data;
+        self.prepaid = if counter.control_span() == 0 {
+            unused.min(counter.frame_left())
+        } else {
+            0
+        };
+        self.streams.refund_read(unused - self.prepaid);
+    }
+}
+
+impl Drop for MobileRead {
+    fn drop(&mut self) {
+        self.streams.refund_read(self.prepaid);
+    }
+}
+
 struct WatchedIo {
+    mobile: Option<MobileRead>,
     io: BoxedTransportStream,
     last_read: Option<Arc<LastRead>>,
     /// The streams whose DATA counts against the read gate, and the frame
@@ -677,6 +825,7 @@ impl WatchedIo {
         io: BoxedTransportStream,
         enabled: bool,
         streams: Option<Arc<ConnectionStreams>>,
+        budget: Option<Budget>,
         write_timeout: Option<Duration>,
     ) -> (Self, Option<Arc<LastRead>>) {
         let last_read = enabled.then(|| Arc::new(LastRead::new()));
@@ -684,6 +833,9 @@ impl WatchedIo {
             Self {
                 io,
                 last_read: last_read.clone(),
+                mobile: budget
+                    .zip(streams.clone())
+                    .map(|(budget, streams)| MobileRead::new(budget, streams, Category::H2)),
                 gate: streams.map(|streams| (streams, FrameCounter::default())),
                 write_timeout,
                 write_deadline: None,
@@ -721,7 +873,11 @@ impl AsyncRead for WatchedIo {
         let mut frame_left = None;
         if let Some((streams, counter)) = &this.gate {
             let left = counter.frame_left();
-            if left > 0 {
+            let control_only =
+                this.mobile.is_some() && streams.gate().is_closed() && counter.control_span() != 0;
+            if control_only {
+                frame_left = Some(counter.control_span());
+            } else if left > 0 && this.mobile.as_ref().is_none_or(MobileRead::has_prepaid) {
                 frame_left = streams.gate().is_closed().then_some(left);
             } else if !streams.gate().poll_open(cx) {
                 // A closed gate is not a silent peer: the read-idle clock
@@ -731,13 +887,18 @@ impl AsyncRead for WatchedIo {
                 }
                 return Poll::Pending;
             }
+            if let Some(mobile) = this.mobile.as_mut().filter(|_| !control_only) {
+                let available = frame_left
+                    .unwrap_or(output.remaining())
+                    .min(output.remaining());
+                frame_left = Some(ready!(mobile.poll_room(cx, counter, available)));
+            }
         }
         let before = output.filled().len();
         let polled = match frame_left {
             Some(left) if left < output.remaining() => {
                 // A read buffer over the next `left` bytes of `output`,
-                // initialized first so that no `unsafe` is needed; this runs
-                // only while the gate is closed.
+                // initialized first so that no unsafe code is needed.
                 let mut limited = ReadBuf::new(output.initialize_unfilled_to(left));
                 let polled = Pin::new(&mut this.io).poll_read(cx, &mut limited);
                 let read = limited.filled().len();
@@ -746,12 +907,20 @@ impl AsyncRead for WatchedIo {
             }
             _ => Pin::new(&mut this.io).poll_read(cx, output),
         };
-        if matches!(polled, Poll::Ready(Ok(()))) && output.filled().len() > before {
+        let received = matches!(polled, Poll::Ready(Ok(()))) && output.filled().len() > before;
+        if received {
             if let Some(last_read) = &this.last_read {
                 last_read.mark();
             }
-            if let Some((streams, counter)) = &mut this.gate {
-                counter.observe(streams, &output.filled()[before..]);
+        }
+        if let Some((streams, counter)) = &mut this.gate {
+            let data = if received {
+                counter.observe(streams, &output.filled()[before..])
+            } else {
+                0
+            };
+            if let Some(mobile) = &mut this.mobile {
+                mobile.finish(counter, data);
             }
         }
         polled
@@ -1562,6 +1731,47 @@ mod tests {
     use super::*;
     use crate::stream::XhttpConfigInput;
 
+    #[tokio::test]
+    async fn mobile_h2_control_frames_progress_at_the_cap_and_data_waits() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let budget = Budget::low_memory();
+        let limit = budget.limit(Category::H2);
+        let mut occupied = budget.try_reserve(Category::H2, limit).unwrap();
+        let streams = ConnectionStreams::new(ReadGate::new(limit));
+        let unread = streams.register(1);
+        let (socket, mut peer) = tokio::io::duplex(128);
+        let (mut client, _) = WatchedIo::new(
+            Box::new(socket),
+            false,
+            Some(streams),
+            Some(budget.clone()),
+            None,
+        );
+        let ping = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        peer.write_all(&ping).await.unwrap();
+        peer.write_all(&[0, 0, 4, 0, 0, 0, 0, 0, 1, 9, 8, 7, 6])
+            .await
+            .unwrap();
+        let mut control = [0; 17];
+        client.read_exact(&mut control).await.unwrap();
+        assert_eq!(control, ping);
+        client.read_exact(&mut [0; 9]).await.unwrap();
+        assert!(client.read_u8().now_or_never().is_none());
+        occupied.shrink_to(limit - 4);
+        assert_eq!(client.read_u8().await.unwrap(), 9);
+        // Even a partial DATA frame has room to complete under pressure.
+        assert_eq!(budget.snapshot().used, limit);
+        let mut tail = [0; 3];
+        client.read_exact(&mut tail).await.unwrap();
+        assert_eq!(tail, [8, 7, 6]);
+        drop(occupied);
+        assert_eq!(budget.snapshot().used, 4);
+        unread.consumed(1);
+        assert_eq!(budget.snapshot().used, 3);
+        drop(unread);
+        assert_eq!(budget.snapshot().used, 0);
+    }
+
     #[test]
     fn waiting_frames_share_blocks_and_an_idle_body_keeps_none() {
         let mut body = ReceivedBody::default();
@@ -1661,6 +1871,7 @@ mod tests {
                 H2ReceiveWindow::Fixed(4 << 20),
                 15 << 20,
                 &params,
+                &Budget::standard(),
             ),
         )
         .await

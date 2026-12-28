@@ -96,6 +96,67 @@ async fn eventually(seen: &StdMutex<Seen>, check: impl Fn(&Seen) -> bool) {
 }
 
 #[tokio::test]
+async fn mobile_send_waits_for_another_engines_quota_then_delivers_exact_bytes() {
+    let budget = Budget::low_memory();
+    let (peer, _) = echo_peer(Vec::new()).await;
+    let mut stream = budget
+        .scope(connect(&[peer], None, &config(vec![]), None, None))
+        .await
+        .unwrap();
+    let all = budget
+        .try_reserve(Category::KcpTx, budget.limit(Category::KcpTx))
+        .unwrap();
+    let writer = tokio::spawn(async move {
+        stream.write_all(b"resume").await.unwrap();
+        stream
+    });
+    within(async {
+        while budget.snapshot().denied == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(!writer.is_finished());
+    drop(all);
+    let mut stream = within(writer).await.unwrap();
+    let mut buf = [0; 6];
+    within(stream.read_exact(&mut buf)).await.unwrap();
+    assert_eq!(&buf, b"resume");
+}
+
+#[tokio::test]
+async fn mobile_idle_engines_are_charged_until_the_driver_stops() {
+    let budget = Budget::mobile();
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = server.local_addr().unwrap();
+    let mut held = Vec::new();
+    for count in 1..=200 {
+        let stream = budget
+            .scope(connect(&[peer], None, &config(vec![]), None, None))
+            .await
+            .unwrap();
+        held.push(stream);
+        if count == 100 || count == 200 {
+            assert_eq!(
+                budget.snapshot().used,
+                count * (RECEIVE_BUFFER + GAP_BYTES + 2048)
+            );
+        }
+    }
+    for stream in held {
+        let mut inner = stream.shared.lock();
+        inner.engine.abort(1);
+        stream.shared.signal(inner);
+    }
+    within(async {
+        while budget.snapshot().used != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn bytes_come_back_from_an_echo_peer() {
     let (peer, seen) = echo_peer(Vec::new()).await;
     let mut stream = connect(&[peer], None, &config(Vec::new()), None, None)
@@ -385,6 +446,7 @@ fn watched(
             source: Box::new(move |_| *source.lock().unwrap()),
         }),
     )
+    .unwrap()
 }
 
 /// Datagrams that leave from another address reach Xray-core's server as a

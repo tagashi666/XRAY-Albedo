@@ -200,7 +200,7 @@ async fn remote_read_error_ends_the_flow_without_a_half_close() {
     )
     .await
     .expect("failed read must end the flow with the upload still open");
-    assert_eq!(termination, TcpBridgeTermination::Graceful);
+    assert_eq!(termination, TcpBridgeTermination::Failed);
     assert!(matches!(
         events.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)

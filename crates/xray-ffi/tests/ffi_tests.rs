@@ -805,7 +805,8 @@ fn ffi_reports_exact_current_capabilities() {
         | xray_ffi::XRAY_FFI_CAPABILITY_TUN_MTU
         | xray_ffi::XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT
         | xray_ffi::XRAY_FFI_CAPABILITY_RUNTIME_WORKER_THREADS
-        | xray_ffi::XRAY_FFI_CAPABILITY_NETWORK_CHANGE;
+        | xray_ffi::XRAY_FFI_CAPABILITY_NETWORK_CHANGE
+        | xray_ffi::XRAY_FFI_CAPABILITY_MEMORY_PRESSURE;
 
     assert_eq!(xray_ffi::XRAY_FFI_CAPABILITY_NETWORK_CHANGE, 1 << 32);
     assert_eq!(XRAY_FFI_CAPABILITIES, expected);
@@ -2619,11 +2620,13 @@ fn ffi_tun_stats_accepts_legacy_v1_prefix_without_overwriting_tail() {
     );
     // Three TUN-fd counters, `udp_oversize_datagrams` (ABI 1.16), then five
     // TUN path counters (ABI 1.19).
-    assert_eq!(current_size, legacy_size + 9 * std::mem::size_of::<u64>());
+    let v120_size = std::mem::offset_of!(XrayTunStats, tcp_listeners);
+    assert_eq!(v120_size, legacy_size + 9 * std::mem::size_of::<u64>());
+    assert_eq!(current_size, v120_size + 33 * std::mem::size_of::<u64>());
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(legacy_size, 560);
-        assert_eq!(current_size, 632);
+        assert_eq!(v120_size, 632);
     }
 
     let mut guarded = GuardedLegacyXrayTunStats {
@@ -2671,6 +2674,41 @@ fn ffi_tun_stats_accepts_legacy_v1_prefix_without_overwriting_tail() {
     unsafe {
         xray_core_free(core);
     }
+}
+
+#[test]
+fn ffi_tun_stats_preserves_v120_size_and_guard_on_repeated_calls() {
+    #[repr(C)]
+    struct V120 {
+        size: usize,
+        counters: [u64; 78],
+    }
+    #[repr(C)]
+    struct Guarded {
+        stats: V120,
+        guard: [u64; 8],
+    }
+    let size = std::mem::size_of::<V120>();
+    assert_eq!(size, std::mem::offset_of!(XrayTunStats, tcp_listeners));
+    let mut buffer = Guarded {
+        stats: V120 {
+            size,
+            counters: [u64::MAX; 78],
+        },
+        guard: [0x1234_5678; 8],
+    };
+    let mut err = std::ptr::null_mut();
+    let core = loaded_core(&mut err);
+    for _ in 0..2 {
+        let status =
+            unsafe { xray_tun_stats(core, std::ptr::from_mut(&mut buffer.stats).cast(), &mut err) };
+        assert_eq!(status, XrayStatus::Ok);
+        assert!(err.is_null());
+        assert_eq!(buffer.stats.size, size);
+        assert_eq!(buffer.stats.counters[77], 0);
+        assert_eq!(buffer.guard, [0x1234_5678; 8]);
+    }
+    unsafe { xray_core_free(core) };
 }
 
 #[test]
@@ -3759,6 +3797,112 @@ fn ffi_reports_invalid_utf8_error() {
 
     unsafe {
         xray_core_free(core);
+    }
+}
+
+#[test]
+fn ffi_mobile_pressure_validates_input_and_preserves_old_handles() {
+    use xray_ffi::xray_core_set_memory_pressure;
+    unsafe {
+        let mut err = std::ptr::null_mut();
+        let core = xray_core_new(&mut err);
+        assert_eq!(
+            xray_core_set_memory_pressure(core, 2, &mut err),
+            XrayStatus::InvalidArgument
+        );
+        assert_error(&mut err, XrayStatus::InvalidArgument, "memory pressure");
+        assert_eq!(
+            xray_core_set_memory_pressure(core, 1, &mut err),
+            XrayStatus::Ok
+        );
+        assert_eq!(
+            xray_core_set_tun_runtime_profile(
+                core,
+                XrayTunRuntimeProfile::Mobile as libc::c_int,
+                &mut err
+            ),
+            XrayStatus::Ok
+        );
+        let raw = CString::new(
+            r#"{"inbounds":[{"protocol":"tun"}],"outbounds":[{"protocol":"freedom"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            xray_core_load_config_json(core, raw.as_ptr(), &mut err),
+            XrayStatus::Ok
+        );
+        let second = xray_core_new(&mut err);
+        assert_eq!(
+            xray_core_set_tun_runtime_profile(
+                second,
+                XrayTunRuntimeProfile::LowMemory as libc::c_int,
+                &mut err
+            ),
+            XrayStatus::Ok
+        );
+        assert_eq!(
+            xray_core_load_config_json(second, raw.as_ptr(), &mut err),
+            XrayStatus::Ok
+        );
+        for value in [1, 1, 0] {
+            assert_eq!(
+                xray_core_set_memory_pressure(core, value, &mut err),
+                XrayStatus::Ok
+            );
+            assert!(err.is_null());
+            for (handle, limit_mib, pressure) in [(core, 24, u64::from(value)), (second, 16, 0)] {
+                let mut stats = XrayTunStats::default();
+                assert_eq!(xray_tun_stats(handle, &mut stats, &mut err), XrayStatus::Ok);
+                assert_eq!(stats.mobile_budget_limit_bytes, limit_mib << 20);
+                assert_eq!(stats.mobile_budget_pressure, pressure);
+            }
+        }
+        xray_core_free(second);
+        xray_core_free(core);
+    }
+}
+
+#[test]
+fn ffi_mobile_config_errors_include_path_and_migration_hint() {
+    for (json, field, hint) in [
+        (
+            r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[]}}]}"#,
+            "$.outbounds[0]",
+            "Migrate legacy",
+        ),
+        (
+            r#"{"outbounds":[{"protocol":"trojan","settings":{"servers":[]}}]}"#,
+            "$.outbounds[0]",
+            "Migrate legacy",
+        ),
+        (
+            r#"{"outbounds":[{"protocol":"freedom","proxySettings":{"tag":"other"}}]}"#,
+            "$.outbounds[0]",
+            "Migrate legacy",
+        ),
+        (
+            r#"{"dns":{"servers":["198.18.0.1"]}}"#,
+            "$.dns.servers",
+            "FakeDNS",
+        ),
+        (
+            r#"{"dns":{"servers":["198.18.0.2"]}}"#,
+            "$.dns.servers",
+            "FakeDNS",
+        ),
+    ] {
+        let raw = CString::new(json).unwrap();
+        let mut err = std::ptr::null_mut();
+        unsafe {
+            let core = xray_core_new(&mut err);
+            assert_eq!(
+                xray_core_load_config_json(core, raw.as_ptr(), &mut err),
+                XrayStatus::ConfigError
+            );
+            assert_error_message(err, field);
+            assert_error(&mut err, XrayStatus::ConfigError, hint);
+            xray_core_free(core);
+        }
     }
 }
 

@@ -68,6 +68,27 @@ async fn core_dialing(
     extra: &str,
     profile: TunRuntimeProfile,
 ) -> crate::Core {
+    core_dialing_many(vec![stream], extra, profile).await
+}
+
+async fn core_dialing_many(
+    streams: Vec<DuplexStream>,
+    extra: &str,
+    profile: TunRuntimeProfile,
+) -> crate::Core {
+    core_with_connector(
+        Arc::new(DuplexConnector(Mutex::new(streams))),
+        extra,
+        profile,
+    )
+    .await
+}
+
+async fn core_with_connector(
+    connector: Arc<dyn xray_transport::ResolvedTcpConnector>,
+    extra: &str,
+    profile: TunRuntimeProfile,
+) -> crate::Core {
     let raw = format!(
         r#"{{{extra}"inbounds":[{{"tag":"tun-in","protocol":"tun"}}],"outbounds":[{{"protocol":"freedom","tag":"direct"}}]}}"#
     );
@@ -76,7 +97,7 @@ async fn core_dialing(
         .config;
     let dialer = TransportDialer::system()
         .expect("system dialer")
-        .with_resolved_tcp_connector(Arc::new(DuplexConnector(Mutex::new(vec![stream]))));
+        .with_resolved_tcp_connector(connector);
     let mut core = crate::Core::with_transport_dialer_and_tun_options(
         config,
         Arc::new(dialer),
@@ -641,5 +662,263 @@ async fn pooled_dns_connection_is_closed_at_its_expiry_with_no_other_input() {
         "closed {:?} after the answer",
         closed - answered
     );
+    core.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mobile_fails_a_refused_dial_with_reset_and_releases_the_slot() {
+    let mut core = core_dialing_many(vec![], "", TunRuntimeProfile::Mobile).await;
+    let tun = core.tun();
+    let server = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 20), 443);
+    timeout(Duration::from_secs(3), async {
+        tun.push_inbound(tcp_segment(server, 1000, 0, TCP_SYN, &[]))
+            .await
+            .unwrap();
+        receive_segment(tun, |flags, _| flags & TCP_RST != 0).await;
+        while tun.stats().await.active_tcp_flows != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("failed dial should immediately return a slot");
+    let stats = tun.stats().await;
+    assert_eq!(stats.tcp_dial_errors, 1);
+    assert_eq!(stats.tcp_rejected_flow_limit, 0);
+    assert_eq!(stats.tcp_rejected_open_limit, 0);
+    assert_eq!(stats.tun_tcp_budget_bytes, 0);
+    core.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mobile_burst_keeps_older_connections_alive_across_network_change() {
+    for (profile, base, limit) in [
+        (TunRuntimeProfile::Mobile, 256, 320),
+        (TunRuntimeProfile::LowMemory, 128, 160),
+    ] {
+        let (streams, mut peers): (Vec<_>, Vec<_>) =
+            (0..limit).map(|_| tokio::io::duplex(128)).unzip();
+        let mut core = core_dialing_many(streams, "", profile).await;
+        let tun = core.tun();
+        let addr = |n: u16| SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 30), 10000 + n);
+        timeout(Duration::from_secs(20), async {
+            for n in 0..limit {
+                let (seq, ack) = open_tcp_flow(tun, addr(n)).await;
+                tun.push_inbound(tcp_segment(addr(n), seq, ack, TCP_PSH | TCP_ACK, b"hi"))
+                    .await
+                    .unwrap();
+                let mut buf = [0; 2];
+                peers[usize::from(limit - 1 - n)]
+                    .read_exact(&mut buf)
+                    .await
+                    .unwrap();
+                assert_eq!(&buf, b"hi");
+            }
+            core.network_changed();
+            tun.push_inbound(tcp_segment(addr(limit), 1000, 0, TCP_SYN, &[]))
+                .await
+                .unwrap();
+            while tun.stats().await.tcp_rejected_flow_limit == 0 {
+                tokio::task::yield_now().await;
+            }
+            let stats = tun.stats().await;
+            assert_eq!(stats.tcp_flow_limit, u64::from(limit));
+            assert_eq!(stats.tcp_open_limit, u64::from(limit - base));
+            assert_eq!(stats.tcp_established, u64::from(limit));
+            assert_eq!(stats.tcp_opening + stats.tcp_waiting, 0);
+            assert_eq!(stats.tcp_rejected_open_limit + stats.tcp_rejected_memory, 0);
+            assert!(stats.tun_tcp_budget_bytes > 0);
+            // The first quiet connection still carries traffic after the overflow.
+            peers.last_mut().unwrap().write_all(b"reply").await.unwrap();
+            receive_segment(tun, |_, data| data == b"reply").await;
+        })
+        .await
+        .expect("the additional burst must not evict established flows");
+        core.stop().await.unwrap();
+        assert_eq!(core.tun().stats().await.tun_tcp_budget_bytes, 0);
+    }
+}
+
+#[tokio::test]
+async fn mobile_udp_echo_uses_and_returns_credit_even_when_tcp_is_saturated() {
+    let mut core = core_dialing_many(vec![], "", TunRuntimeProfile::LowMemory).await;
+    let budget = core.transport_dialer.mobile_budget().clone();
+    let _full = budget
+        .try_reserve(Category::TunTcp, budget.limit(Category::TunTcp))
+        .unwrap();
+    let tun = core.tun();
+    // Opening TCP under this pressure must be reported separately from
+    // reaching the table limit. UDP still has its own credit.
+    let server = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 21), 443);
+    tun.push_inbound(tcp_segment(server, 1000, 0, TCP_SYN, &[]))
+        .await
+        .unwrap();
+    timeout(
+        Duration::from_secs(3),
+        receive_segment(tun, |flags, _| flags & TCP_RST != 0),
+    )
+    .await
+    .unwrap();
+    let stats = tun.stats().await;
+    assert_eq!(stats.tcp_rejected_memory, 1);
+    assert_eq!(stats.tcp_rejected_flow_limit, 0);
+    let echo = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = echo.local_addr().unwrap().port();
+    timeout(Duration::from_secs(30), async {
+        for id in 0..2400u16 {
+            let payload = id.to_be_bytes();
+            let packet = build_ipv4_udp_packet(
+                CLIENT,
+                CLIENT_PORT + id,
+                Ipv4Addr::LOCALHOST,
+                port,
+                &payload,
+            )
+            .unwrap();
+            tun.push_inbound(packet).await.unwrap();
+            let mut out = [0; 16];
+            let (len, peer) = echo.recv_from(&mut out).await.unwrap();
+            assert_eq!(&out[..len], &payload);
+            echo.send_to(&out[..len], peer).await.unwrap();
+            let reply = parse_udp_packet(&tun.poll_outbound().await.unwrap()).unwrap();
+            assert_eq!(reply.payload.as_ref(), payload);
+        }
+    })
+    .await
+    .expect("UDP starved by TCP");
+    let stats = tun.stats().await;
+    assert_eq!(stats.udp_remote_read_bytes, 4800);
+    assert_eq!(
+        stats.inbound_dropped_packets + stats.outbound_dropped_packets,
+        0
+    );
+    core.stop().await.unwrap();
+    let stats = core.tun().stats().await;
+    assert_eq!(
+        stats.tun_udp_budget_bytes + stats.tun_packet_budget_bytes,
+        0
+    );
+}
+
+/// Keep the first wave of dials suspended to force later SYNs through the
+/// mobile waiting path. A TCP echo server on a fast host seldom does this.
+struct DelayedDials {
+    release: Semaphore,
+    peers: mpsc::UnboundedSender<(u16, DuplexStream)>,
+}
+
+#[async_trait::async_trait]
+impl xray_transport::ResolvedTcpConnector for DelayedDials {
+    async fn connect_resolved(
+        &self,
+        target: &Target,
+        _: &[SocketAddr],
+        _: Option<&xray_transport::HappyEyeballsConfig>,
+    ) -> Result<BoxedTransportStream, TransportError> {
+        self.release.acquire().await.unwrap().forget();
+        let (client, peer) = tokio::io::duplex(16 * 1024);
+        self.peers.send((target.port, peer)).unwrap();
+        Ok(Box::new(client))
+    }
+}
+
+#[tokio::test]
+async fn mobile_dial_queue_serves_rush_200_then_20_without_stealing_slots() {
+    let (peers, mut connected) = mpsc::unbounded_channel();
+    let connector = Arc::new(DelayedDials {
+        release: Semaphore::new(0),
+        peers,
+    });
+    let mut core = core_with_connector(connector.clone(), "", TunRuntimeProfile::Mobile).await;
+    let tun = core.tun();
+    let addr = |n: u16| SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 70), n);
+    timeout(Duration::from_secs(30), async {
+        for (port, count) in [(10000u16, 200u16), (20000, 20)] {
+            let mut pending = HashMap::new();
+            for n in port..port + count {
+                pending.insert(n, open_tcp_flow(tun, addr(n)).await);
+            }
+            let stats = tun.stats().await;
+            assert_eq!(stats.tcp_opening, u64::from(count.min(64)));
+            assert_eq!(stats.tcp_waiting, u64::from(count.saturating_sub(64)));
+            assert_eq!(
+                stats.tcp_rejected_open_limit + stats.tcp_rejected_flow_limit,
+                0
+            );
+            connector.release.add_permits(usize::from(count));
+            let mut sessions = Vec::new();
+            for _ in 0..count {
+                let (n, peer) = connected.recv().await.unwrap();
+                let (seq, ack) = pending.remove(&n).unwrap();
+                sessions.push((n, peer, seq, ack));
+            }
+            // All the connections stay open together through 16 KiB per flow.
+            let data = [0x3c; 1024];
+            for _ in 0..16 {
+                for (n, peer, seq, ack) in &mut sessions {
+                    tun.push_inbound(tcp_segment(addr(*n), *seq, *ack, TCP_PSH | TCP_ACK, &data))
+                        .await
+                        .unwrap();
+                    let mut received = [0; 1024];
+                    peer.read_exact(&mut received).await.unwrap();
+                    assert_eq!(data, received);
+                    *seq += 1024;
+                    while let Some(packet) = tun.try_poll_outbound().await.unwrap() {
+                        assert!(received_segment(&packet)
+                            .is_none_or(|(flags, _, _)| flags & TCP_RST == 0));
+                    }
+                }
+            }
+            for (n, _peer, seq, ack) in sessions {
+                tun.push_inbound(tcp_segment(addr(n), seq, ack, TCP_RST | TCP_ACK, &[]))
+                    .await
+                    .unwrap();
+            }
+            while tun.stats().await.active_tcp_flows > 0 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(tun.stats().await.tcp_queue_timeouts, 0);
+        }
+    })
+    .await
+    .expect("bounded mobile queue did not drain");
+    core.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mobile_reset_from_the_remote_releases_the_established_slot_without_linger() {
+    let raw = r#"{"inbounds":[{"protocol":"tun"}],"outbounds":[{"protocol":"freedom"}]}"#;
+    let config = xray_config::parse_xray_json(raw).unwrap().config;
+    let mut core = crate::Core::with_tun_runtime_options(
+        config,
+        TunRuntimeOptions::with_profile(TunRuntimeProfile::Mobile),
+    )
+    .unwrap();
+    core.start().await.unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let tun = core.tun();
+    timeout(Duration::from_secs(5), async {
+        let (seq, ack) = open_tcp_flow(tun, addr).await;
+        let (mut peer, _) = listener.accept().await.unwrap();
+        tun.push_inbound(tcp_segment(addr, seq, ack, TCP_PSH | TCP_ACK, b"hi"))
+            .await
+            .unwrap();
+        let mut data = [0; 2];
+        peer.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"hi");
+        socket2::SockRef::from(&peer)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(peer);
+        receive_segment(tun, |flags, _| flags & TCP_RST != 0).await;
+        let stats = tun.stats().await;
+        assert_eq!(stats.active_tcp_flows, 0);
+        assert_eq!(stats.tcp_remote_read_errors, 1);
+        assert_eq!(stats.tcp_dial_errors, 0);
+    })
+    .await
+    .expect("a peer reset must not enter the ordinary FIN linger");
     core.stop().await.unwrap();
 }

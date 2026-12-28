@@ -116,6 +116,7 @@ jobs:
           mkdir -p kit
           cp "$apk" kit/XRAY-Albedo-Android.apk
           cp docs/testing-android.md kit/START.md
+          python3 scripts/stage_mobile_review.py kit --platform android --commit "$GITHUB_SHA"
           cp docs/mobile-report.md LICENSE THIRD_PARTY_NOTICES.md kit/
           printf '%s\n' "$GITHUB_SHA" > kit/BUILD.txt
           (cd kit && sha256sum XRAY-Albedo-Android.apk > SHA256SUMS && sha256sum -c SHA256SUMS)
@@ -186,6 +187,7 @@ jobs:
           cp platform/apple/XrayClient/dat/{geoip,geosite}.dat kit/platform/apple/XrayClient/dat/
           test ! -e kit/platform/apple/XrayClient/Config/Local.xcconfig
           cp docs/testing-iphone.md kit/START.md
+          python3 scripts/stage_mobile_review.py kit --platform ios --commit "$GITHUB_SHA"
           cp docs/mobile-report.md kit/
           printf '%s\n' "$GITHUB_SHA" > kit/BUILD.txt
           cd kit

@@ -1519,3 +1519,249 @@ fn one_port_round_robin_over_200_peers_instructions() {
         "profile {profile_name}: one port, {PEERS} peers in turn, {per_trip} instructions per round trip"
     );
 }
+
+// The same client device as the heap tests. With no fixture this covers
+// the harness over freedom. scripts/run_mobile_loopback.py replaces only
+// the outbound graph with a real local Xray server and pinned TLS.
+#[test]
+fn mobile_transport_phases() {
+    let _measuring = MEASURING.lock().unwrap_or_else(PoisonError::into_inner);
+    let config = match std::env::var("ALBEDO_TEST_GRAPH") {
+        Ok(file) => std::fs::read_to_string(file).unwrap(),
+        Err(_) => {
+            r#"{"inbounds":[{"protocol":"tun"}],"outbounds":[{"protocol":"freedom"}]}"#.into()
+        }
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(run_mobile_phases(config));
+}
+
+async fn run_mobile_phases(config: String) {
+    let get = |name, default| {
+        std::env::var(name)
+            .map(|s| s.parse::<usize>().unwrap())
+            .unwrap_or(default)
+    };
+    let holds = get("ALBEDO_HOLD", 2);
+    let stalled = get("ALBEDO_STALL", 1);
+    let uploads = get("ALBEDO_UPLOAD", 1);
+    let cycles = get("ALBEDO_CYCLES", 1);
+    let quiet_ms = get("ALBEDO_QUIET_MS", 20);
+    let rest_ms = get("ALBEDO_REST_MS", 0);
+    let rush = get("ALBEDO_RUSH", 0);
+    let storm = get("ALBEDO_STORM", 0);
+    let count = holds + stalled + uploads + rush + storm;
+    assert!((1..=512).contains(&count) && (1..=20).contains(&cycles));
+    let config = parse_xray_json(&config).unwrap().config;
+    let (profile, name) = profile_from_env();
+    let mut core =
+        Core::with_tun_runtime_options(config, TunRuntimeOptions::with_profile(profile)).unwrap();
+    core.start().await.unwrap();
+    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let SocketAddr::V4(target) = server.local_addr().unwrap() else {
+        unreachable!()
+    };
+    const UP: usize = 256 * 1024;
+    let (reset, _) = tokio::sync::watch::channel(0usize);
+    let epoch = reset.clone();
+    let acceptor = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = server.accept().await {
+            let mut cut = epoch.subscribe();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 8192];
+                match stream.read_u8().await {
+                    Ok(b'h') => stream.write_all(b"ok").await?,
+                    Ok(b's') => {
+                        buf.fill(0x5a);
+                        for _ in 0..256 {
+                            stream.write_all(&buf).await?;
+                        }
+                    }
+                    Ok(b'u') => {
+                        for _ in 0..UP / buf.len() {
+                            stream.read_exact(&mut buf).await?;
+                            if buf.iter().any(|b| *b != 0x37) {
+                                return Err(std::io::Error::other("corrupt upload"));
+                            }
+                        }
+                        stream.write_all(b"ok").await?;
+                    }
+                    _ => return Ok::<(), std::io::Error>(()),
+                }
+                loop {
+                    tokio::select! {
+                        _ = cut.changed() => break,
+                        read = stream.read(&mut buf) => {
+                            if read? == 0 { break; }
+                            stream.write_all(b"ok").await?;
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
+    });
+    let mut client = Client::new(count, 8192);
+    let payload = vec![0x37; 8192];
+    let base = live_bytes();
+    for cycle in 0..cycles {
+        for (phase, indices, op) in [
+            ("hold", 0..holds, b'h'),
+            ("stall", holds..holds + stalled, b's'),
+            ("up", holds + stalled..count - storm - rush, b'u'),
+            ("drop-recovery", count - storm - rush..count - rush, b'h'),
+            ("rush", count - rush..count, b'h'),
+            ("live", 0..if storm == 0 { holds } else { 0 }, b'l'),
+        ] {
+            if indices.is_empty() {
+                continue;
+            }
+            let mut sent = vec![0; indices.len()];
+            let mut replies = vec![0; indices.len()];
+            let mut peak = live_bytes();
+            let deadline = TokioInstant::now() + Duration::from_secs(30);
+            if phase == "drop-recovery" {
+                reset.send_replace(cycle + 1);
+                let deadline = TokioInstant::now() + Duration::from_millis(200);
+                while TokioInstant::now() < deadline {
+                    client.pump(core.tun()).await;
+                    sleep(Duration::from_millis(1)).await;
+                }
+            }
+            for i in indices.clone() {
+                if op == b'l' {
+                    continue;
+                }
+                let context = client.iface.context();
+                client
+                    .sockets
+                    .get_mut::<tcp::Socket>(client.flows[i])
+                    .connect(
+                        context,
+                        (*target.ip(), target.port()),
+                        40000 + (cycle * count + i) as u16,
+                    )
+                    .unwrap();
+            }
+            loop {
+                client.pump(core.tun()).await;
+                peak = peak.max(live_bytes());
+                for (slot, i) in indices.clone().enumerate() {
+                    let socket = client.socket(i);
+                    if sent[slot] == 0 && socket.can_send() {
+                        sent[slot] = socket.send_slice(&[op]).unwrap();
+                    }
+                    if op == b'u' && sent[slot] > 0 && sent[slot] <= UP && socket.can_send() {
+                        let len = payload.len().min(UP + 1 - sent[slot]);
+                        sent[slot] += socket.send_slice(&payload[..len]).unwrap();
+                    }
+                    if op == b's' && socket.can_recv() {
+                        // Leave the entire receive window unread.
+                        replies[slot] = 2;
+                    } else if op != b's' && socket.can_recv() && replies[slot] < 2 {
+                        let mut buf = [0; 2];
+                        let offset = replies[slot];
+                        let n = socket.recv_slice(&mut buf[..2 - offset]).unwrap();
+                        assert_eq!(&buf[..n], &b"ok"[offset..offset + n]);
+                        replies[slot] += n;
+                    }
+                }
+                if replies.iter().all(|n| *n == 2) {
+                    break;
+                }
+                assert!(
+                    TokioInstant::now() < deadline,
+                    "{phase} incomplete: {replies:?}, sent {sent:?}, stats {:?}",
+                    core.tun().stats().await
+                );
+                sleep(Duration::from_millis(1)).await;
+            }
+            if phase == "hold" && rest_ms > 0 {
+                // Leave the worker threads idle. Pumping the simulated host
+                // in a timer loop would turn the fixture itself into load.
+                sleep(Duration::from_millis(rest_ms as u64)).await;
+                let alive = core.tun().stats().await.active_tcp_flows;
+                assert_eq!(alive, holds as u64);
+                println!(
+                    "phase=rest duration_ms={rest_ms} active={alive} heap_delta={}",
+                    live_bytes() - base
+                );
+            }
+            let until =
+                TokioInstant::now() + Duration::from_millis(if op == b's' { 250 } else { 10 });
+            while TokioInstant::now() < until {
+                client.pump(core.tun()).await;
+                peak = peak.max(live_bytes());
+                sleep(Duration::from_millis(1)).await;
+            }
+            let budget = core.mobile_budget_snapshot();
+            assert!(budget.peak <= budget.limit);
+            let uploaded = if op == b'u' { UP * uploads } else { 0 };
+            println!(
+                    "phase={phase} profile={name} cycle={cycle} completed={} upload_bytes={uploaded} heap_peak_delta={} budget_used={} budget_peak={} rss_kib={:?}",
+                    indices.len(), peak-base, budget.used, budget.peak, current_rss()
+                );
+        }
+        for i in 0..count {
+            if storm != 0 && i < holds {
+                client.socket(i).abort();
+                continue;
+            }
+            assert!(
+                client.socket(i).is_active(),
+                "unexpected disconnect, flow {i}"
+            );
+            client.socket(i).abort();
+        }
+        let until = TokioInstant::now() + Duration::from_millis(quiet_ms as u64);
+        let deadline = until + Duration::from_secs(8);
+        loop {
+            client.pump(core.tun()).await;
+            if TokioInstant::now() >= until && core.tun().stats().await.active_tcp_flows == 0 {
+                break;
+            }
+            assert!(
+                TokioInstant::now() < deadline,
+                "flows remained after cancellation: {:?}",
+                core.tun().stats().await
+            );
+            sleep(Duration::from_millis(3)).await;
+        }
+        println!(
+            "phase=settled cycle={cycle} heap_delta={} budget={:?} rss_kib={:?}",
+            live_bytes() - base,
+            core.mobile_budget_snapshot(),
+            current_rss()
+        );
+    }
+    let accounting = core.outbound_accounting_snapshot();
+    for entry in accounting
+        .outbounds
+        .iter()
+        .filter(|v| v.opened_connections > 0)
+    {
+        println!(
+            "node={:?} opened={} completed={}",
+            entry.outbound_tag, entry.opened_connections, entry.completed_connections
+        );
+    }
+    core.stop().await.unwrap();
+    acceptor.abort();
+}
+
+fn current_rss() -> Option<usize> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|s| {
+            s.strip_prefix("VmRSS:")?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
+}

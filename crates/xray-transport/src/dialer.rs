@@ -94,6 +94,7 @@ pub struct TransportDialer {
     /// holds dialers.
     replaced: Option<Arc<Replaced>>,
     network_changes: crate::NetworkChanges,
+    mobile_budget: crate::mobile_budget::Budget,
 }
 
 /// What [`TransportDialer::with_route_probe`],
@@ -182,6 +183,7 @@ impl TransportDialer {
             tcp_proxy_protocol: None,
             replaced: None,
             network_changes: crate::NetworkChanges::default(),
+            mobile_budget: crate::mobile_budget::Budget::current(),
         })
     }
 
@@ -199,6 +201,7 @@ impl TransportDialer {
             tcp_proxy_protocol: None,
             replaced: None,
             network_changes: crate::NetworkChanges::default(),
+            mobile_budget: crate::mobile_budget::Budget::current(),
         }
     }
 
@@ -587,6 +590,34 @@ impl TransportDialer {
     /// a question only their pools can answer. Both receive this dialer and
     /// ask through `connect_resolved_with_alpn_policy` when they need one.
     pub async fn connect_stream(
+        &self,
+        config: &ConnectorConfig,
+        transport: &TransportLayer,
+        original_target: &Target,
+        candidates: &[SocketAddr],
+        happy_eyeballs: Option<&HappyEyeballsConfig>,
+    ) -> Result<BoxedTransportStream, TransportError> {
+        self.mobile_budget
+            .scope(self.connect_stream_scoped(
+                config,
+                transport,
+                original_target,
+                candidates,
+                happy_eyeballs,
+            ))
+            .await
+    }
+
+    pub fn with_mobile_budget(mut self, budget: crate::mobile_budget::Budget) -> Self {
+        self.mobile_budget = budget;
+        self
+    }
+
+    pub fn mobile_budget(&self) -> &crate::mobile_budget::Budget {
+        &self.mobile_budget
+    }
+
+    async fn connect_stream_scoped(
         &self,
         config: &ConnectorConfig,
         transport: &TransportLayer,

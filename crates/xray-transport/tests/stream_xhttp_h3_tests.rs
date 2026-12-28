@@ -2191,6 +2191,78 @@ async fn xhttp_h3_pool_reuses_one_dial_for_sequential_streams() {
 
 #[tokio::test]
 async fn h3_pool_fans_out_at_peer_stream_limit_one_then_reuses_connections() {
+    check_peer_stream_limit_one(false).await;
+}
+
+#[tokio::test]
+async fn mobile_h3_packet_upload_and_stalled_download_are_independent() {
+    use xray_transport::mobile_budget::{Budget, Category};
+    let budget = Budget::low_memory();
+    let (tls, address, server) = server_with_transport_options(None, Some(1), None).await;
+    let dials = Arc::new(AtomicUsize::new(0));
+    let dial = h3_network_dial(tls, address, dials.clone());
+    let transport = budget
+        .sync_scope(|| xhttp_h3_transport(XhttpModeSelection::PacketUp, unlimited_xmux(), 2 << 20));
+    let payload = vec![0x6f; 48 * 1024];
+    let expected = payload.clone();
+    let handler = tokio::spawn(async move {
+        let (get, mut download) = server.accept().await;
+        assert_eq!(get.method(), Method::GET);
+        drain_request(&mut download).await.unwrap();
+        download
+            .send_response(response(StatusCode::OK))
+            .await
+            .unwrap();
+        let sending = tokio::spawn(async move {
+            download
+                .send_data(Bytes::from(vec![0x5a; 512 * 1024]))
+                .await
+                .unwrap();
+            download.finish().await.unwrap();
+        });
+        let (post, mut upload) = server.accept().await;
+        assert_eq!(post.method(), Method::POST);
+        assert_eq!(drain_request(&mut upload).await.unwrap(), expected);
+        upload
+            .send_response(response(StatusCode::OK))
+            .await
+            .unwrap();
+        upload.finish().await.unwrap();
+        sending.await.unwrap();
+        server
+    });
+    timeout(DEADLINE, async {
+        let mut flow = transport.open_stream_with_h3_dial(dial).await.unwrap();
+        flow.write_all(&payload).await.unwrap();
+        flow.shutdown().await.unwrap();
+        while budget.snapshot().by_category[Category::XhttpUpload as usize] != 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(dials.load(Ordering::Acquire), 2);
+        // An unread GET has not earned growth merely by filling its channel.
+        let booked = budget.snapshot().by_category[Category::H3 as usize];
+        assert!((16 * 1024..=128 * 1024).contains(&booked));
+        let mut bytes = Vec::new();
+        flow.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, vec![0x5a; 512 * 1024]);
+        let _server = handler.await.unwrap();
+    })
+    .await
+    .expect("packet-up blocked behind the stalled GET");
+}
+
+#[tokio::test]
+async fn mobile_h3_paired_requests_progress_and_idle_pool_expires_without_a_new_request() {
+    check_peer_stream_limit_one(true).await;
+}
+
+async fn check_peer_stream_limit_one(mobile: bool) {
+    use xray_transport::mobile_budget::{Budget, Category};
+    let budget = if mobile {
+        Budget::low_memory()
+    } else {
+        Budget::standard()
+    };
     let (client_tls, server_addr, server) =
         server_with_transport_options(None, Some(1), None).await;
     let dials = Arc::new(AtomicUsize::new(0));
@@ -2234,7 +2306,8 @@ async fn h3_pool_fans_out_at_peer_stream_limit_one_then_reuses_connections() {
             uploads
         }
     });
-    let transport = xhttp_h3_transport(XhttpModeSelection::StreamUp, unlimited_xmux(), 4);
+    let transport =
+        budget.sync_scope(|| xhttp_h3_transport(XhttpModeSelection::StreamUp, unlimited_xmux(), 4));
 
     for payload in [b"first".as_slice(), b"second".as_slice()] {
         let mut stream = timeout(
@@ -2268,6 +2341,18 @@ async fn h3_pool_fans_out_at_peer_stream_limit_one_then_reuses_connections() {
         2,
         "released low-capacity connections must be reused without a third dial"
     );
+    if mobile {
+        assert!(budget.snapshot().by_category[Category::H3 as usize] > 0);
+        timeout(DEADLINE, async {
+            while budget.snapshot().used != 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("idle pooled connections must release both windows");
+        assert_eq!(dials.load(Ordering::Acquire), 2);
+    }
+    drop(transport);
 }
 
 #[tokio::test]

@@ -3,8 +3,8 @@
 //! Most transports size their buffers to the link. Flow-controlled multiplexed
 //! transports also hold whatever the peer may send and a slow reader has not
 //! taken yet, and on a phone that has to fit beside everything else inside a
-//! VPN extension's memory limit. The core sets the class from its runtime
-//! profile before it builds any outbound; until then it follows the target.
+//! VPN extension's memory limit. Core dialers scope their own policy over
+//! connection setup. Standalone callers follow the host default.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -34,6 +34,10 @@ pub fn set_memory_class(class: Option<MemoryClass>) {
 }
 
 pub fn memory_class() -> MemoryClass {
+    crate::mobile_budget::scoped_class().unwrap_or_else(host_memory_class)
+}
+
+pub fn host_memory_class() -> MemoryClass {
     match CLASS.load(Ordering::Relaxed) {
         STANDARD => MemoryClass::Standard,
         CONSTRAINED => MemoryClass::Constrained,

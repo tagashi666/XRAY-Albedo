@@ -18,6 +18,7 @@ struct Entry {
 }
 
 pub(super) struct UdpAdmission {
+    mobile: Budget,
     policy: TunAdmissionPolicy,
     entries: HashMap<UdpFlowKey, Entry>,
     limit: usize,
@@ -28,8 +29,9 @@ pub(super) struct UdpAdmission {
 }
 
 impl UdpAdmission {
-    pub(super) fn new(policy: TunAdmissionPolicy, limit: usize) -> Self {
+    pub(super) fn new(policy: TunAdmissionPolicy, limit: usize, mobile: Budget) -> Self {
         Self {
+            mobile,
             policy,
             entries: HashMap::new(),
             limit,
@@ -121,7 +123,10 @@ impl UdpAdmission {
                     if packets.len() < MAX_PACKETS_PER_FLOW
                         && self.buffered_bytes + packet.len() <= MAX_BUFFERED_BYTES
                     {
-                        packets.push(Bytes::copy_from_slice(packet));
+                        let Some(copy) = budget::copy_udp(&self.mobile, packet) else {
+                            return false;
+                        };
+                        packets.push(copy);
                         self.buffered_bytes += packet.len();
                     }
                     false
@@ -136,6 +141,9 @@ impl UdpAdmission {
         {
             return false;
         }
+        let Some(copy) = budget::copy_udp(&self.mobile, packet) else {
+            return false;
+        };
         let id = next_id.fetch_add(1, Ordering::Relaxed);
         let flow = raw_flow(id, UDP_PROTOCOL, udp.client, udp.target);
         let policy = self.policy.clone();
@@ -149,7 +157,7 @@ impl UdpAdmission {
                 last_seen: now,
                 // A copy, so a held packet does not keep its whole TUN read
                 // buffer alive while the host decides.
-                decision: Decision::Pending(vec![Bytes::copy_from_slice(packet)]),
+                decision: Decision::Pending(vec![copy]),
             },
         );
         false
@@ -201,7 +209,7 @@ mod tests {
     async fn pending_udp_admission_has_fixed_work_and_memory_bounds() {
         let policy =
             TunAdmissionPolicy::new(Arc::new(|_| true), Duration::from_secs(1), false).unwrap();
-        let mut state = UdpAdmission::new(policy, 1024);
+        let mut state = UdpAdmission::new(policy, 1024, Budget::mobile());
         let (_, shutdown) = watch::channel(false);
         let next_id = AtomicU64::new(0);
         let flows = HashMap::new();
@@ -228,7 +236,7 @@ mod tests {
     async fn stale_pending_udp_releases_budget_and_ignores_old_completion() {
         let policy =
             TunAdmissionPolicy::new(Arc::new(|_| true), Duration::from_secs(1), false).unwrap();
-        let mut state = UdpAdmission::new(policy, 1024);
+        let mut state = UdpAdmission::new(policy, 1024, Budget::mobile());
         let (_stop, shutdown) = watch::channel(false);
         let next_id = AtomicU64::new(10);
         let flows = HashMap::new();
@@ -258,7 +266,7 @@ mod tests {
     async fn denied_udp_tuple_expires_only_after_idle() {
         let policy =
             TunAdmissionPolicy::new(Arc::new(|_| false), Duration::from_secs(1), false).unwrap();
-        let mut state = UdpAdmission::new(policy, 1024);
+        let mut state = UdpAdmission::new(policy, 1024, Budget::mobile());
         let (_stop, shutdown) = watch::channel(false);
         let next_id = AtomicU64::new(10);
         let flows = HashMap::new();

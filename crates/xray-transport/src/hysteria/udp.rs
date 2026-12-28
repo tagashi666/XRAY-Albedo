@@ -15,6 +15,7 @@ use xray_routing::{Network, Target};
 
 use super::client::Shared;
 use super::{HysteriaClient, HysteriaError, HysteriaLimits};
+use crate::mobile_budget::{Budget, Category, Reservation};
 
 pub struct HysteriaDatagram {
     pub source: Target,
@@ -24,6 +25,7 @@ pub struct HysteriaDatagram {
 struct Queued {
     packet: HysteriaDatagram,
     _bytes: OwnedSemaphorePermit,
+    _charge: Option<Reservation>,
 }
 struct RetryDelivery {
     sender: mpsc::Sender<Queued>,
@@ -32,6 +34,7 @@ struct RetryDelivery {
 struct Sink {
     sender: mpsc::Sender<Queued>,
     reassembly: Reassembler,
+    partial: Option<Reservation>,
     activity: Arc<Activity>,
 }
 struct Entries {
@@ -65,6 +68,7 @@ impl Activity {
 
 pub(super) struct Registry {
     entries: Mutex<Entries>,
+    budget: Budget,
     queued_bytes: Arc<Semaphore>,
     limits: HysteriaLimits,
     epoch: Instant,
@@ -74,6 +78,7 @@ pub(super) struct Registry {
 impl Registry {
     pub fn new(limits: HysteriaLimits) -> Self {
         Self {
+            budget: Budget::current(),
             entries: Mutex::new(Entries {
                 closed: false,
                 next_id: 1,
@@ -146,6 +151,7 @@ impl Registry {
             Sink {
                 sender,
                 reassembly,
+                partial: None,
                 activity: Arc::clone(&activity),
             },
         );
@@ -167,8 +173,26 @@ impl Registry {
             .values_mut()
         {
             sink.reassembly.expire(now);
+            if sink.reassembly.buffered_payload_bytes() == 0 {
+                sink.partial = None;
+            }
         }
     }
+    // A replacement path can carry the same sessions. Discard only
+    // incomplete fragment sets, never delivered or queued datagrams.
+    pub(super) fn path_changed(&self) {
+        for sink in self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .values_mut()
+        {
+            sink.reassembly.clear();
+            sink.partial = None;
+        }
+    }
+
     fn feed(&self, bytes: &[u8], now: Instant) -> Option<RetryDelivery> {
         let Ok(message) = decode_udp_message(bytes) else {
             return None;
@@ -177,9 +201,48 @@ impl Registry {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let sink = entries.sessions.get_mut(&message.session_id)?;
         sink.activity.touch(tick);
-        let Ok(Some(packet)) = sink.reassembly.feed(&message, now) else {
+        let mut charge = None;
+        let fragmented = message.fragment_count > 1;
+        // The assembler's output coexists briefly with the input fragments.
+        // Include fragment slots as well as payload, even for tiny packets.
+        let slots = usize::from(message.fragment_count) * std::mem::size_of::<Option<Vec<u8>>>();
+        let metadata = slots + message.address.len() + 128;
+        if self.budget.is_mobile() {
+            if fragmented {
+                let bytes = 2 * (sink.reassembly.buffered_payload_bytes() + message.payload.len())
+                    + metadata;
+                if let Some(held) = &mut sink.partial {
+                    if !held.try_grow(bytes.saturating_sub(held.bytes())) {
+                        return None;
+                    }
+                } else {
+                    sink.partial = Some(self.budget.try_reserve(Category::Hy2Udp, bytes)?);
+                }
+            } else {
+                // A whole datagram between fragments leaves the partial intact.
+                charge = Some(
+                    self.budget
+                        .try_reserve(Category::Hy2Udp, message.payload.len() + metadata)?,
+                );
+            }
+        }
+        let result = sink.reassembly.feed(&message, now);
+        if fragmented {
+            let buffered = sink.reassembly.buffered_payload_bytes();
+            if buffered == 0 {
+                charge = sink.partial.take();
+            } else if let Some(held) = &mut sink.partial {
+                held.shrink_to(2 * buffered + metadata);
+            }
+        } else if sink.reassembly.buffered_payload_bytes() == 0 {
+            sink.partial = None;
+        }
+        let Ok(Some(packet)) = result else {
             return None;
         };
+        if let Some(held) = &mut charge {
+            held.shrink_to(packet.payload.len() + packet.address.len() + 128);
+        }
         let Ok(source) = super::parse_udp_source(&packet.address) else {
             return None;
         };
@@ -194,6 +257,7 @@ impl Registry {
                 payload: packet.payload,
             },
             _bytes: permit,
+            _charge: charge,
         };
         match sink.sender.try_send(queued) {
             Err(mpsc::error::TrySendError::Full(queued)) => Some(RetryDelivery {
@@ -342,6 +406,60 @@ impl Drop for HysteriaUdpSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_fragments_and_queued_packets_share_one_budget_across_registries() {
+        let budget = Budget::low_memory();
+        budget.sync_scope(|| {
+            let registry = Registry::new(HysteriaLimits::default());
+            let (id, mut receiver, _) = registry.register().unwrap();
+            let fragment = |index| {
+                encode_udp_message(&UdpMessage {
+                    session_id: id,
+                    packet_id: 7,
+                    fragment_id: index,
+                    fragment_count: 2,
+                    address: "example.com:53",
+                    payload: b"fragment",
+                })
+                .unwrap()
+            };
+            let now = Instant::now();
+            let first = fragment(0);
+            registry.feed(&first, now);
+            let held = budget.snapshot().used;
+            assert!(held >= 8);
+            registry.feed(&first, now);
+            assert_eq!(budget.snapshot().used, held);
+            let other = Registry::new(HysteriaLimits::default());
+            let (other_id, mut other_rx, _) = other.register().unwrap();
+            let full = budget
+                .try_reserve(Category::Hy2Udp, budget.limit(Category::Hy2Udp) - held)
+                .unwrap();
+            other.feed(&wire(other_id, b"full"), now);
+            assert!(other_rx.try_recv().is_err());
+            drop(full);
+            registry.expire(now + Duration::from_secs(6));
+            assert_eq!(budget.snapshot().used, 0);
+            registry.feed(&first, now);
+            registry.path_changed();
+            assert_eq!(budget.snapshot().used, 0);
+            registry.feed(&first, now);
+            registry.feed(&wire(id, b"whole"), now);
+            assert_eq!(receiver.try_recv().unwrap().packet.payload, b"whole");
+            assert_eq!(budget.snapshot().used, held);
+            registry.feed(&fragment(1), now);
+            assert!(budget.snapshot().used > 0);
+            assert_eq!(
+                receiver.try_recv().unwrap().packet.payload,
+                b"fragmentfragment"
+            );
+            assert_eq!(budget.snapshot().used, 0);
+            registry.feed(&first, now);
+            registry.remove(id);
+            assert_eq!(budget.snapshot().used, 0);
+        });
+    }
 
     fn wire(id: u32, payload: &[u8]) -> Vec<u8> {
         encode_udp_message(&UdpMessage {

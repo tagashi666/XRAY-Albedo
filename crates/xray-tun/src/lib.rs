@@ -131,6 +131,39 @@ pub struct TunStats {
     /// `write`/`writev` calls the fd-backed pump made on the TUN descriptor,
     /// including those that returned `EAGAIN`.
     pub tun_fd_write_calls: u64,
+    pub tcp_listeners: u64,
+    pub tcp_opening: u64,
+    pub tcp_established: u64,
+    pub tcp_closing: u64,
+    pub tcp_waiting: u64,
+    pub tcp_flow_limit: u64,
+    pub tcp_open_limit: u64,
+    pub tcp_rejected_flow_limit: u64,
+    pub tcp_rejected_open_limit: u64,
+    pub tcp_rejected_memory: u64,
+    pub tcp_dial_errors: u64,
+    pub tcp_dial_timeouts: u64,
+    pub tcp_queue_timeouts: u64,
+    pub tcp_handshake_timeouts: u64,
+    pub inbound_queued_bytes: u64,
+    pub outbound_queued_bytes: u64,
+    pub udp_queued_bytes: u64,
+    pub mobile_budget_used_bytes: u64,
+    pub mobile_budget_peak_bytes: u64,
+    pub mobile_budget_limit_bytes: u64,
+    pub mobile_budget_pressure: u64,
+    pub mobile_budget_denied: u64,
+    pub tun_tcp_budget_bytes: u64,
+    pub tun_udp_budget_bytes: u64,
+    pub tun_packet_budget_bytes: u64,
+    pub xhttp_upload_budget_bytes: u64,
+    pub h2_budget_bytes: u64,
+    pub h3_budget_bytes: u64,
+    pub kcp_tx_budget_bytes: u64,
+    pub kcp_rx_budget_bytes: u64,
+    pub hy2_budget_bytes: u64,
+    pub hy2_udp_budget_bytes: u64,
+    pub grpc_budget_bytes: u64,
 }
 
 /// Counters with one writing task each, kept on their own cache line (128
@@ -232,7 +265,54 @@ pub struct TunUdpQuicBlockedEvent {
     pub bytes: u64,
 }
 
+/// Optional shared accounting supplied by the Core. The charge follows the
+/// packet until its last slice is released, even after it leaves the queue.
+pub trait TunPacketBudget: Send + Sync {
+    fn track(&self, packet: Bytes) -> Result<Bytes, Bytes>;
+    fn direction_limit(&self) -> usize;
+    fn snapshot(&self, stats: &mut TunStats);
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum TcpRefusal {
+    FlowLimit,
+    OpenLimit,
+    Memory,
+    DialError,
+    DialTimeout,
+    QueueTimeout,
+    HandshakeTimeout,
+}
+
+#[derive(Default, Debug)]
+pub struct TcpOccupancy {
+    pub listeners: usize,
+    pub opening: usize,
+    pub established: usize,
+    pub closing: usize,
+    pub waiting: usize,
+    pub flow_limit: usize,
+    pub open_limit: usize,
+    pub udp_queued_bytes: usize,
+}
+
 pub struct TunEndpoint {
+    budget: std::sync::OnceLock<Box<dyn TunPacketBudget>>,
+    tcp_listeners: AtomicU64,
+    tcp_opening: AtomicU64,
+    tcp_established: AtomicU64,
+    tcp_closing: AtomicU64,
+    tcp_waiting: AtomicU64,
+    tcp_flow_limit: AtomicU64,
+    tcp_open_limit: AtomicU64,
+    tcp_rejected_flow_limit: AtomicU64,
+    tcp_rejected_open_limit: AtomicU64,
+    tcp_rejected_memory: AtomicU64,
+    tcp_dial_errors: AtomicU64,
+    tcp_dial_timeouts: AtomicU64,
+    tcp_queue_timeouts: AtomicU64,
+    tcp_handshake_timeouts: AtomicU64,
+    udp_queued_bytes: AtomicU64,
     config: TunConfig,
     inbound_tx: mpsc::Sender<Bytes>,
     inbound_rx: Mutex<mpsc::Receiver<Bytes>>,
@@ -374,6 +454,22 @@ impl TunEndpoint {
 
         Self {
             config,
+            budget: std::sync::OnceLock::new(),
+            tcp_listeners: AtomicU64::new(0),
+            tcp_opening: AtomicU64::new(0),
+            tcp_established: AtomicU64::new(0),
+            tcp_closing: AtomicU64::new(0),
+            tcp_waiting: AtomicU64::new(0),
+            tcp_flow_limit: AtomicU64::new(0),
+            tcp_open_limit: AtomicU64::new(0),
+            tcp_rejected_flow_limit: AtomicU64::new(0),
+            tcp_rejected_open_limit: AtomicU64::new(0),
+            tcp_rejected_memory: AtomicU64::new(0),
+            tcp_dial_errors: AtomicU64::new(0),
+            tcp_dial_timeouts: AtomicU64::new(0),
+            tcp_queue_timeouts: AtomicU64::new(0),
+            tcp_handshake_timeouts: AtomicU64::new(0),
+            udp_queued_bytes: AtomicU64::new(0),
             inbound_tx,
             inbound_rx: Mutex::new(inbound_rx),
             outbound_tx,
@@ -470,6 +566,46 @@ impl TunEndpoint {
         }
     }
 
+    /// Install before publishing this endpoint to packet producers.
+    pub fn set_packet_budget(&self, budget: Box<dyn TunPacketBudget>) {
+        assert!(
+            self.budget.set(budget).is_ok(),
+            "TUN budget already installed"
+        );
+    }
+
+    pub fn record_tcp_occupancy(&self, current: TcpOccupancy) {
+        self.tcp_listeners
+            .store(current.listeners as u64, Ordering::Relaxed);
+        self.tcp_opening
+            .store(current.opening as u64, Ordering::Relaxed);
+        self.tcp_established
+            .store(current.established as u64, Ordering::Relaxed);
+        self.tcp_closing
+            .store(current.closing as u64, Ordering::Relaxed);
+        self.tcp_waiting
+            .store(current.waiting as u64, Ordering::Relaxed);
+        self.tcp_flow_limit
+            .store(current.flow_limit as u64, Ordering::Relaxed);
+        self.tcp_open_limit
+            .store(current.open_limit as u64, Ordering::Relaxed);
+        self.udp_queued_bytes
+            .store(current.udp_queued_bytes as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_tcp_refusal(&self, reason: TcpRefusal) {
+        let counter = match reason {
+            TcpRefusal::FlowLimit => &self.tcp_rejected_flow_limit,
+            TcpRefusal::OpenLimit => &self.tcp_rejected_open_limit,
+            TcpRefusal::Memory => &self.tcp_rejected_memory,
+            TcpRefusal::DialError => &self.tcp_dial_errors,
+            TcpRefusal::DialTimeout => &self.tcp_dial_timeouts,
+            TcpRefusal::QueueTimeout => &self.tcp_queue_timeouts,
+            TcpRefusal::HandshakeTimeout => &self.tcp_handshake_timeouts,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub async fn push_inbound(&self, packet: Bytes) -> Result<(), TunError> {
         self.push_packet(packet, Direction::Inbound).await
     }
@@ -481,7 +617,7 @@ impl TunEndpoint {
     /// than the MTU is still dropped and counted; a closed queue returns
     /// `QueueClosed`. Dropping the future while it waits is safe.
     pub async fn push_inbound_waiting(&self, packet: Bytes) -> Result<(), TunError> {
-        let mut packet = match self.try_enqueue(packet, Direction::Inbound) {
+        let mut packet = match self.try_enqueue(packet, Direction::Inbound, false) {
             Ok(()) => return self.accepted(Direction::Inbound).await,
             Err(Refused::Other(error)) => return Err(error),
             Err(Refused::Full(packet)) => packet,
@@ -495,7 +631,7 @@ impl TunEndpoint {
             tokio::pin!(space, closed);
             space.as_mut().enable();
             closed.as_mut().enable();
-            packet = match self.try_enqueue(packet, Direction::Inbound) {
+            packet = match self.try_enqueue(packet, Direction::Inbound, false) {
                 Ok(()) => return self.accepted(Direction::Inbound).await,
                 Err(Refused::Other(error)) => return Err(error),
                 Err(Refused::Full(packet)) => packet,
@@ -503,6 +639,8 @@ impl TunEndpoint {
             tokio::select! {
                 () = space => {}
                 () = closed => {}
+                // The shared budget may free room outside this queue.
+                () = tokio::time::sleep(std::time::Duration::from_millis(25)), if self.budget.get().is_some() => {}
             }
         }
     }
@@ -517,6 +655,16 @@ impl TunEndpoint {
 
     pub async fn push_outbound(&self, packet: Bytes) -> Result<(), TunError> {
         self.push_packet(packet, Direction::Outbound).await
+    }
+
+    /// The stack already charged the outgoing packet at construction time.
+    /// A failed enqueue leaves its caller's clone and charge in the stack.
+    pub async fn push_accounted_outbound(&self, packet: Bytes) -> Result<(), TunError> {
+        match self.try_enqueue(packet, Direction::Outbound, true) {
+            Ok(()) => self.accepted(Direction::Outbound).await,
+            Err(Refused::Full(_)) => Err(TunError::QueueFull),
+            Err(Refused::Other(error)) => Err(error),
+        }
     }
 
     pub async fn poll_outbound(&self) -> Result<Bytes, TunError> {
@@ -591,7 +739,7 @@ impl TunEndpoint {
     }
 
     pub async fn stats(&self) -> TunStats {
-        TunStats {
+        let mut stats = TunStats {
             inbound_packets: self.inbound_packets.load(Ordering::Relaxed),
             outbound_packets: self.outbound_packets.load(Ordering::Relaxed),
             dropped_packets: self.dropped_packets.load(Ordering::Relaxed),
@@ -702,7 +850,29 @@ impl TunEndpoint {
             tun_fd_read_calls: self.fd_read_counts.get(0),
             tun_fd_read_would_block: self.fd_read_counts.get(1),
             tun_fd_write_calls: self.fd_write_counts.get(0),
+            tcp_listeners: self.tcp_listeners.load(Ordering::Relaxed),
+            tcp_opening: self.tcp_opening.load(Ordering::Relaxed),
+            tcp_established: self.tcp_established.load(Ordering::Relaxed),
+            tcp_closing: self.tcp_closing.load(Ordering::Relaxed),
+            tcp_waiting: self.tcp_waiting.load(Ordering::Relaxed),
+            tcp_flow_limit: self.tcp_flow_limit.load(Ordering::Relaxed),
+            tcp_open_limit: self.tcp_open_limit.load(Ordering::Relaxed),
+            tcp_rejected_flow_limit: self.tcp_rejected_flow_limit.load(Ordering::Relaxed),
+            tcp_rejected_open_limit: self.tcp_rejected_open_limit.load(Ordering::Relaxed),
+            tcp_rejected_memory: self.tcp_rejected_memory.load(Ordering::Relaxed),
+            tcp_dial_errors: self.tcp_dial_errors.load(Ordering::Relaxed),
+            tcp_dial_timeouts: self.tcp_dial_timeouts.load(Ordering::Relaxed),
+            tcp_queue_timeouts: self.tcp_queue_timeouts.load(Ordering::Relaxed),
+            tcp_handshake_timeouts: self.tcp_handshake_timeouts.load(Ordering::Relaxed),
+            udp_queued_bytes: self.udp_queued_bytes.load(Ordering::Relaxed),
+            inbound_queued_bytes: self.inbound_queued_bytes.load(Ordering::Relaxed) as u64,
+            outbound_queued_bytes: self.outbound_queued_bytes.load(Ordering::Relaxed) as u64,
+            ..TunStats::default()
+        };
+        if let Some(budget) = self.budget.get() {
+            budget.snapshot(&mut stats);
         }
+        stats
     }
 
     /// Adds one turn of the TUN runtime loop and the stack polls it made.
@@ -815,6 +985,11 @@ impl TunEndpoint {
     /// deliver. This is separate from queue admission drops because ownership
     /// has already moved into the pump's pending batch.
     pub fn record_tun_fd_outbound_drops(&self, packets: usize) {
+        self.record_stack_outbound_drops(packets);
+    }
+
+    /// Outgoing datagrams or inline control responses discarded due to pressure.
+    pub fn record_stack_outbound_drops(&self, packets: usize) {
         if packets == 0 {
             return;
         }
@@ -1099,7 +1274,7 @@ impl TunEndpoint {
     }
 
     async fn push_packet(&self, packet: Bytes, direction: Direction) -> Result<(), TunError> {
-        match self.try_enqueue(packet, direction) {
+        match self.try_enqueue(packet, direction, false) {
             Ok(()) => self.accepted(direction).await,
             Err(Refused::Full(_)) => {
                 self.record_drop(direction);
@@ -1111,7 +1286,12 @@ impl TunEndpoint {
 
     /// Queues the packet or says why not. Counts only an oversize packet as
     /// dropped: what a full queue means is the caller's to decide.
-    fn try_enqueue(&self, packet: Bytes, direction: Direction) -> Result<(), Refused> {
+    fn try_enqueue(
+        &self,
+        packet: Bytes,
+        direction: Direction,
+        accounted: bool,
+    ) -> Result<(), Refused> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refused::Other(TunError::QueueClosed));
         }
@@ -1129,23 +1309,39 @@ impl TunEndpoint {
         // Always room for one full packet, however shallow the queue.
         let byte_limit = depth
             .saturating_mul(QUEUE_BYTES_PER_SLOT)
+            .min(
+                self.budget
+                    .get()
+                    .map_or(usize::MAX, |b| b.direction_limit()),
+            )
             .max(self.config.mtu);
         if queued_bytes.fetch_add(len, Ordering::AcqRel) + len > byte_limit {
             queued_bytes.fetch_sub(len, Ordering::AcqRel);
             return Err(Refused::Full(packet));
         }
-        let send_result = match direction {
-            Direction::Inbound => self.inbound_tx.try_send(packet),
-            Direction::Outbound => self.outbound_tx.try_send(packet),
+        let slot = match direction {
+            Direction::Inbound => self.inbound_tx.try_reserve(),
+            Direction::Outbound => self.outbound_tx.try_reserve(),
         };
-        if send_result.is_err() {
-            queued_bytes.fetch_sub(len, Ordering::AcqRel);
-        }
-        match send_result {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(packet)) => Err(Refused::Full(packet)),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(Refused::Other(TunError::QueueClosed)),
-        }
+        let slot = match slot {
+            Ok(slot) => slot,
+            Err(error) => {
+                queued_bytes.fetch_sub(len, Ordering::AcqRel);
+                return Err(match error {
+                    mpsc::error::TrySendError::Full(()) => Refused::Full(packet),
+                    mpsc::error::TrySendError::Closed(()) => Refused::Other(TunError::QueueClosed),
+                });
+            }
+        };
+        let packet = match self.budget.get().filter(|_| !accounted) {
+            Some(budget) => budget.track(packet).map_err(|packet| {
+                queued_bytes.fetch_sub(len, Ordering::AcqRel);
+                Refused::Full(packet)
+            })?,
+            None => packet,
+        };
+        slot.send(packet);
+        Ok(())
     }
 
     /// Counts a queued packet and yields at saturation.

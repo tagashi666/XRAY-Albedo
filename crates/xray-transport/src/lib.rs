@@ -34,6 +34,7 @@ pub mod hysteria;
 pub mod kcp;
 pub mod masque;
 mod memory_class;
+pub mod mobile_budget;
 mod network_change;
 pub mod realm;
 pub mod sudoku;
@@ -78,7 +79,7 @@ pub use dns::{
 };
 pub use dns_pool::{DnsConnectionKey, DnsConnectionRoute};
 pub use happy_eyeballs::{connect_tcp_dual_stack, connect_tcp_happy_eyeballs, HappyEyeballsConfig};
-pub use memory_class::{memory_class, set_memory_class, MemoryClass};
+pub use memory_class::{host_memory_class, memory_class, set_memory_class, MemoryClass};
 pub use network_change::NetworkChanges;
 pub(crate) use penetrating_tls::{Carrier, PenetratingTlsStream};
 pub use reality_connector::{RealityTlsSession, RealityTlsSessionProvider};

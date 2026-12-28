@@ -236,6 +236,47 @@ impl HunkDecoder {
         }
     }
 
+    // Reserve room while the HTTP/2 chunk is still charged to its read
+    // gate. Never double a near-complete 4 MiB Hunk for its final bytes.
+    pub(super) fn push_charged(
+        &mut self,
+        bytes: &[u8],
+        charge: &mut crate::mobile_budget::Reservation,
+    ) -> bool {
+        let needed = self.buffer.len().saturating_add(bytes.len());
+        let target = if needed > self.buffer.capacity() {
+            needed
+                .next_power_of_two()
+                .min(MAX_RECEIVE_MESSAGE_SIZE + GRPC_HEADER_LEN)
+                .max(needed)
+        } else {
+            self.buffer.capacity()
+        };
+        // Small messages copy at most one payload. Large messages take
+        // the allocation and split off at most one DATA frame as a tail.
+        let overlap = target.min(MAX_RETAINED_DECODER_CAPACITY);
+        if !charge.try_grow((target + overlap).saturating_sub(charge.bytes())) {
+            return false;
+        }
+        if target > self.buffer.capacity() {
+            self.buffer.reserve_exact(target - self.buffer.len());
+        }
+        self.push(bytes);
+        true
+    }
+
+    pub(super) fn discard(&mut self) {
+        self.buffer = Vec::new();
+        self.consumed = 0;
+    }
+
+    pub(super) fn retained(&mut self) -> usize {
+        if self.buffer.is_empty() {
+            self.buffer = Vec::new();
+        }
+        self.buffer.capacity()
+    }
+
     pub fn push(&mut self, bytes: &[u8]) {
         self.buffer.extend_from_slice(bytes);
     }
@@ -251,10 +292,22 @@ impl HunkDecoder {
     /// (`websocket_frame.rs:next_event`) only because it was written before
     /// there was a caller to hold that concern.
     pub fn next_payload(&mut self) -> Result<Option<Vec<u8>>, String> {
-        let Some((payload, length)) = self.parse_message()? else {
+        let Some((bytes, length)) = self.parse_message()? else {
             self.compact();
             return Ok(None);
         };
+        let start = self.consumed + GRPC_HEADER_LEN;
+        if length > MAX_RETAINED_DECODER_CAPACITY {
+            // Transfer the input allocation to the pending reader. Only
+            // the tail of the same HTTP/2 DATA frame needs a new buffer.
+            self.buffer.copy_within(start..start + bytes, 0);
+            let tail = self.buffer.split_off(self.consumed + length);
+            let mut payload = std::mem::replace(&mut self.buffer, tail);
+            self.consumed = 0;
+            payload.truncate(bytes);
+            return Ok(Some(payload));
+        }
+        let payload = self.buffer[start..start + bytes].to_vec();
         self.consumed += length;
         self.compact();
         Ok(Some(payload))
@@ -308,8 +361,8 @@ impl HunkDecoder {
         self.consumed = 0;
     }
 
-    fn parse_message(&self) -> Result<Option<(Vec<u8>, usize)>, String> {
-        let bytes = &self.buffer[self.consumed..];
+    fn parse_message(&mut self) -> Result<Option<(usize, usize)>, String> {
+        let bytes = &mut self.buffer[self.consumed..];
         if bytes.len() < GRPC_HEADER_LEN {
             return Ok(None);
         }
@@ -350,7 +403,7 @@ impl HunkDecoder {
         }
 
         Ok(Some((
-            parse_hunk(&bytes[GRPC_HEADER_LEN..total], self.mode)?,
+            parse_hunk(&mut bytes[GRPC_HEADER_LEN..total], self.mode)?,
             total,
         )))
     }
@@ -400,7 +453,7 @@ impl HunkDecoder {
 /// which needs a recursive skipper and its own depth limit. Neither message has
 /// a group in it, so a group here means the peer is not sending one of them,
 /// and refusing is safer than recursing on its say-so.
-fn parse_hunk(body: &[u8], mode: HunkMode) -> Result<Vec<u8>, String> {
+fn parse_hunk(body: &mut [u8], mode: HunkMode) -> Result<usize, String> {
     // `MaxValidNumber` (`protobuf@v1.36.11/encoding/protowire/wire.go:24-27`),
     // enforced here because the decoder that unmarshals a `Hunk` enforces it:
     // `unmarshalPointerEager` parses every tag inline and refuses a field
@@ -417,7 +470,7 @@ fn parse_hunk(body: &[u8], mode: HunkMode) -> Result<Vec<u8>, String> {
     // wire-format data", and one numbered 2^29 - 1 unmarshals clean.
     const MAX_FIELD_NUMBER: u64 = (1 << 29) - 1;
 
-    let mut data: Vec<u8> = Vec::new();
+    let mut data = 0;
     let mut cursor = 0;
 
     while cursor < body.len() {
@@ -445,9 +498,11 @@ fn parse_hunk(body: &[u8], mode: HunkMode) -> Result<Vec<u8>, String> {
                 // The one line the mode changes: `Hunk` assigns, `MultiHunk`
                 // appends. See this function's doc for the two coders.
                 if mode == HunkMode::Single {
-                    data.clear();
+                    data = 0;
                 }
-                data.extend_from_slice(&body[start..end]);
+                // The destination lies entirely behind the unread fields.
+                body.copy_within(start..end, data);
+                data += end - start;
             }
             cursor = end;
             continue;

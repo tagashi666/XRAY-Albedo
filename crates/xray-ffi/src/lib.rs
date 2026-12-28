@@ -30,7 +30,7 @@ use xray_tun::TunTcpSlowFlowKind;
 use zeroize::Zeroize;
 
 pub const XRAY_FFI_ABI_MAJOR: u32 = 1;
-pub const XRAY_FFI_ABI_MINOR: u32 = 20;
+pub const XRAY_FFI_ABI_MINOR: u32 = 21;
 
 pub const XRAY_FFI_CAPABILITY_CONFIG_WARNINGS: u64 = 1 << 0;
 pub const XRAY_FFI_CAPABILITY_GEODATA_SEARCH: u64 = 1 << 1;
@@ -68,6 +68,8 @@ pub const XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT: u64 = 1 << 30;
 pub const XRAY_FFI_CAPABILITY_RUNTIME_WORKER_THREADS: u64 = 1 << 31;
 /// ABI 1.20: `xray_core_network_changed`.
 pub const XRAY_FFI_CAPABILITY_NETWORK_CHANGE: u64 = 1 << 32;
+/// ABI 1.21 adds the mobile budget stats tail and a pressure signal.
+pub const XRAY_FFI_CAPABILITY_MEMORY_PRESSURE: u64 = 1 << 33;
 
 pub const XRAY_FFI_CAPABILITIES: u64 = XRAY_FFI_CAPABILITY_CONFIG_WARNINGS
     | XRAY_FFI_CAPABILITY_GEODATA_SEARCH
@@ -101,7 +103,8 @@ pub const XRAY_FFI_CAPABILITIES: u64 = XRAY_FFI_CAPABILITY_CONFIG_WARNINGS
     | XRAY_FFI_CAPABILITY_TUN_MTU
     | XRAY_FFI_CAPABILITY_VLESS_PROFILE_IMPORT
     | XRAY_FFI_CAPABILITY_RUNTIME_WORKER_THREADS
-    | XRAY_FFI_CAPABILITY_NETWORK_CHANGE;
+    | XRAY_FFI_CAPABILITY_NETWORK_CHANGE
+    | XRAY_FFI_CAPABILITY_MEMORY_PRESSURE;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -386,6 +389,40 @@ pub struct XrayTunStats {
     pub tun_fd_read_calls: u64,
     pub tun_fd_read_would_block: u64,
     pub tun_fd_write_calls: u64,
+    // Appended after the ABI 1.20 prefix. All fields are fixed-width counters.
+    pub tcp_listeners: u64,
+    pub tcp_opening: u64,
+    pub tcp_established: u64,
+    pub tcp_closing: u64,
+    pub tcp_waiting: u64,
+    pub tcp_flow_limit: u64,
+    pub tcp_open_limit: u64,
+    pub tcp_rejected_flow_limit: u64,
+    pub tcp_rejected_open_limit: u64,
+    pub tcp_rejected_memory: u64,
+    pub tcp_dial_errors: u64,
+    pub tcp_dial_timeouts: u64,
+    pub tcp_queue_timeouts: u64,
+    pub tcp_handshake_timeouts: u64,
+    pub inbound_queued_bytes: u64,
+    pub outbound_queued_bytes: u64,
+    pub udp_queued_bytes: u64,
+    pub mobile_budget_used_bytes: u64,
+    pub mobile_budget_peak_bytes: u64,
+    pub mobile_budget_limit_bytes: u64,
+    pub mobile_budget_pressure: u64,
+    pub mobile_budget_denied: u64,
+    pub tun_tcp_budget_bytes: u64,
+    pub tun_udp_budget_bytes: u64,
+    pub tun_packet_budget_bytes: u64,
+    pub xhttp_upload_budget_bytes: u64,
+    pub h2_budget_bytes: u64,
+    pub h3_budget_bytes: u64,
+    pub kcp_tx_budget_bytes: u64,
+    pub kcp_rx_budget_bytes: u64,
+    pub hy2_budget_bytes: u64,
+    pub hy2_udp_budget_bytes: u64,
+    pub grpc_budget_bytes: u64,
 }
 
 /// The original ABI-major-1 `XrayTunStats` prefix, before the three TUN-fd
@@ -476,6 +513,39 @@ impl Default for XrayTunStats {
             tun_fd_read_calls: 0,
             tun_fd_read_would_block: 0,
             tun_fd_write_calls: 0,
+            tcp_listeners: 0,
+            tcp_opening: 0,
+            tcp_established: 0,
+            tcp_closing: 0,
+            tcp_waiting: 0,
+            tcp_flow_limit: 0,
+            tcp_open_limit: 0,
+            tcp_rejected_flow_limit: 0,
+            tcp_rejected_open_limit: 0,
+            tcp_rejected_memory: 0,
+            tcp_dial_errors: 0,
+            tcp_dial_timeouts: 0,
+            tcp_queue_timeouts: 0,
+            tcp_handshake_timeouts: 0,
+            inbound_queued_bytes: 0,
+            outbound_queued_bytes: 0,
+            udp_queued_bytes: 0,
+            mobile_budget_used_bytes: 0,
+            mobile_budget_peak_bytes: 0,
+            mobile_budget_limit_bytes: 0,
+            mobile_budget_pressure: 0,
+            mobile_budget_denied: 0,
+            tun_tcp_budget_bytes: 0,
+            tun_udp_budget_bytes: 0,
+            tun_packet_budget_bytes: 0,
+            xhttp_upload_budget_bytes: 0,
+            h2_budget_bytes: 0,
+            h3_budget_bytes: 0,
+            kcp_tx_budget_bytes: 0,
+            kcp_rx_budget_bytes: 0,
+            hy2_budget_bytes: 0,
+            hy2_udp_budget_bytes: 0,
+            grpc_budget_bytes: 0,
         }
     }
 }
@@ -1659,6 +1729,41 @@ pub unsafe extern "C" fn xray_core_rebind_hysteria(
             // carrier takes it; the name is from when Hysteria's was the
             // only one that could.
             *accepted = core.rebind_hysteria() + core.rebind_quic();
+            XrayStatus::Ok
+        })
+    }
+}
+
+/// Sets (1) or clears (0) the mobile host pressure signal. Before loading a
+/// configuration there is no budget to trim and the call succeeds.
+///
+/// # Safety
+/// The handle must be live and must not race exclusive handle operations.
+/// The error slot is null or points to an initialized error pointer.
+#[no_mangle]
+pub unsafe extern "C" fn xray_core_set_memory_pressure(
+    handle: *mut XrayCoreHandle,
+    active: u8,
+    error: *mut *mut XrayError,
+) -> XrayStatus {
+    unsafe {
+        ffi_status(error, || {
+            clear_error(error);
+            let handle = match shared_handle(handle, error) {
+                Ok(handle) => handle,
+                Err(status) => return status,
+            };
+            if active > 1 {
+                set_error(
+                    error,
+                    XrayStatus::InvalidArgument,
+                    "memory pressure must be 0 or 1",
+                );
+                return XrayStatus::InvalidArgument;
+            }
+            if let Some(core) = handle.core.as_ref() {
+                core.set_memory_pressure(active == 1);
+            }
             XrayStatus::Ok
         })
     }
@@ -3945,6 +4050,39 @@ unsafe fn xray_tun_stats_inner(
         tun_fd_read_calls: snapshot.tun_fd_read_calls,
         tun_fd_read_would_block: snapshot.tun_fd_read_would_block,
         tun_fd_write_calls: snapshot.tun_fd_write_calls,
+        tcp_listeners: snapshot.tcp_listeners,
+        tcp_opening: snapshot.tcp_opening,
+        tcp_established: snapshot.tcp_established,
+        tcp_closing: snapshot.tcp_closing,
+        tcp_waiting: snapshot.tcp_waiting,
+        tcp_flow_limit: snapshot.tcp_flow_limit,
+        tcp_open_limit: snapshot.tcp_open_limit,
+        tcp_rejected_flow_limit: snapshot.tcp_rejected_flow_limit,
+        tcp_rejected_open_limit: snapshot.tcp_rejected_open_limit,
+        tcp_rejected_memory: snapshot.tcp_rejected_memory,
+        tcp_dial_errors: snapshot.tcp_dial_errors,
+        tcp_dial_timeouts: snapshot.tcp_dial_timeouts,
+        tcp_queue_timeouts: snapshot.tcp_queue_timeouts,
+        tcp_handshake_timeouts: snapshot.tcp_handshake_timeouts,
+        inbound_queued_bytes: snapshot.inbound_queued_bytes,
+        outbound_queued_bytes: snapshot.outbound_queued_bytes,
+        udp_queued_bytes: snapshot.udp_queued_bytes,
+        mobile_budget_used_bytes: snapshot.mobile_budget_used_bytes,
+        mobile_budget_peak_bytes: snapshot.mobile_budget_peak_bytes,
+        mobile_budget_limit_bytes: snapshot.mobile_budget_limit_bytes,
+        mobile_budget_pressure: snapshot.mobile_budget_pressure,
+        mobile_budget_denied: snapshot.mobile_budget_denied,
+        tun_tcp_budget_bytes: snapshot.tun_tcp_budget_bytes,
+        tun_udp_budget_bytes: snapshot.tun_udp_budget_bytes,
+        tun_packet_budget_bytes: snapshot.tun_packet_budget_bytes,
+        xhttp_upload_budget_bytes: snapshot.xhttp_upload_budget_bytes,
+        h2_budget_bytes: snapshot.h2_budget_bytes,
+        h3_budget_bytes: snapshot.h3_budget_bytes,
+        kcp_tx_budget_bytes: snapshot.kcp_tx_budget_bytes,
+        kcp_rx_budget_bytes: snapshot.kcp_rx_budget_bytes,
+        hy2_budget_bytes: snapshot.hy2_budget_bytes,
+        hy2_udp_budget_bytes: snapshot.hy2_udp_budget_bytes,
+        grpc_budget_bytes: snapshot.grpc_budget_bytes,
     };
     unsafe {
         std::ptr::copy_nonoverlapping(
@@ -4564,11 +4702,16 @@ fn outbound_accounting_snapshot_json(core: &Core) -> String {
 }
 
 fn diagnostics_message(diagnostics: Vec<xray_config::Diagnostic>) -> String {
-    let message = diagnostics
-        .into_iter()
-        .map(|diagnostic| diagnostic.message)
-        .collect::<Vec<_>>()
-        .join("; ");
+    let mut message = format_config_diagnostics(&diagnostics);
+    if message.contains("tunnel-local DNS address") {
+        message.push_str("\nChoose a reachable upstream outside the tunnel. To use FakeDNS, configure fakedns explicitly.");
+    }
+    if message.contains("settings.vnext")
+        || message.contains("settings.servers")
+        || message.contains("proxySettings")
+    {
+        message.push_str("\nUse the current outbound settings. Migrate legacy profiles explicitly before loading them in the mobile client.");
+    }
 
     if message.is_empty() {
         "config parse error".to_owned()

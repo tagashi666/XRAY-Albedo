@@ -325,6 +325,17 @@ impl Pool {
         left
     }
 
+    // A pressure event can discard spares while the ageing task is asleep.
+    // Keep its ownership flag so the next return does not spawn a second task.
+    pub(super) fn trim(&self) {
+        let abandoned = {
+            let mut free = self.free();
+            free.untaken = 0;
+            std::mem::take(&mut free.buffers)
+        };
+        drop(abandoned);
+    }
+
     /// Gives up every free buffer: the task that aged them is gone.
     fn stop_ageing(&self) {
         let abandoned = std::mem::replace(&mut *self.free(), Free::new());
