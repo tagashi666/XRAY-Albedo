@@ -1474,7 +1474,17 @@ impl StreamUnread {
             }
             // A first short response can precede a large, synchronous
             // write. Further BDP growth requires consuming a full window.
-            let target = if state.taken_since_growth >= effective {
+            let first_xhttp = max > PROTOCOL_WINDOW
+                && state.window == PROTOCOL_WINDOW
+                && self.connection.gate.growth.is_some()
+                && state.taken_since_growth == bytes;
+            let target = if first_xhttp {
+                // On a long path, doubling from 64 KiB costs several
+                // round trips. Split half the gate among eight active
+                // readers on first progress. All grants still compete
+                // for the same finite pool, including further growth.
+                (self.connection.gate.limit / 16).min(max).min(room / 2)
+            } else if state.taken_since_growth >= effective {
                 estimate
             } else {
                 estimate.min(128 << 10)
@@ -1482,6 +1492,13 @@ impl StreamUnread {
             if target > state.window && state.taken_since_growth != 0 && !state.was_reset {
                 grant = self.connection.gate.grant(target - state.window);
                 state.window += grant;
+                if first_xhttp && grant != 0 {
+                    self.connection
+                        .gate
+                        .load
+                        .fetch_add(grant, Ordering::Relaxed);
+                    state.ran_dry = false;
+                }
                 state.restart_growth(now);
             } else if state.ran_dry
                 && state.taken_since_growth >= effective
@@ -1772,6 +1789,26 @@ mod tests {
                 (initial, estimate - initial)
             );
         }
+    }
+
+    #[test]
+    fn mobile_xhttp_first_progress_shares_credit_across_eight_readers() {
+        let limit = 4 << 20;
+        let gate = ReadGate::mobile(limit, PROTOCOL_WINDOW, limit / 2);
+        let conn = ConnectionStreams::with_stream_windows(gate.clone(), limit, 1 << 20);
+        let mut readers = Vec::new();
+        for id in (1..=15).step_by(2) {
+            let reader = conn.register(id);
+            assert_eq!(reader.opening_grant(), 0);
+            conn.received(id, 8192);
+            assert_eq!(reader.consumed(8192), (8192, limit / 16 - PROTOCOL_WINDOW));
+            conn.received(id, limit / 16);
+            readers.push(reader);
+        }
+        assert_eq!(gate.unread(), limit / 2);
+        assert!(!gate.is_closed());
+        drop(readers);
+        assert_eq!(gate.unread(), 0);
     }
 
     #[test]

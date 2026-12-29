@@ -854,7 +854,9 @@ impl MobileCredit {
         } else {
             (&self.pool.downloads, &mut self.download, share)
         };
-        let target = wanted.min(maximum).min(*current * 2);
+        // The first sample can use the basic share in a single step.
+        // Grow beyond it only as additional application progress arrives.
+        let target = wanted.min(maximum).min((*current * 2).max(share));
         if target <= *current || self.budget.under_pressure() {
             return wanted.min(*current);
         }
@@ -947,7 +949,7 @@ impl XhttpSendWindow {
     fn update(&self, connection: &quinn::Connection) {
         let cwnd = connection.stats().path.cwnd;
         let target = if let Some(credit) = &self.mobile {
-            lock_unpoisoned(credit).grant(true, cwnd.saturating_mul(2).max(MOBILE_INITIAL_CREDIT))
+            lock_unpoisoned(credit).grant(true, cwnd.saturating_mul(2).max(128 << 10))
         } else {
             let uploading = XHTTP_UPLOADS.mark(&self.period, std::time::Instant::now());
             xhttp_send_window(cwnd, uploading, self.class)
@@ -1250,7 +1252,12 @@ impl XhttpReceiveWindow {
         if (opening || now.duration_since(tuning.epoch_start) < rtt.mul_f64(4.0 * fraction))
             && tuning.stream < self.max_stream
         {
-            tuning.stream = (tuning.stream * 2).min(self.max_stream);
+            let next = if opening && tuning.read >= MOBILE_INITIAL_CREDIT {
+                256 << 10
+            } else {
+                tuning.stream * 2
+            };
+            tuning.stream = next.min(self.max_stream);
             let wanted = ((tuning.stream as f64 * CONNECTION_FLOW_CONTROL_MULTIPLIER) as u64)
                 .min(self.max_connection);
             let wanted = if let Some(credit) = &self.mobile {
@@ -3004,7 +3011,10 @@ mod mobile_tests {
                 budget.set_pressure(true);
                 assert_eq!(clients[0].grant(false, 1 << 20), MOBILE_INITIAL_CREDIT);
                 budget.set_pressure(false);
-                assert_eq!(clients[0].grant(false, 1 << 20), 2 * MOBILE_INITIAL_CREDIT);
+                assert_eq!(
+                    clients[0].grant(false, 1 << 20),
+                    mobile_window_limit(&budget) / 4
+                );
                 for client in &mut clients {
                     for _ in 0..10 {
                         client.grant(false, 15 << 20);
