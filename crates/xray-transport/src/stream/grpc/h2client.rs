@@ -16,6 +16,7 @@
 
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
@@ -303,7 +304,22 @@ pub(crate) async fn h2_handshake(
         // the gate closes and the stalled-reader watch can run.
         builder.refund_on_arrival(connection_window / 2);
     }
-    if config.initial_windows_size > DEFAULT_WINDOW_SIZE {
+    let initial = if mobile.is_some() && config.initial_windows_size == 0 {
+        super::mobile::initial(&budget)
+    } else {
+        DEFAULT_WINDOW_SIZE
+    };
+    if initial < DEFAULT_WINDOW_SIZE {
+        builder
+            .initial_window_size(initial)
+            .stream_window_update_threshold(8 << 10);
+        // A duplex call may write a batch after reading only a short reply.
+        // A small first credit increase prevents a responding peer from
+        // blocking on the reply while the caller is still writing the batch.
+        if let Some(mobile) = &mobile {
+            mobile.estimate.store(128 << 10, Ordering::Relaxed);
+        }
+    } else if config.initial_windows_size > DEFAULT_WINDOW_SIZE {
         builder.initial_window_size(if mobile.is_some() {
             config.initial_windows_size.min(stream_limit)
         } else {
@@ -337,10 +353,15 @@ pub(crate) async fn h2_handshake(
             calls: Arc::clone(&calls),
         },
     );
+    let bdp_limit = if mobile.is_some() && !budget.under_pressure() {
+        connection_window * 3 / 4
+    } else {
+        stream_limit
+    };
     let bdp_pings = bdp.zip(ping_pong).map(|(sampler, ping_pong)| BdpPings {
         sampler,
         ping_pong,
-        estimator: BdpEstimator::new(DEFAULT_WINDOW_SIZE, stream_limit),
+        estimator: BdpEstimator::new(initial, bdp_limit),
         idle_limit: None,
     });
 
@@ -349,7 +370,7 @@ pub(crate) async fn h2_handshake(
             connection,
             pings,
             bdp_pings,
-            mobile.as_ref().map(|_| connection_window),
+            mobile.as_ref().map(|m| Arc::clone(&m.estimate)),
         )),
         budget,
         mobile,
@@ -375,13 +396,19 @@ async fn drive(
     mut connection: client::Connection<WatchedIo, Bytes>,
     pings: Option<Pings>,
     bdp: Option<BdpPings>,
-    mobile_connection_window: Option<u32>,
+    mobile_estimate: Option<Arc<AtomicU32>>,
 ) -> Result<(), h2::Error> {
     let sampler = bdp.as_ref().map(|bdp| Arc::clone(&bdp.sampler));
     let connection = poll_fn(move |cx| {
         if let Some(sampler) = &sampler {
             if let Some(window) = sampler.take_window(cx.waker()) {
-                grow_windows(&mut connection, window, sampler, mobile_connection_window);
+                if let Some(estimate) = &mobile_estimate {
+                    // Mobile keeps the connection credit fixed and refunds
+                    // it on arrival. Grow only calls with active readers.
+                    estimate.fetch_max(window, Ordering::Relaxed);
+                } else {
+                    grow_windows(&mut connection, window, sampler);
+                }
             }
         }
         Pin::new(&mut connection).poll(cx)
@@ -416,12 +443,8 @@ fn grow_windows(
     connection: &mut client::Connection<WatchedIo, Bytes>,
     window: u32,
     sampler: &BdpSampler,
-    mobile_connection_window: Option<u32>,
 ) {
-    connection.set_target_window_size(
-        mobile_connection_window
-            .unwrap_or_else(|| connection_window_for(window, CONNECTION_WINDOW_SIZE)),
-    );
+    connection.set_target_window_size(connection_window_for(window, CONNECTION_WINDOW_SIZE));
     // h2 refuses a SETTINGS while our previous one is unacknowledged. Reading
     // its ACK polls the connection again, which retries.
     if connection.set_initial_window_size(window).is_err() {

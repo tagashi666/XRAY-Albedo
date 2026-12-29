@@ -209,6 +209,10 @@ pub(crate) type ResetStream = Box<dyn FnOnce(usize) + Send>;
 /// Unread response DATA of the connections that share it, and whether they
 /// may read.
 pub struct ReadGate {
+    // DATA that has not arrived yet cannot be measured by the read gate.
+    // Limit the additional credit advertised on *all* mobile connections,
+    // even when an active stream becomes a stopped reader after growing.
+    growth: Option<MobileGrowth>,
     limit: usize,
     /// The gate opens again once counted DATA falls to this, so that it does
     /// not close and open for every frame.
@@ -263,11 +267,42 @@ impl std::fmt::Debug for ReadGate {
     }
 }
 
+struct MobileGrowth {
+    initial: usize,
+    available: AtomicUsize,
+}
+
 impl ReadGate {
     /// A gate that closes at `limit` bytes unread and opens again at seven
     /// eighths of it, with this build's [`STALLED_STREAMS`].
     pub fn new(limit: usize) -> Arc<Self> {
         Self::with_policy(limit, STALLED_STREAMS)
+    }
+
+    pub(crate) fn mobile(limit: usize, initial: usize, extra: usize) -> Arc<Self> {
+        debug_assert!(initial > 0 && initial + extra < limit);
+        Self::build(
+            limit,
+            STALLED_STREAMS,
+            Some(MobileGrowth {
+                initial,
+                available: AtomicUsize::new(extra),
+            }),
+        )
+    }
+
+    fn grant(&self, wanted: usize) -> usize {
+        let Some(growth) = &self.growth else {
+            return wanted;
+        };
+        // Never block a reader waiting for growth. Returning normal stream
+        // credit must still make progress when the extra pool is empty.
+        growth
+            .available
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                (left > 0).then(|| left.saturating_sub(wanted))
+            })
+            .map_or(0, |left| left.min(wanted))
     }
 
     /// [`Self::new`] that holds stalled streams rather than resetting them.
@@ -276,7 +311,12 @@ impl ReadGate {
     }
 
     fn with_policy(limit: usize, policy: StalledStreams) -> Arc<Self> {
+        Self::build(limit, policy, None)
+    }
+
+    fn build(limit: usize, policy: StalledStreams, growth: Option<MobileGrowth>) -> Arc<Self> {
         Arc::new(Self {
+            growth,
             limit,
             reopen: limit - limit / 8,
             counted: AtomicUsize::new(0),
@@ -698,6 +738,7 @@ impl ReadGate {
                 state.was_reset = true;
                 state.end_opening(self);
                 let withheld = state.take_withheld();
+                state.return_growth(self);
                 (
                     std::mem::take(&mut state.unread),
                     withheld,
@@ -802,6 +843,15 @@ struct StreamState {
 }
 
 impl StreamState {
+    fn return_growth(&mut self, gate: &ReadGate) {
+        if let Some(growth) = &gate.growth {
+            let extra = std::mem::replace(&mut self.window, growth.initial) - growth.initial;
+            if extra != 0 {
+                growth.available.fetch_add(extra, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn end_opening(&mut self, gate: &ReadGate) {
         if std::mem::take(&mut self.awaiting) {
             gate.awaiting.fetch_sub(1, Ordering::Relaxed);
@@ -1195,7 +1245,9 @@ impl ConnectionStreams {
     }
 
     fn register_as(self: &Arc<Self>, id: u32, opens: bool) -> StreamUnread {
-        let awaiting = opens && self.windows.is_some();
+        // A mobile stream starts at the negotiated window. Only a reader
+        // that actually consumes DATA can earn additional credit.
+        let awaiting = opens && self.windows.is_some() && self.gate.growth.is_none();
         let now = Instant::now();
         let state = Arc::new(Mutex::new(StreamState {
             unread: 0,
@@ -1207,7 +1259,11 @@ impl ConnectionStreams {
             withheld: 0,
             owed: 0,
             cap: STREAM_HIGH,
-            window: PROTOCOL_WINDOW,
+            window: self
+                .gate
+                .growth
+                .as_ref()
+                .map_or(PROTOCOL_WINDOW, |g| g.initial),
             ran_dry: false,
             taken_since_growth: 0,
             growth_from: now,
@@ -1340,6 +1396,12 @@ impl StreamUnread {
     /// which is `bytes` less what the stream withholds, or more when it gets
     /// withheld credit back, and what to grant the stream on top.
     pub(crate) fn consumed(&self, bytes: usize) -> (usize, usize) {
+        self.consumed_with_estimate(bytes, 0)
+    }
+
+    /// gRPC refunds the connection on arrival. Apply its BDP estimate
+    /// individually to readers, without raising SETTINGS on idle calls.
+    pub(crate) fn consumed_with_estimate(&self, bytes: usize, estimate: usize) -> (usize, usize) {
         let now = Instant::now();
         let max = self.connection.stream_max();
         let room = if max > 0 {
@@ -1407,7 +1469,18 @@ impl StreamUnread {
                 state.ran_dry = false;
                 state.restart_growth(now);
             }
-            if state.ran_dry
+            // A first short response can precede a large, synchronous
+            // write. Further BDP growth requires consuming a full window.
+            let target = if state.taken_since_growth >= effective {
+                estimate
+            } else {
+                estimate.min(128 << 10)
+            };
+            if target > state.window && state.taken_since_growth != 0 && !state.was_reset {
+                grant = self.connection.gate.grant(target - state.window);
+                state.window += grant;
+                state.restart_growth(now);
+            } else if state.ran_dry
                 && state.taken_since_growth >= effective
                 && now.saturating_duration_since(state.growth_from) <= GROW_WITHIN
             {
@@ -1423,10 +1496,13 @@ impl StreamUnread {
                     if state.withheld == 0 {
                         state.trimmed = false;
                     }
-                } else if max > state.window && !lately_behind {
+                } else if max > state.window && !lately_behind && !state.was_reset {
                     // A stream whose queue stood lately is held back by its
                     // reader, not its window: it does not double.
-                    grant = effective.min(max - state.window).min(growth);
+                    grant = self
+                        .connection
+                        .gate
+                        .grant(effective.min(max - state.window).min(growth));
                     state.window += grant;
                 }
                 if back + grant > 0 {
@@ -1465,6 +1541,7 @@ impl Drop for StreamUnread {
         let (left, withheld) = {
             let mut state = lock(&self.state);
             state.end_opening(&self.connection.gate);
+            state.return_growth(&self.connection.gate);
             (std::mem::take(&mut state.unread), state.take_withheld())
         };
         self.connection.release(left);
@@ -1656,6 +1733,61 @@ mod tests {
         let connection =
             ConnectionStreams::with_stream_windows(Arc::clone(&gate), 16 << 20, 4 << 20);
         (gate, connection)
+    }
+
+    #[test]
+    fn warmed_mobile_grpc_windows_are_earned_and_bounded_across_connections() {
+        for (limit, initial, estimate) in [
+            (2 << 20, 48 << 10, 768 << 10),
+            (1 << 20, 24 << 10, 384 << 10),
+        ] {
+            let extra = limit * 3 / 8;
+            let gate = ReadGate::mobile(limit, initial, extra);
+            let mut paused = Vec::new();
+            let mut granted = 0;
+            for _ in 0..25 {
+                let conn = ConnectionStreams::new(Arc::clone(&gate));
+                let stream = conn.register(1);
+                conn.received(1, initial);
+                assert_eq!(stream.consumed_with_estimate(0, estimate), (0, 0));
+                let (returned, grant) = stream.consumed_with_estimate(initial, estimate);
+                assert_eq!(returned, initial);
+                granted += grant;
+                conn.received(1, initial + grant);
+                paused.push(stream);
+            }
+            assert_eq!(granted, extra);
+            assert_eq!(gate.unread(), 25 * initial + extra);
+            assert!(!gate.is_closed());
+            drop(paused);
+            assert_eq!(gate.unread(), 0);
+            let conn = ConnectionStreams::new(gate);
+            let reader = conn.register(1);
+            conn.received(1, initial);
+            assert_eq!(
+                reader.consumed_with_estimate(initial, estimate),
+                (initial, estimate - initial)
+            );
+        }
+    }
+
+    #[test]
+    fn mobile_xhttp_windows_share_credit_until_the_reader_is_dropped() {
+        let gate = ReadGate::mobile(4 << 20, PROTOCOL_WINDOW, PROTOCOL_WINDOW);
+        let conn = ConnectionStreams::with_stream_windows(gate, 4 << 20, 1 << 20);
+        let first = conn.register(1);
+        let second = conn.register(3);
+        assert_eq!(first.opening_grant(), 0);
+        assert_eq!(second.opening_grant(), 0);
+        let consume = |id, reader: &StreamUnread| {
+            reader.ran_dry();
+            conn.received(id, PROTOCOL_WINDOW);
+            reader.consumed(PROTOCOL_WINDOW)
+        };
+        assert_eq!(consume(1, &first), (PROTOCOL_WINDOW, PROTOCOL_WINDOW));
+        assert_eq!(consume(3, &second), (PROTOCOL_WINDOW, 0));
+        drop(first);
+        assert_eq!(consume(3, &second), (PROTOCOL_WINDOW, PROTOCOL_WINDOW));
     }
 
     /// A lone stream opens with the most.
@@ -1856,6 +1988,30 @@ mod tests {
             assert_eq!(gate.unread(), 0);
             drop(stream);
         });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reset_returns_growth_once_even_if_the_call_is_retained() {
+        let gate = ReadGate::mobile(1 << 20, PROTOCOL_WINDOW, PROTOCOL_WINDOW);
+        let connection = ConnectionStreams::new(gate.clone());
+        let grow = |id, reader: &StreamUnread| {
+            connection.received(id, PROTOCOL_WINDOW);
+            reader
+                .consumed_with_estimate(PROTOCOL_WINDOW, PROTOCOL_WINDOW * 2)
+                .1
+        };
+        let paused = connection.register(1);
+        assert_eq!(grow(1, &paused), PROTOCOL_WINDOW);
+        connection.received(1, 16);
+        tokio::time::advance(STALL_AFTER).await;
+        assert_eq!(gate.check(Instant::now(), Check::Frozen), 16);
+        let second = connection.register(3);
+        assert_eq!(grow(3, &second), PROTOCOL_WINDOW);
+        drop(paused);
+        let third = connection.register(5);
+        assert_eq!(grow(5, &third), 0);
+        drop(second);
+        assert_eq!(grow(5, &third), PROTOCOL_WINDOW);
     }
 
     #[tokio::test(start_paused = true)]

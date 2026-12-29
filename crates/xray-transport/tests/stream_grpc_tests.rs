@@ -5404,7 +5404,10 @@ mod stream_grpc_pool_tests {
         ] {
             for size in [0, 1, 65_535, 65_536, 524_288, i32::MAX as u32] {
                 let wire = within_deadline(budget.scope(client_settings_for_window(size))).await;
-                let expected = if size <= 65_535 {
+                let expected = if size == 0 {
+                    let initial = if budget.is_low_memory() { 24 } else { 48 };
+                    vec![(SETTINGS_INITIAL_WINDOW_SIZE, initial << 10)]
+                } else if size <= 65_535 {
                     vec![]
                 } else {
                     vec![(SETTINGS_INITIAL_WINDOW_SIZE, size.min(limit))]
@@ -6098,7 +6101,7 @@ mod stream_grpc_flow_control_tests {
     #[tokio::test]
     async fn mobile_stalled_reader_allows_a_sibling_on_the_same_pool() {
         let budget = xray_transport::mobile_budget::Budget::low_memory();
-        let addr = spawn_peer(1, STALLING_PAYLOAD_LEN).await;
+        let addr = spawn_peer(1, (24 << 10) - 9).await;
         let dialer = TransportDialer::system()
             .unwrap()
             .with_mobile_budget(budget.clone());
@@ -6112,6 +6115,34 @@ mod stream_grpc_flow_control_tests {
             .unwrap();
         assert_eq!(buf, VICTIM_PAYLOAD);
         assert!(budget.snapshot().used > 0);
+    }
+
+    #[tokio::test]
+    async fn mobile_sixteen_paused_calls_leave_room_for_a_control_request() {
+        use xray_transport::mobile_budget::Budget;
+        for (budget, initial) in [
+            (Budget::low_memory(), 24 << 10),
+            (Budget::mobile(), 48 << 10),
+        ] {
+            let addr = spawn_peer(16, initial - 9).await;
+            let dialer = TransportDialer::system()
+                .unwrap()
+                .with_mobile_budget(budget.clone());
+            let transport = TransportLayer::Grpc(GrpcTransport::new(config()));
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                let mut paused = Vec::new();
+                for _ in 0..16 {
+                    paused.push(open_flow(&dialer, &transport, addr).await);
+                }
+                let mut control = open_flow(&dialer, &transport, addr).await;
+                let mut buf = vec![0; VICTIM_PAYLOAD.len()];
+                control.read_exact(&mut buf).await.unwrap();
+                assert_eq!(buf, VICTIM_PAYLOAD);
+                assert!(budget.snapshot().used >= 16 * initial);
+            })
+            .await
+            .expect("sibling must progress before the stall watch resets calls");
+        }
     }
 
     #[tokio::test]

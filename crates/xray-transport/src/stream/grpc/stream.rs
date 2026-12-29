@@ -295,15 +295,18 @@ impl GrpcStream {
     }
 
     fn fail_budget(&mut self) -> io::Error {
-        *self.downlink.lock().unwrap_or_else(|e| e.into_inner()) =
-            Downlink::Rejected("gRPC decoder budget exhausted".to_owned());
+        self.reject_mobile_downlink("gRPC decoder budget exhausted".to_owned());
+        io::ErrorKind::OutOfMemory.into()
+    }
+
+    fn reject_mobile_downlink(&mut self, reason: String) {
+        *self.downlink.lock().unwrap_or_else(|e| e.into_inner()) = Downlink::Rejected(reason);
         if let Some(mut tx) = self.uplink.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tx.send_reset(h2::Reason::CANCEL);
         }
         self.decoder.discard();
         self.read_charge = None;
         self.unread = None;
-        io::ErrorKind::OutOfMemory.into()
     }
 
     fn deliver(&mut self, output: &mut ReadBuf<'_>) -> bool {
@@ -509,9 +512,11 @@ impl GrpcStream {
         // this is a manual `poll` impl with nowhere to hold the future. If it
         // does go, the replacement is to store a boxed `trailers()` future in
         // `Downlink`.
-        let trailers = ready!(recv.poll_trailers(cx))
-            .map_err(|error| h2_io_error("could not read the gRPC trailers", &error))?;
+        let trailers = ready!(recv.poll_trailers(cx));
         drop(downlink);
+        self.unread = None;
+        let trailers =
+            trailers.map_err(|error| h2_io_error("could not read the gRPC trailers", &error))?;
 
         // Kept rather than passed straight on, because this call is the only
         // one that ever yields them — see [`Self::trailers`]. Guarded so that a
@@ -570,6 +575,9 @@ impl GrpcStream {
     /// that we call success and xray-core calls an error is the kind of
     /// disagreement that gets debugged on someone else's server.
     fn finish_downlink(&mut self) -> io::Result<()> {
+        // A half-open upload can outlive the complete response. Once
+        // trailers arrive no receive credit is needed, even on failure.
+        self.unread = None;
         // Checked before the status because it is the more precise complaint:
         // grpc-go turns an EOF inside a message into `io.ErrUnexpectedEOF`
         // rather than letting it pass as the end of the stream
@@ -826,7 +834,12 @@ impl AsyncRead for GrpcStream {
                 return Poll::Ready(Ok(()));
             }
 
-            match this.decoder.next_payload().map_err(protocol_io_error)? {
+            match this.decoder.next_payload().map_err(|reason| {
+                if this.unread.is_some() {
+                    this.reject_mobile_downlink(reason.clone());
+                }
+                protocol_io_error(reason)
+            })? {
                 // A zero-length `Hunk` is a legal zero-byte write, not the end
                 // of anything: Xray's own reader copies nothing out of it and
                 // returns `(0, nil)` (`hunkconn.go:91-105`). `Ok(0)` from an
@@ -891,7 +904,7 @@ impl AsyncRead for GrpcStream {
                 Some(Ok(chunk)) => {
                     // Move the chunk under the decoder's quota *before*
                     // returning h2 credit. Waiting for the whole Hunk first
-                    // would deadlock at 65,535 bytes on the opening window.
+                    // would deadlock on a Hunk larger than the opening window.
                     if let Some(charge) = &mut this.read_charge {
                         if !this.decoder.push_charged(&chunk, charge) {
                             drop(downlink);
@@ -905,12 +918,29 @@ impl AsyncRead for GrpcStream {
                         .map_err(|error| h2_io_error("could not release the window", &error))?;
                     drop(downlink);
                     if let Some(unread) = &this.unread {
-                        unread.consumed(chunk.len());
+                        let estimate = this
+                            .driver
+                            .mobile
+                            .as_ref()
+                            .expect("only mobile streams have an unread gate")
+                            .estimate
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        let (_, extra) =
+                            unread.consumed_with_estimate(chunk.len(), estimate as usize);
+                        if extra > 0 {
+                            // A reset may take the downlink lock during gate evaluation.
+                            let mut downlink =
+                                this.downlink.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Downlink::Reading(recv) = &mut *downlink {
+                                let _ = recv.flow_control().grant_capacity(extra);
+                            }
+                        }
                     }
                     this.downlink_carried_data = true;
                 }
                 Some(Err(error)) => {
                     drop(downlink);
+                    this.unread = None;
                     if !this.the_reset_behind_a_trailers_only_response(&error) {
                         return Poll::Ready(Err(h2_io_error("downlink failed", &error)));
                     }

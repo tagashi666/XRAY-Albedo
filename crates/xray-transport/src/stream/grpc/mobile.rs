@@ -5,7 +5,7 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::Arc,
+    sync::{atomic::AtomicU32, Arc},
     task::{ready, Context, Poll},
 };
 
@@ -92,7 +92,16 @@ struct GrpcGate(Arc<ReadGate>);
 #[derive(Debug)]
 pub(super) struct Mobile {
     pub streams: Arc<ConnectionStreams>,
+    pub estimate: Arc<AtomicU32>,
     _connection: Reservation,
+}
+
+pub(super) fn initial(budget: &Budget) -> u32 {
+    if budget.is_low_memory() {
+        24 << 10
+    } else {
+        48 << 10
+    }
 }
 
 impl Mobile {
@@ -112,10 +121,17 @@ impl Mobile {
             } else {
                 2 << 20
             };
-            Arc::new(GrpcGate(ReadGate::new(limit)))
+            // Even fully grown calls leave room for 24 paused readers and
+            // a new control request at the automatic opening window.
+            Arc::new(GrpcGate(ReadGate::mobile(
+                limit,
+                initial(budget) as usize,
+                limit * 3 / 8,
+            )))
         });
         Ok(Some(Self {
             streams: ConnectionStreams::new(Arc::clone(&gate.0)),
+            estimate: Arc::new(AtomicU32::new(0)),
             _connection: connection,
         }))
     }
