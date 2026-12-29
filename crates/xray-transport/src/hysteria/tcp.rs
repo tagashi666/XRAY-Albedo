@@ -41,6 +41,7 @@ pub struct HysteriaTcpStream {
     bytes_since_window_sample: usize,
     uploaded: usize,
     downloaded: usize,
+    receive_grant: usize,
     _connection: Arc<Shared>,
     _slot: OwnedSemaphorePermit,
     _lease: Option<Arc<dyn Send + Sync>>,
@@ -113,6 +114,7 @@ impl HysteriaClient {
                 bytes_since_window_sample: 0,
                 uploaded: 0,
                 downloaded: 0,
+                receive_grant: 0,
                 _connection: Arc::clone(&self.shared),
                 _lease: self.lease.clone(),
                 _slot: slot,
@@ -130,11 +132,14 @@ impl HysteriaTcpStream {
         } else {
             &mut self.downloaded
         };
-        if *traffic < super::mobile::BULK_THRESHOLD {
-            *traffic += bytes;
-            if *traffic >= super::mobile::BULK_THRESHOLD {
-                self._connection.bulk(upload);
-            }
+        let before = *traffic;
+        *traffic = before.saturating_add(bytes);
+        const SAMPLE: usize = 64 * 1024;
+        if (before < super::mobile::BULK_THRESHOLD && *traffic >= super::mobile::BULK_THRESHOLD)
+            || before / SAMPLE != *traffic / SAMPLE
+        {
+            let download = (!upload).then_some((&mut self.recv, &mut self.receive_grant));
+            self._connection.bulk(*traffic, download);
         }
     }
 }
@@ -157,8 +162,15 @@ impl AsyncRead for HysteriaTcpStream {
             return Poll::Ready(Ok(()));
         }
         let before = output.filled().len();
+        let can_read = output.remaining() != 0;
         let result = redact_io(AsyncRead::poll_read(Pin::new(&mut this.recv), cx, output));
-        this.account(output.filled().len() - before, false);
+        let count = output.filled().len() - before;
+        this.account(count, false);
+        // A zero-size caller buffer does not mean EOF. Reclaim a stream
+        // grant only when no more data can be buffered for this receive half.
+        if count == 0 && can_read && result.is_ready() {
+            this._connection.release_receive(&mut this.receive_grant);
+        }
         result
     }
 }
@@ -220,6 +232,7 @@ impl Drop for HysteriaTcpStream {
             let _ = self.send.reset(VarInt::from_u32(0));
         }
         let _ = self.recv.stop(VarInt::from_u32(0));
+        self._connection.release_receive(&mut self.receive_grant);
     }
 }
 

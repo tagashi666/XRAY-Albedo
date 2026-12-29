@@ -226,12 +226,20 @@ impl Budget {
         }
     }
 
-    fn charge(&self, category: Category, bytes: usize) -> bool {
+    fn charge(&self, category: Category, bytes: usize, spare: usize) -> bool {
         if !self.is_mobile() || bytes == 0 {
             return true;
         }
         let mut s = self.0.state.lock().unwrap();
-        let ok = self.claim(&mut s.counters, category, bytes, true);
+        // A snapshot used for sizing an optional increase may be stale
+        // after another session grows. Test its floor under the same lock.
+        let ok = (spare == 0
+            || bytes
+                <= self
+                    .limit(category)
+                    .saturating_sub(s.counters.by_category[category as usize])
+                    .saturating_sub(spare))
+            && self.claim(&mut s.counters, category, bytes, true);
         if !ok {
             s.counters.denied = s.counters.denied.saturating_add(1);
         }
@@ -270,7 +278,7 @@ impl Budget {
     }
 
     pub fn try_reserve(&self, category: Category, bytes: usize) -> Option<Reservation> {
-        self.charge(category, bytes).then(|| Reservation {
+        self.charge(category, bytes, 0).then(|| Reservation {
             budget: self.clone(),
             category,
             bytes,
@@ -433,10 +441,14 @@ impl Reservation {
     }
 
     pub fn try_grow(&mut self, extra: usize) -> bool {
+        self.try_grow_preserving(extra, 0)
+    }
+
+    pub(crate) fn try_grow_preserving(&mut self, extra: usize, spare: usize) -> bool {
         let Some(next) = self.bytes.checked_add(extra) else {
             return false;
         };
-        if !self.budget.charge(self.category, extra) {
+        if !self.budget.charge(self.category, extra, spare) {
             return false;
         }
         self.bytes = next;
@@ -465,6 +477,36 @@ impl Drop for Reservation {
 mod tests {
     use super::*;
     use Category::*;
+
+    #[test]
+    fn concurrent_bulk_growth_preserves_admission_space() {
+        let budget = Budget::low_memory();
+        let spare = MIB / 2;
+        let existing = budget
+            .try_reserve(Hy2, budget.limit(Hy2) - spare - MIB)
+            .unwrap();
+        let start = std::sync::Barrier::new(4);
+        let grants = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut held = budget.try_reserve(Hy2, 0).unwrap();
+                        start.wait();
+                        held.try_grow_preserving(MIB / 2, spare);
+                        held
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(grants.iter().map(Reservation::bytes).sum::<usize>(), MIB);
+        let admission = budget.try_reserve(Hy2, spare).unwrap();
+        drop((admission, grants, existing));
+        assert_eq!(budget.snapshot().used, 0);
+    }
 
     #[tokio::test]
     async fn concurrent_categories_obey_both_caps_and_release_on_cancel() {

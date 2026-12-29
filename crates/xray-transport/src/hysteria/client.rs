@@ -235,13 +235,32 @@ impl Shared {
         Ok(())
     }
 
-    pub(super) fn bulk(&self, upload: bool) {
+    pub(super) fn bulk(
+        &self,
+        bytes: usize,
+        download: Option<(&mut quinn::RecvStream, &mut usize)>,
+    ) {
         if !self.mobile {
             return;
         }
         let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(windows), Ok(connection)) = (windows.as_mut(), self.connection()) {
-            windows.bulk(&connection, self.tcp_count(), upload);
+            match download {
+                Some((recv, held)) => {
+                    windows.download(&connection, self.tcp_count(), recv, held, bytes)
+                }
+                None => windows.upload(&connection, bytes),
+            }
+        }
+    }
+
+    pub(super) fn release_receive(&self, held: &mut usize) {
+        if *held == 0 {
+            return;
+        }
+        let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(windows) = windows.as_mut() {
+            windows.release(std::mem::take(held));
         }
     }
 

@@ -439,6 +439,107 @@ async fn mobile_hy2_parked_bulk_readers_cannot_starve_later_downloads() {
 }
 
 #[tokio::test]
+async fn mobile_hy2_progress_expands_then_reuses_credit_on_a_live_client() {
+    use xray_transport::mobile_budget::{Budget, Category};
+    const KIB: usize = 1024;
+    for budget in [Budget::mobile(), Budget::low_memory()] {
+        let (server, tls) = Mock::start(Mode::StalledDownloads);
+        let client = budget
+            .scope(HysteriaClient::connect(server.config(), &tls))
+            .await
+            .unwrap();
+        let baseline = budget.snapshot().used;
+        timeout(DEADLINE, async {
+            let mut expanded = 0;
+            let mut bytes = vec![0; 128 * KIB];
+            // STOP_SENDING returns the first reader's share, not the paid
+            // connection-level credit. A replacement must reuse it.
+            for attempt in 0..2 {
+                let mut stream = client.open_tcp(&target()).await.unwrap();
+                stream.read_exact(&mut bytes[..8 * KIB]).await.unwrap();
+                let initial = budget.snapshot().used;
+                assert!(initial > baseline);
+                budget.set_pressure(true);
+                stream
+                    .read_exact(&mut bytes[8 * KIB..64 * KIB])
+                    .await
+                    .unwrap();
+                assert_eq!(budget.snapshot().used, initial);
+                budget.set_pressure(false);
+                stream.read_exact(&mut bytes[64 * KIB..]).await.unwrap();
+                assert!(bytes.iter().all(|&b| b == 0x5a));
+                if attempt == 0 {
+                    expanded = budget.snapshot().used;
+                    assert!(expanded > initial);
+                    drop(stream);
+                    assert_eq!(budget.snapshot().used, expanded);
+                    continue;
+                }
+                assert_eq!(budget.snapshot().used, expanded);
+                budget.set_pressure(true);
+                let mut tail = Vec::new();
+                stream.read_to_end(&mut tail).await.unwrap();
+                assert_eq!(tail, vec![0x5a; 128 * KIB]);
+                budget.set_pressure(false);
+                // Keep the write half alive. EOF must still release the
+                // extra receive grant or the next reader pays for both.
+                let mut next = client.open_tcp(&target()).await.unwrap();
+                next.read_exact(&mut bytes[..8 * KIB]).await.unwrap();
+                assert_eq!(budget.snapshot().used, expanded);
+                assert!(budget.snapshot().peak <= budget.limit(Category::Hy2));
+                drop((next, stream));
+            }
+        })
+        .await
+        .unwrap();
+        client.close();
+        assert_eq!(budget.snapshot().used, 0);
+    }
+}
+
+#[tokio::test]
+async fn mobile_hy2_upload_grows_again_after_pressure_then_survives_fin() {
+    use xray_transport::mobile_budget::Budget;
+    const KIB: usize = 1024;
+    for budget in [Budget::mobile(), Budget::low_memory()] {
+        let (server, tls) = Mock::start(Mode::Sink);
+        let client = budget
+            .scope(HysteriaClient::connect(server.config(), &tls))
+            .await
+            .unwrap();
+        let mut stream = client.open_tcp(&target()).await.unwrap();
+        let baseline = budget.snapshot().used;
+        timeout(DEADLINE, async {
+            let bytes = vec![0x5a; 128 * KIB];
+            stream.write_all(&bytes[..8 * KIB]).await.unwrap();
+            let first = budget.snapshot().used;
+            assert_eq!(
+                first - baseline,
+                if budget.is_low_memory() {
+                    48 * KIB
+                } else {
+                    96 * KIB
+                }
+            );
+            budget.set_pressure(true);
+            stream.write_all(&bytes[8 * KIB..64 * KIB]).await.unwrap();
+            assert_eq!(budget.snapshot().used, first);
+            budget.set_pressure(false);
+            stream.write_all(&bytes[64 * KIB..]).await.unwrap();
+            let expanded = budget.snapshot().used;
+            assert!(expanded > first);
+            stream.shutdown().await.unwrap();
+            drop(stream);
+            assert_eq!(budget.snapshot().used, expanded);
+        })
+        .await
+        .unwrap();
+        client.close();
+        assert_eq!(budget.snapshot().used, 0);
+    }
+}
+
+#[tokio::test]
 async fn largest_tcp_limit_is_admitted_and_one_past_it_is_refused() {
     const LARGEST: usize = 1024;
     let (server, tls) = Mock::start(Mode::Hold);
