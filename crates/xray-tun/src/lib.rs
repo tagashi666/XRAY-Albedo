@@ -1342,17 +1342,20 @@ impl TunEndpoint {
             queued_bytes.fetch_sub(len, Ordering::AcqRel);
             return Err(Refused::Other(TunError::QueueClosed));
         }
-        slot.send(packet);
-        Ok(())
-    }
-
-    /// Counts a queued packet and yields at saturation.
-    async fn accepted(&self, direction: Direction) -> Result<(), TunError> {
+        // All fallible admission checks have passed. Publish the counters
+        // before send wakes a consumer on another worker. The permit already
+        // occupies its slot and sending through it cannot fail.
         match direction {
             Direction::Inbound => self.inbound_packets.fetch_add(1, Ordering::Relaxed),
             Direction::Outbound => self.outbound_packets.fetch_add(1, Ordering::Relaxed),
         };
         self.record_queue_occupancy(direction);
+        slot.send(packet);
+        Ok(())
+    }
+
+    /// Yields at inbound saturation after publishing the packet.
+    async fn accepted(&self, direction: Direction) -> Result<(), TunError> {
         if matches!(direction, Direction::Inbound) && self.inbound_tx.capacity() == 0 {
             // Cooperate once at saturation so a single hot producer
             // cannot repeatedly refill the last slot before the TUN
@@ -1478,4 +1481,43 @@ enum Direction {
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn consumers_see_accepted_counts_before_the_producer_resumes() {
+        let tun = TunEndpoint::new(TunConfig {
+            mtu: 1500,
+            queue_depth: 1,
+        });
+        for direction in [Direction::Inbound, Direction::Outbound] {
+            let packet = Bytes::from_static(&[0x45, 0, 0, 20]);
+            assert!(tun.try_enqueue(packet.clone(), direction, false).is_ok());
+            assert!(matches!(
+                tun.try_enqueue(packet.clone(), direction, false),
+                Err(Refused::Full(_))
+            ));
+            // Observe the queue between the synchronous send and the
+            // producer's cooperative scheduling point.
+            assert_eq!(tun.poll_packet(direction).await.unwrap(), packet);
+            let stats = tun.stats().await;
+            match direction {
+                Direction::Inbound => {
+                    assert_eq!(stats.inbound_packets, 1);
+                    assert_eq!(stats.inbound_queue_max_packets, 1);
+                }
+                Direction::Outbound => {
+                    assert_eq!(stats.outbound_packets, 1);
+                    assert_eq!(stats.outbound_queue_max_packets, 1);
+                }
+            }
+            tun.accepted(direction).await.unwrap();
+        }
+        let stats = tun.stats().await;
+        assert_eq!((stats.inbound_packets, stats.outbound_packets), (1, 1));
+        assert_eq!(stats.dropped_packets, 0);
+    }
 }
