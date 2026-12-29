@@ -1217,7 +1217,10 @@ impl ConnectionStreams {
         self.gate.behind_changed(before, behind);
         windows.offer(false);
         drop(_evaluating);
-        if stalled > 0 {
+        // Mobile already limits all advertised growth across connections.
+        // Crossing the reopen mark alone must not reset paused downloads
+        // while the gate is open and a sibling can still make progress.
+        if stalled > 0 && (self.gate.growth.is_none() || self.gate.is_closed()) {
             // Stalled streams that crowd the others out go, by the gate's
             // own rule; it limits how often it looks.
             self.gate.check(now, Check::Closed);
@@ -1988,6 +1991,37 @@ mod tests {
             assert_eq!(gate.unread(), 0);
             drop(stream);
         });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mobile_readers_above_reopen_can_resume_until_the_gate_really_closes() {
+        let gate = ReadGate::mobile(1 << 20, PROTOCOL_WINDOW, 1 << 18);
+        let conn = ConnectionStreams::with_stream_windows(gate.clone(), 1 << 20, 1 << 18);
+        let readers: Vec<_> = (0..15)
+            .map(|i| {
+                let id = 2 * i + 1;
+                let reader = conn.register(id);
+                assert_eq!(reader.opening_grant(), 0);
+                conn.received(id, PROTOCOL_WINDOW);
+                reader
+            })
+            .collect();
+        assert!(gate.unread() > gate.reopen && !gate.is_closed());
+        tokio::time::advance(STALL_AFTER).await;
+        let control = conn.register(31);
+        conn.received(31, 32);
+        assert_eq!(control.consumed(32), (32, 0));
+        assert_eq!(gate.resets(), 0);
+        assert_eq!(gate.unread(), 15 * PROTOCOL_WINDOW);
+        // Actual pressure still activates stalled-reader recovery.
+        let another = conn.register(33);
+        conn.received(33, PROTOCOL_WINDOW);
+        conn.received(31, 32);
+        assert!(gate.is_closed());
+        assert!(gate.check(Instant::now(), Check::Due) > 0);
+        assert!(!gate.is_closed());
+        drop((readers, control, another));
+        assert_eq!(gate.unread(), 0);
     }
 
     #[tokio::test(start_paused = true)]
