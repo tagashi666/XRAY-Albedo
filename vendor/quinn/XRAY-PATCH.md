@@ -6,7 +6,7 @@ SHA256: `4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11`. Upst
 
 ## Package
 
-The copy is the package `xray-quinn` 0.11.1200: quinn 0.11.12, fork release 0
+The copy is the package `xray-quinn` 0.11.1201: quinn 0.11.12, fork release 1
 (`docs/vendored-forks.md`). The library is still named `quinn`.
 `XRAY-PATCH.diff` carries that in the manifest, the lockfile and a notice
 above upstream's README. The manifest changes the name, version, description
@@ -31,7 +31,13 @@ A final GSO group may exceed that threshold by up to nine datagrams.
 The quantum remains finite; socket backpressure and the congestion controller
 still bound sends. This reduces connection-lock and task scheduling handoffs.
 `Connection::set_stream_receive_window` forwards to quinn-proto's setter of the
-same name, which sets the window every receive stream offers.
+same name, which sets the default receive window for streams.
+
+Unpublished 0.11.1201 adds `RecvStream::set_receive_window` for mobile
+Hysteria 2 (Hy2). It checks 0-RTT acceptance, forwards the override to
+`xray-quinn-proto` 0.11.1901 and wakes the connection driver. The protocol
+queues `MAX_STREAM_DATA` immediately for that stream, so a blocked sender
+can resume without a further read. Sibling streams keep their own windows.
 
 `AsyncUdpSocket::max_receive_batch` lets a socket ask its endpoint for fewer
 receive slots than quinn-udp's `BATCH_SIZE`, 32 on Linux and Android. The

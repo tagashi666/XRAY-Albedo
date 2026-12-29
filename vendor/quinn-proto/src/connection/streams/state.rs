@@ -1313,6 +1313,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn per_stream_window_wakes_blocked_peer_and_isolated_from_siblings() {
+        let mut client = StreamsState::new(
+            Side::Client, 128u32.into(), 128u32.into(), 1024 * 1024,
+            (1024 * 1024u32).into(), 8192u32.into(),
+        );
+        let mut pending = Retransmits::default();
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let sibling = StreamId::new(Side::Server, Dir::Uni, 1);
+        assert_eq!(read_and_send_credit(&mut client, &mut pending, id, 0, 512), None);
+        let mut recv = RecvStream { id, state: &mut client, pending: &mut pending };
+        recv.set_receive_window(65536u32.into()).unwrap();
+        // No subsequent read is needed to trigger the grant. A lost
+        // MAX_STREAM_DATA and future reads use the same local override.
+        assert_eq!(send_credit(&mut client, &mut pending), Some(65536 + 512));
+        pending.max_stream_data.insert(id);
+        assert_eq!(send_credit(&mut client, &mut pending), Some(65536 + 512));
+        assert_eq!(read_and_send_credit(&mut client, &mut pending, sibling, 0, 1024), Some(9216));
+        assert_eq!(read_and_send_credit(&mut client, &mut pending, id, 512, 8192), Some(65536 + 8704));
+        let _ = client.received_reset(frame::ResetStream {
+            id, error_code: 0u32.into(), final_offset: 8704u32.into(),
+        }).unwrap();
+        let mut recv = RecvStream { id, state: &mut client, pending: &mut pending };
+        assert!(recv.set_receive_window(131072u32.into()).is_err());
+        assert!(!pending.max_stream_data.contains(&id));
+    }
+
+    #[test]
+    fn per_stream_window_cleared_on_recycling_and_stop() {
+        let mut stream = Recv::new(8192);
+        stream.receive_window = Some(65536);
+        stream.reinit(8192);
+        assert_eq!(stream.max_stream_data(8192).0, 8192);
+        let mut client = make(Side::Client);
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let mut pending = Retransmits::default();
+        let mut recv = RecvStream { id, state: &mut client, pending: &mut pending };
+        recv.set_receive_window((2 * 1024 * 1024u32).into()).unwrap();
+        recv.stop(0u32.into()).unwrap();
+        assert!(recv.set_receive_window(8192u32.into()).is_err());
+        assert_eq!(send_credit(&mut client, &mut pending), None);
+    }
+
     /// Receives `len` bytes of `id` at `offset`, reads them, and returns the
     /// `MAX_STREAM_DATA` offset the next packet carries, if any.
     fn read_and_send_credit(

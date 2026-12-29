@@ -9,8 +9,8 @@ and the protocol tests from an isolated copy.
 
 ## Package
 
-The copy is the package `xray-quinn-proto` 0.11.1900: quinn-proto 0.11.19,
-fork release 0 (`docs/vendored-forks.md`). The library is still named
+The copy is the package `xray-quinn-proto` 0.11.1901: quinn-proto 0.11.19,
+fork release 1 (`docs/vendored-forks.md`). The library is still named
 `quinn_proto`. `XRAY-PATCH.diff` carries that in the manifest, the lockfile
 and a README. The manifest changes the name, version, description and
 `repository`, names the README, and excludes `Cargo.toml.orig` and
@@ -154,8 +154,8 @@ correction must not be advertised as a measured speed gain.
 
 ## Resizing the stream receive window
 
-`Connection::set_stream_receive_window` sets the window every receive stream
-offers past the bytes it has read, for open and new streams alike. A read
+`Connection::set_stream_receive_window` sets the default window for open and new
+receive streams. The window counts bytes beyond the current read offset. A read
 sends a larger MAX_STREAM_DATA once it frees an eighth of the window. Credit
 already sent is never withdrawn: `Recv::max_stream_data` never offers less
 than the stream's last sent limit, so under a smaller window a stream grants
@@ -170,7 +170,21 @@ downloads; upstream only allows `set_receive_window` for the connection. The
 unit test `a_resized_stream_window_is_offered_from_the_next_read` covers a
 grown window, a smaller one with a resent update and the reader catching up,
 and a stream that opens under the smaller window; each of the three changes
-fails it when reverted. The complete 299-test library suite passes.
+fails it when reverted.
+
+### Per-stream credit for mobile Hysteria 2
+
+Unpublished 0.11.1901 adds `RecvStream::set_receive_window`. It overrides
+the default for one receive stream and queues `MAX_STREAM_DATA` immediately.
+A peer blocked on the old limit can resume without waiting for another read.
+Mobile Hy2 can therefore extend an active download while paused streams
+keep their existing credit.
+
+The override applies to subsequent reads and retransmissions. The limit
+never drops below the last advertised offset or exceeds `VarInt::MAX`.
+Stopped, reset and finished streams reject updates. Recycling a stream
+clears the override. Tests cover a blocked sender, independent sibling
+streams, retransmission, reset, stop and reuse.
 
 ## Xray-core's ChromeParrot client handshake
 

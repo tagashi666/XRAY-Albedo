@@ -4454,7 +4454,7 @@ diff --color -ruN a/src/transport_parameters.rs b/src/transport_parameters.rs
 -name = "quinn-proto"
 -version = "0.11.19"
 +name = "xray-quinn-proto"
-+version = "0.11.1900"
++version = "0.11.1901"
  build = false
 +exclude = [
 +    "Cargo.toml.orig",
@@ -4946,7 +4946,7 @@ diff --color -ruN a/src/transport_parameters.rs b/src/transport_parameters.rs
  
  [[package]]
 +name = "xray-quinn-proto"
-+version = "0.11.1900"
++version = "0.11.1901"
 +dependencies = [
 + "arbitrary",
 + "assert_matches",
@@ -5067,21 +5067,108 @@ diff --color -ruN a/src/transport_parameters.rs b/src/transport_parameters.rs
 @@ -0,0 +1,20 @@
 +# xray-quinn-proto
 +
-+xray-quinn-proto is a fork of [quinn-proto](https://github.com/quinn-rs/quinn) 0.11.19, published for
++xray-quinn-proto is a fork of [quinn-proto](https://github.com/quinn-rs/quinn) 0.11.19, maintained for
 +[xray-rust](https://github.com/aimalygin/xray-rust). It is not affiliated with
 +or endorsed by the Quinn project: please report its bugs
 +[to xray-rust](https://github.com/aimalygin/xray-rust/issues), not upstream.
 +
-+The library is still named `quinn_proto`:
++This local version is unpublished. The library is named `quinn_proto`:
 +
 +```toml
-+quinn-proto = { package = "xray-quinn-proto", version = "0.11.1900" }
++quinn-proto = { package = "xray-quinn-proto", path = "vendor/quinn-proto", version = "0.11.1901" }
 +```
 +
 +Its TLS is [shaped-rustls](https://crates.io/crates/shaped-rustls), a fork of
 +rustls, where upstream uses rustls.
 +
 +The patch number of a version is quinn-proto's patch release times 100 plus the
-+fork's release: `0.11.1900` is quinn-proto 0.11.19, fork release 0.
++fork's release: `0.11.1901` is quinn-proto 0.11.19, fork release 1.
 +`XRAY-PATCH.md` in this package describes every change, and `XRAY-PATCH.diff`
 +is the whole difference from the crates.io archive of quinn-proto 0.11.19.
+diff --git a/src/connection/streams/mod.rs b/src/connection/streams/mod.rs
+index 12860ada..c5ebc252 100644
+--- a/src/connection/streams/mod.rs
++++ b/src/connection/streams/mod.rs
+@@ -111,0 +112,16 @@ impl RecvStream<'_> {
++    /// Override this stream's receive window only. Queue the new credit
++    /// immediately, even when the peer is already blocked. Previously sent
++    /// credit is never withdrawn. Finished or stopped streams cannot grow.
++    pub fn set_receive_window(&mut self, window: VarInt) -> Result<(), ClosedStream> {
++        let stream = self
++            .state
++            .recv
++            .get_mut(&self.id)
++            .map(get_or_insert_recv(self.state.initial_stream_receive_window))
++            .filter(|s| s.can_send_flow_control())
++            .ok_or(ClosedStream { _private: () })?;
++        stream.receive_window = Some(window.into_inner());
++        self.pending.max_stream_data.insert(self.id);
++        Ok(())
++    }
++
+diff --git a/src/connection/streams/recv.rs b/src/connection/streams/recv.rs
+index 5b8c1321..c43f4d49 100644
+--- a/src/connection/streams/recv.rs
++++ b/src/connection/streams/recv.rs
+@@ -18,0 +19 @@ pub(super) struct Recv {
++    pub(super) receive_window: Option<u64>,
+@@ -28,0 +30 @@ impl Recv {
++            receive_window: None,
+@@ -38,0 +41 @@ impl Recv {
++        self.receive_window = None;
+@@ -112,0 +116 @@ impl Recv {
++        let stream_receive_window = self.receive_window.unwrap_or(stream_receive_window);
+@@ -116,2 +120,3 @@ impl Recv {
+-        let max_stream_data =
+-            (self.assembler.bytes_read() + stream_receive_window).max(self.sent_max_stream_data);
++        let max_stream_data = (self.assembler.bytes_read() + stream_receive_window)
++            .min(VarInt::MAX.into_inner())
++            .max(self.sent_max_stream_data);
+diff --git a/src/connection/streams/state.rs b/src/connection/streams/state.rs
+index c4d4031a..a3730b48 100644
+--- a/src/connection/streams/state.rs
++++ b/src/connection/streams/state.rs
+@@ -1315,0 +1316,43 @@ mod tests {
++    #[test]
++    fn per_stream_window_wakes_blocked_peer_and_isolated_from_siblings() {
++        let mut client = StreamsState::new(
++            Side::Client, 128u32.into(), 128u32.into(), 1024 * 1024,
++            (1024 * 1024u32).into(), 8192u32.into(),
++        );
++        let mut pending = Retransmits::default();
++        let id = StreamId::new(Side::Server, Dir::Uni, 0);
++        let sibling = StreamId::new(Side::Server, Dir::Uni, 1);
++        assert_eq!(read_and_send_credit(&mut client, &mut pending, id, 0, 512), None);
++        let mut recv = RecvStream { id, state: &mut client, pending: &mut pending };
++        recv.set_receive_window(65536u32.into()).unwrap();
++        // No subsequent read is needed to trigger the grant. A lost
++        // MAX_STREAM_DATA and future reads use the same local override.
++        assert_eq!(send_credit(&mut client, &mut pending), Some(65536 + 512));
++        pending.max_stream_data.insert(id);
++        assert_eq!(send_credit(&mut client, &mut pending), Some(65536 + 512));
++        assert_eq!(read_and_send_credit(&mut client, &mut pending, sibling, 0, 1024), Some(9216));
++        assert_eq!(read_and_send_credit(&mut client, &mut pending, id, 512, 8192), Some(65536 + 8704));
++        let _ = client.received_reset(frame::ResetStream {
++            id, error_code: 0u32.into(), final_offset: 8704u32.into(),
++        }).unwrap();
++        let mut recv = RecvStream { id, state: &mut client, pending: &mut pending };
++        assert!(recv.set_receive_window(131072u32.into()).is_err());
++        assert!(!pending.max_stream_data.contains(&id));
++    }
++
++    #[test]
++    fn per_stream_window_cleared_on_recycling_and_stop() {
++        let mut stream = Recv::new(8192);
++        stream.receive_window = Some(65536);
++        stream.reinit(8192);
++        assert_eq!(stream.max_stream_data(8192).0, 8192);
++        let mut client = make(Side::Client);
++        let id = StreamId::new(Side::Server, Dir::Uni, 0);
++        let mut pending = Retransmits::default();
++        let mut recv = RecvStream { id, state: &mut client, pending: &mut pending };
++        recv.set_receive_window((2 * 1024 * 1024u32).into()).unwrap();
++        recv.stop(0u32.into()).unwrap();
++        assert!(recv.set_receive_window(8192u32.into()).is_err());
++        assert_eq!(send_credit(&mut client, &mut pending), None);
++    }
++

@@ -1,14 +1,14 @@
 # xray-h3-quinn
 
-xray-h3-quinn is a fork of [h3-quinn](https://github.com/hyperium/h3) 0.0.10, published for
+xray-h3-quinn is a fork of [h3-quinn](https://github.com/hyperium/h3) 0.0.10, maintained for
 [xray-rust](https://github.com/aimalygin/xray-rust). It is not affiliated with
 or endorsed by the h3 project: please report its bugs
 [to xray-rust](https://github.com/aimalygin/xray-rust/issues), not upstream.
 
-The library is still named `h3_quinn`:
+This local version is unpublished. The library is named `h3_quinn`:
 
 ```toml
-h3-quinn = { package = "xray-h3-quinn", version = "0.0.1000" }
+h3-quinn = { package = "xray-h3-quinn", path = "vendor/h3-quinn", version = "0.0.1001" }
 ```
 
 It is built on `xray-h3` and `xray-quinn` where upstream uses h3 and quinn.
@@ -16,7 +16,7 @@ The `datagram` feature is not in this fork: it needs h3-datagram, which is
 built on upstream's h3.
 
 The patch number of a version is h3-quinn's patch release times 100 plus the
-fork's release: `0.0.1000` is h3-quinn 0.0.10, fork release 0.
+fork's release: `0.0.1001` is h3-quinn 0.0.10, fork release 1.
 `XRAY-PATCH.md` in this package describes every change, and `XRAY-PATCH.diff`
 is the whole difference from the crates.io archive of h3-quinn 0.0.10.
 

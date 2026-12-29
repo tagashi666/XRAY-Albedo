@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.70"
 name = "xray-h3-quinn"
-version = "0.0.1000"
+version = "0.0.1001"
 authors = ["Jean-Christophe BEGUE <jc.begue@pm.me>"]
 build = false
 autolib = false
@@ -55,7 +55,7 @@ path = "../h3"
 package = "xray-h3"
 
 [dependencies.quinn]
-version = "0.11.1200"
+version = "0.11.1201"
 path = "../quinn"
 features = ["futures-io"]
 default-features = false

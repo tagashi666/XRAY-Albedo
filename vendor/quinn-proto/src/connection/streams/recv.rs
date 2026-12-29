@@ -16,6 +16,7 @@ pub(super) struct Recv {
     state: RecvState,
     pub(super) assembler: Assembler,
     sent_max_stream_data: u64,
+    pub(super) receive_window: Option<u64>,
     pub(super) end: u64,
     pub(super) stopped: bool,
 }
@@ -26,6 +27,7 @@ impl Recv {
             state: RecvState::default(),
             assembler: Assembler::new(),
             sent_max_stream_data: initial_max_data,
+            receive_window: None,
             end: 0,
             stopped: false,
         })
@@ -36,6 +38,7 @@ impl Recv {
         self.state = RecvState::default();
         self.assembler.reinit();
         self.sent_max_stream_data = initial_max_data;
+        self.receive_window = None;
         self.end = 0;
         self.stopped = false;
     }
@@ -110,11 +113,13 @@ impl Recv {
     /// `false` the new window should only be transmitted if a previous transmission
     /// had failed.
     pub(super) fn max_stream_data(&mut self, stream_receive_window: u64) -> (u64, ShouldTransmit) {
+        let stream_receive_window = self.receive_window.unwrap_or(stream_receive_window);
         // A window made smaller than when credit was last sent offers nothing
         // new until the reader catches up, and a lost update is resent whole:
         // credit already sent is never withdrawn.
-        let max_stream_data =
-            (self.assembler.bytes_read() + stream_receive_window).max(self.sent_max_stream_data);
+        let max_stream_data = (self.assembler.bytes_read() + stream_receive_window)
+            .min(VarInt::MAX.into_inner())
+            .max(self.sent_max_stream_data);
 
         // Only announce a window update if it's significant enough
         // to make it worthwhile sending a MAX_STREAM_DATA frame.

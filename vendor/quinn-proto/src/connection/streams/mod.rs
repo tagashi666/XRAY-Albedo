@@ -109,6 +109,22 @@ pub struct RecvStream<'a> {
 }
 
 impl RecvStream<'_> {
+    /// Override this stream's receive window only. Queue the new credit
+    /// immediately, even when the peer is already blocked. Previously sent
+    /// credit is never withdrawn. Finished or stopped streams cannot grow.
+    pub fn set_receive_window(&mut self, window: VarInt) -> Result<(), ClosedStream> {
+        let stream = self
+            .state
+            .recv
+            .get_mut(&self.id)
+            .map(get_or_insert_recv(self.state.initial_stream_receive_window))
+            .filter(|s| s.can_send_flow_control())
+            .ok_or(ClosedStream { _private: () })?;
+        stream.receive_window = Some(window.into_inner());
+        self.pending.max_stream_data.insert(self.id);
+        Ok(())
+    }
+
     /// Read from the given recv stream
     ///
     /// `max_length` limits the maximum size of the returned `Bytes` value; passing `usize::MAX`

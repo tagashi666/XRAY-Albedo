@@ -7,18 +7,19 @@ dependencies. Each copy is an upstream release plus a patch, kept in
 A crates.io package cannot depend on a path or on a `[patch.crates-io]`
 entry, so before the workspace can be published
 ([cargo-publishing.md](cargo-publishing.md)) every copy it builds on has to be
-a crates.io package itself. Albedo builds the patched H2 and GotaTun
-copies by path. Their local versions are unpublished. The root manifest
-also pins shaped-rustls through `[patch.crates-io]`. The table records the
-published history for the upstream project and the local version in use.
+a crates.io package itself. Albedo builds the patched H2, GotaTun,
+Quinn, quinn-proto and h3-quinn copies by path. Their local versions are
+unpublished. The root manifest also pins shaped-rustls through
+`[patch.crates-io]`. The table records the published history for the
+upstream project and the local version in use.
 
 | Directory | Package | Version | Upstream release | On crates.io |
 | --- | --- | --- | --- | --- |
 | `vendor/h2` | `xray-h2` | 0.4.2002 | h2 0.4.20 | 0.4.2000 on 2026-11-23, from `06ad5e23`; 0.4.2001 on 2026-12-16, from `72c1f857` |
 | `vendor/h3` | `xray-h3` | 0.0.800 | h3 0.0.8 | 2026-11-23, from `06ad5e23` |
-| `vendor/h3-quinn` | `xray-h3-quinn` | 0.0.1000 | h3-quinn 0.0.10 | 2026-11-23, from `06ad5e23` |
-| `vendor/quinn-proto` | `xray-quinn-proto` | 0.11.1900 | quinn-proto 0.11.19 | 2026-11-23, from `06ad5e23` |
-| `vendor/quinn` | `xray-quinn` | 0.11.1200 | quinn 0.11.12 | 2026-11-23, from `06ad5e23` |
+| `vendor/h3-quinn` | `xray-h3-quinn` | 0.0.1001 | h3-quinn 0.0.10 | 0.0.1000 on 2026-11-23, from `06ad5e23` |
+| `vendor/quinn-proto` | `xray-quinn-proto` | 0.11.1901 | quinn-proto 0.11.19 | 0.11.1900 on 2026-11-23, from `06ad5e23` |
+| `vendor/quinn` | `xray-quinn` | 0.11.1201 | quinn 0.11.12 | 0.11.1200 on 2026-11-23, from `06ad5e23` |
 | `vendor/smoltcp` | `xray-smoltcp` | 0.14.3 | smoltcp 0.14.0 | 0.14.0 on 2026-11-23, from `06ad5e23`; 0.14.1 on 2026-11-25, from `36f6ebcd`; 0.14.2 on 2026-12-04, from `2ba55ef2`; 0.14.3 on 2026-12-16, from `72c1f857` |
 | `vendor/gotatun` | `xray-gotatun` | 0.9.102 | GotaTun 0.9.1, commit `dab390cd` | 0.9.100 on 2026-11-23, from `06ad5e23`; 0.9.101 on 2026-12-16, from `72c1f857` |
 
@@ -33,6 +34,14 @@ commit in `.cargo_vcs_info.json`.
 `xray-h2` 0.4.2001 differs from 0.4.2000 in one added
 method, `FlowControl::grant_capacity`, which raises one stream's receive
 window (`vendor/h2/XRAY-PATCH.md`).
+
+The unpublished `xray-quinn-proto` 0.11.1901 and `xray-quinn` 0.11.1201 add
+`RecvStream::set_receive_window`. Mobile Hysteria 2 (Hy2) can grant extra
+credit to one active download without increasing the receive windows of
+paused streams. Quinn queues `MAX_STREAM_DATA` immediately and wakes the
+connection driver, even if the peer is already blocked. The unpublished
+`xray-h3-quinn` 0.0.1001 depends on this Quinn release. Its adapter code
+is unchanged.
 
 `xray-gotatun` 0.9.101 differs from 0.9.100 in two patches. These are
 upstream's fix for RUSTSEC-2026-0663 (Windows only) and the TAI64N base of

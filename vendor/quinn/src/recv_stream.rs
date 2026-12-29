@@ -265,6 +265,19 @@ impl RecvStream {
         .await
     }
 
+    /// Override flow control for this stream without expanding other streams.
+    /// Previously advertised credit cannot be withdrawn. This fails once the
+    /// stream has stopped, been reset, or received its final offset.
+    pub fn set_receive_window(&mut self, window: VarInt) -> Result<(), ClosedStream> {
+        let mut conn = self.conn.state.lock("RecvStream::set_receive_window");
+        if self.is_0rtt {
+            conn.check_0rtt().map_err(|_| ClosedStream::default())?;
+        }
+        conn.inner.recv_stream(self.stream).set_receive_window(window)?;
+        conn.wake();
+        Ok(())
+    }
+
     /// Stop accepting data
     ///
     /// Discards unread data and notifies the peer to stop transmitting. Once stopped, further

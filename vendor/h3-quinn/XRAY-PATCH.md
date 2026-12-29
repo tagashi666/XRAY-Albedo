@@ -8,10 +8,15 @@ license, README and `src` to equal this copy.
 
 ## Package
 
-The copy is the package `xray-h3-quinn` 0.0.1000: h3-quinn 0.0.10, fork
-release 0 (`docs/vendored-forks.md`). The library is still named `h3_quinn`.
+The copy is the package `xray-h3-quinn` 0.0.1001: h3-quinn 0.0.10, fork
+release 1 (`docs/vendored-forks.md`). The library is still named `h3_quinn`.
 `XRAY-PATCH.diff` carries that in the manifest (name, version, description,
 `documentation`, `repository`) and in a notice above upstream's README.
+
+Unpublished 0.0.1001 updates the dependency to `xray-quinn` 0.11.1201.
+That version adds per-stream receive windows with immediate
+`MAX_STREAM_DATA` scheduling for mobile Hysteria 2 (Hy2). The HTTP/3
+adapter source is unchanged in this revision.
 
 ## Stopping a receive stream with a read pending
 
