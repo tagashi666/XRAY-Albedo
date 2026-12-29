@@ -2,6 +2,8 @@ mod admission;
 mod blackhole;
 mod budget;
 mod datagram;
+#[cfg(test)]
+mod timestamp_tests;
 
 pub(crate) use budget::attach_packet_budget;
 use budget::{charged_bytes, OpenSlot};
@@ -11,7 +13,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant as StdInstant;
 
 use bytes::{Bytes, BytesMut};
@@ -7683,6 +7685,12 @@ fn tcp_listener_capacity_available(
     active_flow_count.saturating_add(listener_count) < policy.max_active_flows
 }
 
+fn tun_tcp_timestamp() -> u32 {
+    // A wrapping millisecond clock, independent of system time corrections.
+    static EPOCH: OnceLock<StdInstant> = OnceLock::new();
+    (EPOCH.get_or_init(StdInstant::now).elapsed().as_millis() as u32).wrapping_add(1)
+}
+
 fn add_tcp_listener(
     sockets: &mut SocketSet<'static>,
     listeners: &mut HashMap<IpEndpoint, TcpListenerState>,
@@ -7697,6 +7705,9 @@ fn add_tcp_listener(
         tcp::SocketBuffer::new(Vec::new()),
     );
     socket.set_nagle_enabled(false);
+    // Let the host track RTT on the app-facing leg even when a download
+    // stalls. smoltcp disables this per connection if the SYN omits TS.
+    socket.set_tsval_generator(Some(tun_tcp_timestamp));
     // This socket terminates the host's local TUN link. Keep its existing
     // policy explicit when WireGuard enables smoltcp's Internet TCP features.
     // It asks for none of the loss recovery, the shorter retransmission timer
