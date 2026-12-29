@@ -554,6 +554,48 @@ async fn response_delivers_a_small_prefix_before_the_next_data_or_fin() {
 }
 
 #[tokio::test]
+async fn get_reports_a_reset_after_the_delivered_prefix_instead_of_eof() {
+    let (client, server) = pair().await;
+    let (read_prefix, reset) = tokio::sync::oneshot::channel();
+    let handler = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let (_, mut stream) = server.accept().await;
+            assert!(drain_request(&mut stream).await.unwrap().is_empty());
+            stream
+                .send_response(response(StatusCode::OK))
+                .await
+                .unwrap();
+            stream
+                .send_data(Bytes::from_static(b"prefix"))
+                .await
+                .unwrap();
+            reset.await.unwrap();
+            stream.stop_stream(Code::H3_REQUEST_CANCELLED);
+        }
+    });
+    timeout(DEADLINE, async {
+        let mut body = client
+            .send_fixed(request(Method::GET, "/prefix-reset"), Bytes::new())
+            .await
+            .unwrap();
+        for expected in b"prefix" {
+            assert_eq!(body.read_u8().await.unwrap(), *expected);
+        }
+        read_prefix.send(()).unwrap();
+        for _ in 0..2 {
+            let error = body.read(&mut [0u8; 1]).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        }
+        assert!(body.trailers().is_none());
+        assert!(client.is_live());
+        handler.await.unwrap();
+    })
+    .await
+    .expect("a reset must wake the download reader");
+}
+
+#[tokio::test]
 async fn start_fixed_completes_upload_before_delayed_response_headers() {
     let (client, server) = pair().await;
     let (release, wait) = tokio::sync::oneshot::channel();
@@ -1253,8 +1295,8 @@ async fn small_data_frames_wait_in_the_stream_window() {
         .expect("server runs out of credit")
         .expect("written bytes");
     handler.abort();
-    // The response task and body may hold three 16 KiB batches past the
-    // reader; QUIC packets add a little more.
+    // The GET reader can hold the tail of a QUIC chunk. Allow for the
+    // transport's own buffers and the delay before credit updates arrive.
     let ahead = written - READ;
     assert!(
         ahead <= WINDOW as usize + 128 * 1024,
@@ -2239,7 +2281,7 @@ async fn mobile_h3_packet_upload_and_stalled_download_are_independent() {
             tokio::task::yield_now().await;
         }
         assert_eq!(dials.load(Ordering::Acquire), 2);
-        // An unread GET has not earned growth merely by filling its channel.
+        // An unread GET has not earned growth merely by receiving data.
         let booked = budget.snapshot().by_category[Category::H3 as usize];
         assert!((16 * 1024..=128 * 1024).contains(&booked));
         let mut bytes = Vec::new();

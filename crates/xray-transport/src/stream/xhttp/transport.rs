@@ -48,8 +48,10 @@ use super::request::{
     XhttpRequestError, XhttpStreamBody,
 };
 use super::session::{generate_session_id, XhttpSessionIdError};
-use super::uplink_pipe::{packet_pipe, packet_pipe_with_budget, Packet, PacketPipeReader};
-use crate::mobile_budget::{Budget, Reservation};
+use super::uplink_pipe::{
+    packet_pipe, packet_pipe_with_budget, Packet, PacketPipeReader, PostReservation,
+};
+use crate::mobile_budget::Budget;
 use crate::{
     utls_tls::TlsAlpnPolicy, BoxedTransportStream, ConnectorConfig, HappyEyeballsConfig,
     TransportDialer, TransportError, TransportStream,
@@ -86,7 +88,7 @@ type OpenReadFuture =
 #[derive(Debug)]
 struct PreparedRequest {
     request: XhttpRequest,
-    reservation: Option<Reservation>,
+    reservation: Option<PostReservation>,
     /// True only when this transport inserted `Accept-Encoding: gzip`.
     /// Keeping this separate from the headers is security- and parity-
     /// relevant: an explicit non-empty caller header must never trigger
@@ -1010,8 +1012,12 @@ impl XhttpTransport {
                         packet_response_result(completed)?;
                     }
 
-                    let Some((body, reservation)) =
-                        take_packet_input(&mut input, &mut responses).await?
+                    let Some((body, reservation)) = take_packet_input(
+                        &mut input,
+                        &mut responses,
+                        self.wait_packet_interval(&mut last_request),
+                    )
+                    .await?
                     else {
                         while !responses.is_empty() {
                             join_packet_response(&mut responses).await?;
@@ -1019,7 +1025,6 @@ impl XhttpTransport {
                         return Ok(());
                     };
 
-                    self.wait_packet_interval(&mut last_request).await?;
                     self.rotate_packet_client_if_needed(
                         &mut upload_client,
                         &mut rotated_upload_usage,
@@ -1363,31 +1368,19 @@ impl XhttpTransport {
             }
         };
         drop(prepared);
-        let mut body = Some(body);
-        let packet = if self.xmux.h2_settings.budget.is_mobile() {
-            body.take()
-        } else {
-            None
-        };
-        let (mut upload, pending) = match checkout.client.start_with_packet(request, packet).await {
-            Ok(exchange) => exchange,
-            Err(error) => {
-                let error = XhttpTransportError::Http3(error);
-                let _ = uploaded.send(Err(StoredFailure::from_error(&error)));
-                return Err(error);
-            }
-        };
+        let (mut upload, pending) =
+            match checkout.client.start_with_packet(request, Some(body)).await {
+                Ok(exchange) => exchange,
+                Err(error) => {
+                    let error = XhttpTransportError::Http3(error);
+                    let _ = uploaded.send(Err(StoredFailure::from_error(&error)));
+                    return Err(error);
+                }
+            };
 
         let mut uploaded = Some(uploaded);
-        let mut upload_future = Box::pin(async move {
-            if let Some(body) = body {
-                upload
-                    .write_all(&body)
-                    .await
-                    .map_err(XhttpTransportError::Io)?;
-            }
-            upload.shutdown().await.map_err(XhttpTransportError::Io)
-        });
+        let mut upload_future =
+            Box::pin(async move { upload.shutdown().await.map_err(XhttpTransportError::Io) });
         let mut response_future = Box::pin(pending.open());
         let mut response = None;
 
@@ -1586,7 +1579,7 @@ fn fixed_packet_body(request: &XhttpRequest) -> Result<&[u8], XhttpTransportErro
 // finished. Return its reservation only after the last queued slice leaves.
 struct ReservedBody {
     body: Vec<u8>,
-    _reservation: Reservation,
+    _reservation: PostReservation,
 }
 
 impl AsRef<[u8]> for ReservedBody {
@@ -1597,7 +1590,7 @@ impl AsRef<[u8]> for ReservedBody {
 
 fn take_fixed_packet_body(
     request: &mut XhttpRequest,
-    reservation: Option<Reservation>,
+    reservation: Option<PostReservation>,
 ) -> Result<Bytes, XhttpTransportError> {
     match std::mem::replace(&mut request.body, XhttpRequestBody::None) {
         XhttpRequestBody::None => Ok(Bytes::new()),
@@ -1957,10 +1950,21 @@ async fn join_packet_response(
 async fn take_packet_input(
     input: &mut PacketPipeReader,
     responses: &mut JoinSet<Result<(), StoredFailure>>,
+    interval: impl Future<Output = Result<(), XhttpTransportError>>,
 ) -> Result<Option<Packet>, XhttpTransportError> {
+    // Keep the body in the pipe during pacing. A cancelled wait consumes
+    // nothing, and reaping a response must not redraw or restart the timer.
+    let next = async {
+        if !input.wait_for_body().await {
+            return Ok(None);
+        }
+        interval.await?;
+        Ok(input.take_reserved().await)
+    };
+    tokio::pin!(next);
     loop {
         if responses.is_empty() {
-            return Ok(input.take_reserved().await);
+            return next.await;
         }
         tokio::select! {
             response = responses.join_next() => {
@@ -1971,8 +1975,8 @@ async fn take_packet_input(
                 })?;
                 packet_response_result(response)?;
             }
-            body = input.take_reserved() => {
-                return Ok(body);
+            body = &mut next => {
+                return body;
             }
         }
     }
@@ -3516,6 +3520,49 @@ mod packet_buffer_tests {
 
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn pacing_keeps_one_writable_body_and_observes_failed_responses() {
+        use futures_util::FutureExt;
+        let budget = Budget::mobile();
+        let (mut writer, mut input) = packet_pipe_with_budget(16, Some(budget.clone()));
+        let mut responses = JoinSet::new();
+        writer.write_all(b"first").await.unwrap();
+        let interval = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Ok(())
+        };
+        {
+            let next = take_packet_input(&mut input, &mut responses, interval);
+            tokio::pin!(next);
+            assert!(next.as_mut().now_or_never().is_none());
+            writer.write_all(b"-second").await.unwrap();
+            assert_eq!(budget.snapshot().used, 16);
+            tokio::time::advance(Duration::from_millis(29)).await;
+            assert!(next.as_mut().now_or_never().is_none());
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert_eq!(next.await.unwrap().unwrap().0, b"first-second");
+        }
+        assert_eq!(budget.snapshot().used, 0);
+        writer.write_all(b"waiting").await.unwrap();
+        responses.spawn(async {
+            Err(StoredFailure::from_error(
+                &XhttpTransportError::UploadCompletionLost,
+            ))
+        });
+        assert!(
+            take_packet_input(&mut input, &mut responses, std::future::pending())
+                .await
+                .is_err()
+        );
+        assert_eq!(budget.snapshot().used, 16);
+        drop(input);
+        assert_eq!(budget.snapshot().used, 0);
+        assert_eq!(
+            writer.write(b"x").await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
     #[tokio::test]
     async fn packet_input_is_taken_whole_while_responses_are_watched() {
         const MAX_PACKET: usize = 500_000;
@@ -3523,7 +3570,7 @@ mod packet_buffer_tests {
         let mut responses = JoinSet::new();
 
         writer.write_all(b"vless-header").await.unwrap();
-        let (body, _) = take_packet_input(&mut input, &mut responses)
+        let (body, _) = take_packet_input(&mut input, &mut responses, std::future::ready(Ok(())))
             .await
             .unwrap()
             .unwrap();
@@ -3534,7 +3581,7 @@ mod packet_buffer_tests {
         responses.spawn(async { Ok(()) });
         let full = vec![0x42_u8; MAX_PACKET];
         writer.write_all(&full).await.unwrap();
-        let (body, _) = take_packet_input(&mut input, &mut responses)
+        let (body, _) = take_packet_input(&mut input, &mut responses, std::future::ready(Ok(())))
             .await
             .unwrap()
             .unwrap();
@@ -3547,11 +3594,14 @@ mod packet_buffer_tests {
                 &XhttpTransportError::UploadCompletionLost,
             ))
         });
-        let failed = take_packet_input(&mut input, &mut responses).await;
+        let failed =
+            take_packet_input(&mut input, &mut responses, std::future::ready(Ok(()))).await;
         assert!(failed.is_err());
 
         drop(writer);
-        let closed = take_packet_input(&mut input, &mut responses).await.unwrap();
+        let closed = take_packet_input(&mut input, &mut responses, std::future::pending())
+            .await
+            .unwrap();
         assert!(closed.is_none());
     }
 

@@ -527,7 +527,7 @@ impl H3QuicConfig {
         if !budget.is_mobile() {
             return;
         }
-        let max = (budget.limit(Category::H3) / 16) as u64;
+        let max = mobile_window_limit(budget);
         let clamp = |initial: &mut u64, ceiling: &mut Option<u64>| {
             *ceiling = Some(ceiling.unwrap_or(*initial).min(max));
             *initial = (*initial).min(MOBILE_INITIAL_CREDIT);
@@ -785,17 +785,30 @@ impl QuicSendWindow {
 // not measured resident bytes, and must stay booked until the driver drops.
 const MOBILE_INITIAL_CREDIT: u64 = 8 * 1024;
 
+// Half the category remains dedicated to handshake windows at all times.
+fn mobile_window_limit(budget: &Budget) -> u64 {
+    (budget.limit(Category::H3) / 8) as u64
+}
+
 pub(super) fn mobile_connection_limit(budget: &Budget) -> usize {
     budget.limit(Category::H3) / (4 * MOBILE_INITIAL_CREDIT as usize)
 }
 
-struct GrowthPool(Arc<Semaphore>);
+// The first eight downloads and uploads can each earn their own share.
+// A fast reader can borrow more without occupying a sibling's allowance.
+struct GrowthPool {
+    downloads: Arc<Semaphore>,
+    uploads: Arc<Semaphore>,
+    surplus: Arc<Semaphore>,
+}
 
 struct MobileCredit {
     budget: Budget,
     held: Reservation,
     pool: Arc<GrowthPool>,
-    extra: Option<OwnedSemaphorePermit>,
+    download: Option<OwnedSemaphorePermit>,
+    upload: Option<OwnedSemaphorePermit>,
+    surplus: Option<OwnedSemaphorePermit>,
     send: u64,
     receive: u64,
 }
@@ -807,15 +820,20 @@ impl MobileCredit {
             .try_reserve(Category::H3, (send + receive) as usize)
             .ok_or(H3Error::BudgetExhausted)?;
         let pool = budget.shared(|| {
-            Arc::new(GrowthPool(Arc::new(Semaphore::new(
-                budget.limit(Category::H3) / 2,
-            ))))
+            let part = budget.limit(Category::H3) / 8;
+            Arc::new(GrowthPool {
+                downloads: Arc::new(Semaphore::new(part * 2)),
+                uploads: Arc::new(Semaphore::new(part)),
+                surplus: Arc::new(Semaphore::new(part)),
+            })
         });
         Ok(Self {
             budget,
             held,
             pool,
-            extra: None,
+            download: None,
+            upload: None,
+            surplus: None,
             send,
             receive,
         })
@@ -827,21 +845,29 @@ impl MobileCredit {
         } else {
             &mut self.receive
         };
-        let ceiling = (self.budget.limit(Category::H3) / 16) as u64;
-        let target = wanted.min(ceiling).min(*current * 2);
+        let ceiling = mobile_window_limit(&self.budget);
+        let share = if send { ceiling / 8 } else { ceiling / 4 };
+        let (pool, held, maximum) = if *current >= share {
+            (&self.pool.surplus, &mut self.surplus, ceiling)
+        } else if send {
+            (&self.pool.uploads, &mut self.upload, share)
+        } else {
+            (&self.pool.downloads, &mut self.download, share)
+        };
+        let target = wanted.min(maximum).min(*current * 2);
         if target <= *current || self.budget.under_pressure() {
             return wanted.min(*current);
         }
         let delta = (target - *current) as u32;
-        let Ok(permit) = self.pool.0.clone().try_acquire_many_owned(delta) else {
+        let Ok(permit) = Arc::clone(pool).try_acquire_many_owned(delta) else {
             return *current;
         };
         if !self.held.try_grow(delta as usize) {
             return *current;
         }
-        match &mut self.extra {
+        match held {
             Some(extra) => extra.merge(permit),
-            None => self.extra = Some(permit),
+            None => *held = Some(permit),
         }
         *current = target;
         target
@@ -1220,7 +1246,8 @@ impl XhttpReceiveWindow {
         }
         let now = std::time::Instant::now();
         let fraction = in_epoch as f64 / tuning.stream as f64;
-        if now.duration_since(tuning.epoch_start) < rtt.mul_f64(4.0 * fraction)
+        let opening = self.mobile.is_some() && tuning.stream < 64 * 1024;
+        if (opening || now.duration_since(tuning.epoch_start) < rtt.mul_f64(4.0 * fraction))
             && tuning.stream < self.max_stream
         {
             tuning.stream = (tuning.stream * 2).min(self.max_stream);
@@ -1316,6 +1343,31 @@ impl H3Client {
         request: Request<()>,
         body: Bytes,
     ) -> Result<H3PendingResponse, H3Error> {
+        // Packet-up and stream-up download over a separate GET. No uploader
+        // competes with the reader on this stream, so the caller can pull
+        // DATA directly, leaving unread bytes inside QUIC flow control.
+        if body.is_empty()
+            && request.method() == Method::GET
+            && !request.headers().contains_key(http::header::CONTENT_LENGTH)
+        {
+            let (mut send, recv, shared) = self.start_exchange(request).await?;
+            let download = Box::new(Download {
+                recv,
+                data_done: false,
+                complete: false,
+            });
+            send.finish().await.map_err(|source| H3Error::Http3Stream {
+                context: "request body could not be finished",
+                source,
+            })?;
+            return Ok(H3PendingResponse {
+                headers: None,
+                body: Some(ResponseSource::Download(download)),
+                response_is_bodyless: false,
+                cancel_on_drop: true,
+                shared,
+            });
+        }
         let (mut upload, response) = self.start_streaming(request).await?;
         upload.send_owned(body).await?;
         Ok(response)
@@ -1329,20 +1381,10 @@ impl H3Client {
         self.start_with_packet(request, None).await
     }
 
-    /// The mobile packet-up worker already owns a budgeted Bytes. Pass
-    /// slices directly to the wire worker instead of copying each through
-    /// the streaming pipe and a second 16 KiB staging buffer.
-    pub(super) async fn start_with_packet(
+    async fn start_exchange(
         &self,
         request: Request<()>,
-        packet: Option<Bytes>,
-    ) -> Result<(H3Upload, H3PendingResponse), H3Error> {
-        let response_is_bodyless = request.method() == Method::HEAD;
-        let expected_content_length = request
-            .headers()
-            .get(http::header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok());
+    ) -> Result<(H3SendHalf, H3RecvHalf, Arc<ExchangeShared>), H3Error> {
         let mut send_request = self.send_request.clone();
         let request_stream =
             send_request
@@ -1360,6 +1402,23 @@ impl H3Client {
             _connection_guard: send_request,
             driver: Arc::clone(&self.driver),
         });
+        Ok((send, recv, shared))
+    }
+
+    /// A packet-up worker already owns the body. Pass slices directly to
+    /// the wire worker, keeping any mobile reservation with the bytes.
+    pub(super) async fn start_with_packet(
+        &self,
+        request: Request<()>,
+        packet: Option<Bytes>,
+    ) -> Result<(H3Upload, H3PendingResponse), H3Error> {
+        let response_is_bodyless = request.method() == Method::HEAD;
+        let expected_content_length = request
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        let (send, recv, shared) = self.start_exchange(request).await?;
         let upload_status = Arc::new(UploadWorkerStatus::new());
         let (upload, upload_reader) = tokio::io::duplex(MAX_UPLOAD_DATA_BYTES);
         let (upload_finished, upload_completion) = oneshot::channel();
@@ -1394,7 +1453,7 @@ impl H3Client {
             },
             H3PendingResponse {
                 headers: Some(response_waiter),
-                body: Some(body_waiter),
+                body: Some(ResponseSource::Worker(body_waiter)),
                 response_is_bodyless,
                 cancel_on_drop: true,
                 shared,
@@ -2254,6 +2313,76 @@ enum BodyEvent {
     Error(H3Error),
 }
 
+enum ResponseSource {
+    Worker(mpsc::Receiver<BodyEvent>),
+    Download(Box<Download>),
+}
+
+struct Download {
+    recv: H3RecvHalf,
+    data_done: bool,
+    complete: bool,
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        // Also covers cancellation before open() or while waiting for headers.
+        if !self.complete {
+            self.recv.stop_sending(Code::H3_REQUEST_CANCELLED);
+        }
+    }
+}
+
+impl Download {
+    fn poll_event(&mut self, cx: &mut Context<'_>, driver: &H3ConnectionDriver) -> Poll<BodyEvent> {
+        if !self.data_done {
+            match self.recv.poll_recv_data(cx) {
+                Poll::Pending => {
+                    driver.record_caught_up();
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(Some(mut data))) => {
+                    return Poll::Ready(BodyEvent::Data(data.copy_to_bytes(data.remaining())));
+                }
+                Poll::Ready(Err(source)) => {
+                    return Poll::Ready(BodyEvent::Error(H3Error::Http3Stream {
+                        context: "response DATA could not be received",
+                        source,
+                    }));
+                }
+                Poll::Ready(Ok(None)) => self.data_done = true,
+            }
+        }
+        Poll::Ready(match ready!(self.recv.poll_recv_trailers(cx)) {
+            Ok(trailers) => {
+                self.complete = true;
+                BodyEvent::End(trailers)
+            }
+            Err(source) => BodyEvent::Error(H3Error::Http3Stream {
+                context: "response trailers could not be received",
+                source,
+            }),
+        })
+    }
+}
+
+async fn receive_headers(recv: &mut H3RecvHalf) -> Result<HeaderMap, H3Error> {
+    let response = recv
+        .recv_response()
+        .await
+        .map_err(|source| H3Error::Http3Stream {
+            context: "response headers could not be received",
+            source,
+        })?;
+    let (parts, ()) = response.into_parts();
+    if parts.status != StatusCode::OK {
+        return Err(H3Error::UnexpectedStatus {
+            status: parts.status,
+        });
+    }
+    Ok(parts.headers)
+}
+
 async fn drive_response(
     mut recv: H3RecvHalf,
     response_is_bodyless: bool,
@@ -2292,24 +2421,15 @@ async fn drive_response_inner(
     body: &mpsc::Sender<BodyEvent>,
     driver: &H3ConnectionDriver,
 ) -> Result<(), H3Error> {
-    let response = tokio::select! {
+    let response_headers = tokio::select! {
         biased;
         () = cancelled(cancellation) => return Err(H3Error::Cancelled),
-        result = recv.recv_response() => result.map_err(|source| H3Error::Http3Stream {
-            context: "response headers could not be received",
-            source,
-        })?,
+        result = receive_headers(recv) => result?,
     };
-    let (parts, ()) = response.into_parts();
-    if parts.status != StatusCode::OK {
-        return Err(H3Error::UnexpectedStatus {
-            status: parts.status,
-        });
-    }
     headers
         .take()
         .ok_or(H3Error::ResponseTaskClosed)?
-        .send(Ok(parts.headers))
+        .send(Ok(response_headers))
         .map_err(|_| H3Error::ResponseConsumerDropped)?;
 
     if response_is_bodyless {
@@ -2622,7 +2742,7 @@ impl AsyncWrite for H3Upload {
 /// Response headers that have not arrived yet.
 pub struct H3PendingResponse {
     headers: Option<oneshot::Receiver<Result<HeaderMap, H3Error>>>,
-    body: Option<mpsc::Receiver<BodyEvent>>,
+    body: Option<ResponseSource>,
     response_is_bodyless: bool,
     cancel_on_drop: bool,
     shared: Arc<ExchangeShared>,
@@ -2633,28 +2753,22 @@ impl fmt::Debug for H3PendingResponse {
         formatter
             .debug_struct("H3PendingResponse")
             .field("response_is_bodyless", &self.response_is_bodyless)
-            .field("consumed", &self.headers.is_none())
+            .field("consumed", &self.body.is_none())
             .finish_non_exhaustive()
     }
 }
 
 impl H3PendingResponse {
     pub async fn open(mut self) -> Result<H3ResponseBody, H3Error> {
-        let Some(headers) = self.headers.take() else {
-            self.cancel_on_drop = false;
-            return Err(H3Error::ResponseConsumed);
-        };
-        let headers = match headers.await {
-            Ok(Ok(headers)) => headers,
-            Ok(Err(error)) => {
-                self.cancel_on_drop = false;
-                return Err(error);
-            }
-            Err(_) => {
-                self.shared.cancel();
-                self.cancel_on_drop = false;
-                return Err(H3Error::ResponseTaskClosed);
-            }
+        let headers = match self.body.as_mut() {
+            Some(ResponseSource::Download(download)) => receive_headers(&mut download.recv).await?,
+            Some(ResponseSource::Worker(_)) => self
+                .headers
+                .take()
+                .ok_or(H3Error::ResponseConsumed)?
+                .await
+                .map_err(|_| H3Error::ResponseTaskClosed)??,
+            None => return Err(H3Error::ResponseConsumed),
         };
 
         self.cancel_on_drop = false;
@@ -2687,7 +2801,7 @@ impl Drop for H3PendingResponse {
 pub struct H3ResponseBody {
     headers: HeaderMap,
     trailers: Option<HeaderMap>,
-    body: Option<mpsc::Receiver<BodyEvent>>,
+    body: Option<ResponseSource>,
     pending: Bytes,
     eof: bool,
     failure: Option<String>,
@@ -2747,44 +2861,71 @@ impl AsyncRead for H3ResponseBody {
             )));
         }
 
-        loop {
-            if !this.pending.is_empty() {
-                let copied = this.pending.len().min(output.remaining());
-                output.put_slice(&this.pending.split_to(copied));
-                let driver = &this.shared.driver;
-                if driver.receive_window.mobile.is_some() {
-                    driver.receive_window.on_read(copied, &driver.connection);
+        let direct = matches!(this.body, Some(ResponseSource::Download(_)));
+        let limit = output.remaining().min(MAX_RESPONSE_BATCH_BYTES);
+        let mut delivered = 0;
+        // The worker already batches streaming responses. A GET instead
+        // copies immediately available chunks straight into the caller's
+        // buffer, holding at most the tail of one chunk between reads.
+        for _ in 0..MAX_RESPONSE_BATCH_CHUNKS {
+            if this.pending.is_empty() {
+                let event = match &mut this.body {
+                    Some(ResponseSource::Download(download)) => {
+                        download.poll_event(cx, &this.shared.driver).map(Some)
+                    }
+                    Some(ResponseSource::Worker(body)) => body.poll_recv(cx),
+                    None => Poll::Ready(None),
+                };
+                match event {
+                    Poll::Pending if delivered == 0 => return Poll::Pending,
+                    Poll::Pending => break,
+                    Poll::Ready(Some(BodyEvent::Data(data))) => this.pending = data,
+                    Poll::Ready(Some(BodyEvent::End(trailers))) => {
+                        this.trailers = trailers;
+                        this.body = None;
+                        this.eof = true;
+                        break;
+                    }
+                    Poll::Ready(failure) => {
+                        let message = match failure {
+                            Some(BodyEvent::Error(error)) => error.to_string(),
+                            _ => "HTTP/3 response task ended before EOF".to_owned(),
+                        };
+                        this.body = None;
+                        let error = this.fail(message);
+                        // AsyncRead cannot return an error after filling any
+                        // bytes. Keep the error for the next poll instead.
+                        if delivered == 0 {
+                            return Poll::Ready(Err(error));
+                        }
+                        break;
+                    }
                 }
-                return Poll::Ready(Ok(()));
             }
-
-            let Some(body) = &mut this.body else {
-                return Poll::Ready(Err(
-                    this.fail("HTTP/3 response task ended before EOF".to_owned())
-                ));
-            };
-            match ready!(body.poll_recv(cx)) {
-                Some(BodyEvent::Data(data)) => {
-                    this.pending = data;
-                }
-                Some(BodyEvent::End(trailers)) => {
-                    this.trailers = trailers;
-                    this.body = None;
-                    this.eof = true;
-                    return Poll::Ready(Ok(()));
-                }
-                Some(BodyEvent::Error(error)) => {
-                    this.body = None;
-                    return Poll::Ready(Err(this.fail(error.to_string())));
-                }
-                None => {
-                    this.body = None;
-                    return Poll::Ready(Err(
-                        this.fail("HTTP/3 response task ended before EOF".to_owned())
-                    ));
-                }
+            let copied = this.pending.len().min(limit - delivered);
+            output.put_slice(&this.pending[..copied]);
+            if copied == this.pending.len() {
+                // A zero-length Bytes view can still pin the entire GRO
+                // allocation for the lifetime of a paused reader.
+                this.pending = Bytes::new();
+            } else {
+                this.pending.advance(copied);
+            }
+            delivered += copied;
+            if delivered == limit || (!direct && delivered > 0) {
+                break;
             }
         }
+        if delivered == 0 && !this.eof {
+            // A run of empty DATA frames is not EOF. Yield cooperatively.
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let driver = &this.shared.driver;
+        if delivered != 0 && (direct || driver.receive_window.mobile.is_some()) {
+            driver.receive_window.on_read(delivered, &driver.connection);
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -2810,6 +2951,34 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod mobile_tests {
     use super::*;
+
+    #[test]
+    fn mobile_h3_one_active_reader_can_exceed_the_old_fixed_share() {
+        for budget in [Budget::mobile(), Budget::low_memory()] {
+            let mut reader = MobileCredit::new(budget.clone(), MOBILE_INITIAL_CREDIT).unwrap();
+            for _ in 0..12 {
+                reader.grant(false, 8 << 20);
+            }
+            assert_eq!(reader.receive, mobile_window_limit(&budget));
+            let mut siblings: Vec<_> = (0..8)
+                .map(|_| MobileCredit::new(budget.clone(), MOBILE_INITIAL_CREDIT).unwrap())
+                .collect();
+            for (index, sibling) in siblings.iter_mut().enumerate() {
+                for _ in 0..10 {
+                    if index < 7 {
+                        sibling.grant(false, 8 << 20);
+                    }
+                    sibling.grant(true, 8 << 20);
+                }
+                if index < 7 {
+                    assert!(sibling.receive >= mobile_window_limit(&budget) / 4);
+                }
+                assert!(sibling.send >= mobile_window_limit(&budget) / 8);
+            }
+            drop((reader, siblings));
+            assert_eq!(budget.snapshot().used, 0);
+        }
+    }
 
     #[test]
     fn mobile_h3_windows_cover_new_stalled_and_resumed_readers() {
