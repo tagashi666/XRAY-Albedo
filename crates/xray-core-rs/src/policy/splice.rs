@@ -201,18 +201,32 @@ impl<A: CopyActivity> Delivered<'_, A> {
         self.activity.record(bytes);
     }
 
-    /// Copies the rest of the download as a relay without splice does.
-    async fn copy_rest(
-        self,
+    // The destination is always the accepted socket's write half. Its
+    // flush is a no-op, even when the reader is a buffered TLS stream.
+    async fn copy_chunk(
+        &mut self,
         reader: &mut ReadSide<'_, '_>,
         inbound: &mut WriteHalf<'_>,
-        buffer_size: usize,
+        buffer: &mut RelayBuffer,
+    ) -> io::Result<bool> {
+        let len = poll_fn(|cx| buffer.poll_read(cx, Pin::new(&mut *reader))).await?;
+        if len == 0 {
+            inbound.shutdown().await?;
+            return Ok(false);
+        }
+        inbound.write_all(buffer.filled(len)).await?;
+        self.add(len);
+        Ok(true)
+    }
+
+    async fn copy_rest(
+        mut self,
+        reader: &mut ReadSide<'_, '_>,
+        inbound: &mut WriteHalf<'_>,
+        buffer: &mut RelayBuffer,
     ) -> io::Result<u64> {
-        let counter = Some(self.counter);
-        let rest =
-            copy_direction_with_counter(reader, inbound, self.activity, buffer_size, counter)
-                .await?;
-        Ok(self.total.saturating_add(rest))
+        while self.copy_chunk(reader, inbound, buffer).await? {}
+        Ok(self.total)
     }
 }
 
@@ -240,26 +254,23 @@ async fn copy_download(
         match outbound.source() {
             Source::Socket => break,
             Source::Decoded => {
-                drop(buffer);
-                return delivered.copy_rest(&mut reader, inbound, buffer_size).await;
+                return delivered.copy_rest(&mut reader, inbound, &mut buffer).await;
             }
             Source::Undecided => {}
         }
-        let len = poll_fn(|cx| buffer.poll_read(cx, Pin::new(&mut reader))).await?;
-        if len == 0 {
-            inbound.shutdown().await?;
+        if !delivered
+            .copy_chunk(&mut reader, inbound, &mut buffer)
+            .await?
+        {
             return Ok(delivered.total);
         }
-        inbound.write_all(buffer.filled(len)).await?;
-        delivered.add(len);
     }
-    // The socket takes over: what the process lent goes back to it.
-    drop(buffer);
-
     // No pipe to be had: copy.
     let Ok(pipe) = Pipe::new() else {
-        return delivered.copy_rest(&mut reader, inbound, buffer_size).await;
+        return delivered.copy_rest(&mut reader, inbound, &mut buffer).await;
     };
+    // The socket takes over: what the process lent goes back to it.
+    drop(buffer);
     let mut in_pipe = 0;
     loop {
         let step = poll_fn(|cx| poll_move(cx, outbound, inbound.as_ref(), &pipe, &mut in_pipe));
@@ -287,7 +298,8 @@ async fn copy_download(
         delivered.add(len);
     }
     drop((pipe, rescued));
-    delivered.copy_rest(&mut reader, inbound, buffer_size).await
+    let mut buffer = RelayBuffer::new(buffer_cap, &PROCESS_POOL);
+    delivered.copy_rest(&mut reader, inbound, &mut buffer).await
 }
 
 enum Step {

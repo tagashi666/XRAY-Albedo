@@ -423,39 +423,46 @@ where
     tokio::pin!(flush_deadline);
 
     loop {
-        tokio::select! {
-            read = std::future::poll_fn(|cx| buffer.poll_read(cx, std::pin::Pin::new(&mut *reader))) => {
-                let len = read?;
-                if len == 0 {
-                    if unflushed > 0 {
-                        writer.flush().await?;
-                    }
-                    writer.shutdown().await?;
-                    return Ok(total);
-                }
-
-                writer.write_all(buffer.filled(len)).await?;
-                total = total.saturating_add(len as u64);
-                if let Some(counter) = counter {
-                    counter.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
-                }
-                let was_clean = unflushed == 0;
-                unflushed = unflushed.saturating_add(len);
-                activity.record(len);
-
-                if unflushed >= COPY_FLUSH_THRESHOLD {
+        let read =
+            std::future::poll_fn(|cx| buffer.poll_read(cx, std::pin::Pin::new(&mut *reader)));
+        // A full bulk read normally reaches the flush threshold by itself.
+        // Only race a read against the timer while a partial batch is pending.
+        let len = if unflushed == 0 {
+            read.await?
+        } else {
+            tokio::select! {
+                read = read => read?,
+                () = &mut flush_deadline => {
                     writer.flush().await?;
                     unflushed = 0;
-                } else if was_clean {
-                    flush_deadline
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + COPY_FLUSH_INTERVAL);
+                    continue;
                 }
             }
-            () = &mut flush_deadline, if unflushed > 0 => {
+        };
+        if len == 0 {
+            if unflushed > 0 {
                 writer.flush().await?;
-                unflushed = 0;
             }
+            writer.shutdown().await?;
+            return Ok(total);
+        }
+
+        writer.write_all(buffer.filled(len)).await?;
+        total = total.saturating_add(len as u64);
+        if let Some(counter) = counter {
+            counter.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        let was_clean = unflushed == 0;
+        unflushed = unflushed.saturating_add(len);
+        activity.record(len);
+
+        if unflushed >= COPY_FLUSH_THRESHOLD {
+            writer.flush().await?;
+            unflushed = 0;
+        } else if was_clean {
+            flush_deadline
+                .as_mut()
+                .reset(tokio::time::Instant::now() + COPY_FLUSH_INTERVAL);
         }
     }
 }
@@ -1053,6 +1060,31 @@ mod tests {
         assert_eq!(state.lock().unwrap().flushes, 2);
         assert!(activity.take());
         assert!(!activity.take(), "asking clears the mark");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_batch_after_a_bulk_flush_still_flushes_without_eof() {
+        let size = super::COPY_FLUSH_THRESHOLD;
+        let (mut peer, source) = tokio::io::duplex(size);
+        let (mut reader, _) = tokio::io::split(source);
+        let state = Arc::new(Mutex::new(RecordingWriteState::default()));
+        let (_, mut writer) = tokio::io::split(RecordingIo {
+            state: state.clone(),
+        });
+        let activity = RelayActivity::default();
+        let mut copy = std::pin::pin!(copy_direction(&mut reader, &mut writer, &activity, size));
+        peer.write_all(&vec![1; size]).await.unwrap();
+        assert!(futures_util::poll!(&mut copy).is_pending());
+        assert_eq!(state.lock().unwrap().flushes, 1);
+        peer.write_all(b"tail").await.unwrap();
+        assert!(futures_util::poll!(&mut copy).is_pending());
+        assert_eq!(state.lock().unwrap().flushes, 1);
+        tokio::time::advance(super::COPY_FLUSH_INTERVAL + Duration::from_millis(1)).await;
+        assert!(futures_util::poll!(&mut copy).is_pending());
+        assert_eq!(state.lock().unwrap().flushes, 2);
+        peer.shutdown().await.unwrap();
+        assert_eq!(copy.await.unwrap(), (size + 4) as u64);
+        assert_eq!(state.lock().unwrap().shutdowns, 1);
     }
 
     #[tokio::test]

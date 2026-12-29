@@ -249,6 +249,13 @@ struct SocksUdpFlowEntry {
     global_permit: OwnedSemaphorePermit,
 }
 
+fn prepare_proxy_tcp(stream: &TcpStream) {
+    // The proxy reply and the first bytes from the server may arrive in
+    // separate small writes. Do not hold the second behind a delayed ACK.
+    // A platform that refuses the hint can still relay the connection.
+    let _ = stream.set_nodelay(true);
+}
+
 pub(crate) async fn serve_listener(
     socket: std::sync::Weak<TcpListener>,
     mut live: watch::Receiver<crate::handlers::Live>,
@@ -311,6 +318,7 @@ pub(crate) async fn serve_listener(
                     }
                 };
                 accept_backoff.reset();
+                prepare_proxy_tcp(&stream);
                 let Some(crate::handlers::Session {index, config, router: outbound_router, dns: dns_resolvers, auth, lease}) = live.borrow().connection(&socket) else {
                     break;
                 };
@@ -1362,7 +1370,7 @@ async fn handle_socks_udp_associate(
                 if datagram.payload.is_empty() {
                     continue;
                 }
-                let flow_key = (client_addr, datagram.target.clone());
+                let flow_key = (client_addr, datagram.target);
                 activity_sequence = activity_sequence.wrapping_add(1);
 
                 let payload = match flows.get_mut(&flow_key) {
@@ -1408,7 +1416,7 @@ async fn handle_socks_udp_associate(
                     runtime_logger: runtime_logger.clone(),
                     connection_registry: Arc::clone(&connection_registry),
                 };
-                let target = datagram.target;
+                let target = flow_key.1.clone();
                 let completion_key = flow_key.clone();
                 let flow_shutdown = shutdown.clone();
                 let abort_handle = flow_tasks.spawn(async move {
@@ -2291,6 +2299,54 @@ async fn sniff_socks_udp_target(
     (sniffed, from_client)
 }
 
+/// Reserve a SOCKS header ahead of the receive area once per Freedom flow.
+/// A redirected or FakeDNS address is always visible to this client. For
+/// ordinary flows the unconnected socket may also receive from a different
+/// peer; those replies must carry their actual source.
+struct FreedomReplyBuffer {
+    bytes: Vec<u8>,
+    offset: usize,
+    expected: Option<SocketAddr>,
+}
+
+impl FreedomReplyBuffer {
+    fn new(socks: bool, peer: SocketAddr, visible: Option<&Target>) -> Self {
+        let header = if socks {
+            let target = Target::new(
+                TargetAddr::Ip(peer.ip()),
+                peer.port(),
+                xray_routing::Network::Udp,
+            );
+            encode_socks5_udp_datagram(visible.unwrap_or(&target), &[]).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let offset = header.len();
+        let mut bytes = vec![0; offset + SOCKS_UDP_BUFFER_SIZE];
+        bytes[..offset].copy_from_slice(&header);
+        Self {
+            bytes,
+            offset,
+            expected: visible.is_none().then_some(peer),
+        }
+    }
+
+    fn payload_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes[self.offset..]
+    }
+
+    fn payload(&self, len: usize) -> &[u8] {
+        &self.bytes[self.offset..self.offset + len]
+    }
+
+    fn framed(&self, source: SocketAddr, len: usize) -> Option<&[u8]> {
+        if self.offset == 0 || self.expected.is_some_and(|peer| peer != source) {
+            return None;
+        }
+        Some(&self.bytes[..self.offset + len])
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "SOCKS Freedom UDP flow owns client/dial targets, shutdown, and connection state"
@@ -2404,7 +2460,17 @@ async fn bridge_socks_udp_freedom_flow(
     }
     traffic.record_uplink(first_payload_len as u64);
     drop(pending_open_permit);
-    let mut buffer = vec![0; SOCKS_UDP_BUFFER_SIZE];
+    drop(first_payload);
+    let mut buffer = FreedomReplyBuffer::new(
+        matches!(context.reply, UdpReply::Socks(_)),
+        target_addr,
+        client_visible_target.as_ref(),
+    );
+    // Keep a single timer registered while the flow is busy. Re-arm it
+    // only when it wakes before the most recent idle deadline.
+    let idle = tokio::time::sleep(SOCKS_UDP_FLOW_IDLE_TIMEOUT);
+    tokio::pin!(idle);
+    let mut deadline = idle.deadline();
 
     loop {
         tokio::select! {
@@ -2415,8 +2481,12 @@ async fn bridge_socks_udp_freedom_flow(
                     break;
                 }
             }
-            _ = tokio::time::sleep(SOCKS_UDP_FLOW_IDLE_TIMEOUT) => {
-                break;
+            _ = &mut idle => {
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                idle.as_mut().reset(deadline);
+                continue;
             }
             payload = from_client.recv() => {
                 let Some(payload) = payload else {
@@ -2428,30 +2498,30 @@ async fn bridge_socks_udp_freedom_flow(
                 }
                 traffic.record_uplink(payload_len as u64);
             }
-            received = remote_socket.recv_from(&mut buffer) => {
+            received = remote_socket.recv_from(buffer.payload_mut()) => {
                 let Ok((len, source)) = received else {
                     break;
                 };
                 if final_rules::blocks(rules, xray_config::Network::Udp, source) {
+                    deadline = tokio::time::Instant::now() + SOCKS_UDP_FLOW_IDLE_TIMEOUT;
                     continue;
                 }
-                let source = client_visible_target.clone().unwrap_or_else(|| {
-                    Target::new(
-                        TargetAddr::Ip(source.ip()),
-                        source.port(),
-                        xray_routing::Network::Udp,
-                    )
-                });
                 traffic.record_downlink(len as u64);
-                if context
-                    .deliver(&source, &buffer[..len])
-                    .await
-                    .is_err()
-                {
+                let sent = match (&context.reply, buffer.framed(source, len)) {
+                    (UdpReply::Socks(socket), Some(packet)) => {
+                        socket.send_to(packet, context.client_addr).await.map(|_| ())
+                    }
+                    _ => {
+                        let actual = Target::new(TargetAddr::Ip(source.ip()), source.port(), xray_routing::Network::Udp);
+                        context.deliver(client_visible_target.as_ref().unwrap_or(&actual), buffer.payload(len)).await
+                    }
+                };
+                if sent.is_err() {
                     break;
                 }
             }
         }
+        deadline = tokio::time::Instant::now() + SOCKS_UDP_FLOW_IDLE_TIMEOUT;
     }
     connection.finish();
 }
@@ -2715,6 +2785,60 @@ mod tests {
         VlessUdpFraming, SOCKS_UDP_FLOW_QUEUE, SOCKS_UDP_MAX_FLOWS_PER_ASSOCIATION,
     };
     use crate::{RuntimeLogConfig, RuntimeLogger};
+
+    #[test]
+    fn freedom_udp_reuses_only_an_applicable_socks_header() {
+        for peer in ["127.0.0.1:1111", "[::1]:2222"] {
+            let peer: std::net::SocketAddr = peer.parse().unwrap();
+            let mut other = peer;
+            other.set_port(3333);
+            let target = Target::new(TargetAddr::Ip(peer.ip()), peer.port(), Network::Udp);
+            let mut reply = super::FreedomReplyBuffer::new(true, peer, None);
+            assert_eq!(reply.payload_mut().len(), super::SOCKS_UDP_BUFFER_SIZE);
+            let original = reply.payload_mut().as_ptr();
+            for payload in [&[9u8; 4096][..], b"short", &[]] {
+                reply.payload_mut()[..payload.len()].copy_from_slice(payload);
+                assert_eq!(reply.payload_mut().as_ptr(), original);
+                assert_eq!(
+                    reply.framed(peer, payload.len()).unwrap(),
+                    super::encode_socks5_udp_datagram(&target, payload).unwrap()
+                );
+                assert!(reply.framed(other, payload.len()).is_none());
+                assert_eq!(reply.payload(payload.len()), payload);
+            }
+        }
+    }
+
+    #[test]
+    fn freedom_udp_respects_fixed_client_addresses_and_raw_listeners() {
+        let visible = Target::new(TargetAddr::Domain("dst.test".into()), 443, Network::Udp);
+        let peer = "127.0.0.1:1234".parse().unwrap();
+        let other = "127.0.0.2:5353".parse().unwrap();
+        let mut reply = super::FreedomReplyBuffer::new(true, peer, Some(&visible));
+        reply.payload_mut()[..3].copy_from_slice(b"abc");
+        assert_eq!(
+            reply.framed(other, 3).unwrap(),
+            super::encode_socks5_udp_datagram(&visible, b"abc").unwrap()
+        );
+        let mut listener = super::FreedomReplyBuffer::new(false, peer, Some(&visible));
+        listener.payload_mut()[..3].copy_from_slice(b"abc");
+        assert!(listener.framed(peer, 3).is_none());
+        assert_eq!(listener.payload(3), b"abc");
+    }
+
+    #[tokio::test]
+    async fn accepted_proxy_tcp_disables_nagle_before_the_handshake() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let (connected, accepted) = tokio::join!(client, listener.accept());
+        let _client = connected.unwrap();
+        let (proxy, _) = accepted.unwrap();
+        proxy.set_nodelay(false).unwrap();
+        super::prepare_proxy_tcp(&proxy);
+        assert!(proxy.nodelay().unwrap());
+    }
 
     #[derive(Default)]
     struct RecordingWriter {
