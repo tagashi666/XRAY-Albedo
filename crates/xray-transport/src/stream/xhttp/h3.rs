@@ -794,8 +794,8 @@ pub(super) fn mobile_connection_limit(budget: &Budget) -> usize {
     budget.limit(Category::H3) / (4 * MOBILE_INITIAL_CREDIT as usize)
 }
 
-// The first eight downloads and uploads can each earn their own share.
-// A fast reader can borrow more without occupying a sibling's allowance.
+// One GET and up to four concurrent POSTs can be live for each of
+// eight active flows. Idle connections may still own their credit.
 struct GrowthPool {
     downloads: Arc<Semaphore>,
     uploads: Arc<Semaphore>,
@@ -846,7 +846,10 @@ impl MobileCredit {
             &mut self.receive
         };
         let ceiling = mobile_window_limit(&self.budget);
-        let share = if send { ceiling / 8 } else { ceiling / 4 };
+        // The handshake credit is already booked separately. Reserving
+        // the entire upload pool for eight POSTs stranded the next wave
+        // at its 8 KiB handshake window until the earlier drivers retired.
+        let share = MOBILE_INITIAL_CREDIT + if send { ceiling / 32 } else { ceiling / 8 };
         let (pool, held, maximum) = if *current >= share {
             (&self.pool.surplus, &mut self.surplus, ceiling)
         } else if send {
@@ -2967,20 +2970,22 @@ mod mobile_tests {
                 reader.grant(false, 8 << 20);
             }
             assert_eq!(reader.receive, mobile_window_limit(&budget));
-            let mut siblings: Vec<_> = (0..8)
+            let mut siblings: Vec<_> = (0..32)
                 .map(|_| MobileCredit::new(budget.clone(), MOBILE_INITIAL_CREDIT).unwrap())
                 .collect();
             for (index, sibling) in siblings.iter_mut().enumerate() {
                 for _ in 0..10 {
-                    if index < 7 {
+                    if index < 15 {
                         sibling.grant(false, 8 << 20);
                     }
                     sibling.grant(true, 8 << 20);
                 }
-                if index < 7 {
-                    assert!(sibling.receive >= mobile_window_limit(&budget) / 4);
+                if index < 15 {
+                    assert!(
+                        sibling.receive >= MOBILE_INITIAL_CREDIT + mobile_window_limit(&budget) / 8
+                    );
                 }
-                assert!(sibling.send >= mobile_window_limit(&budget) / 8);
+                assert!(sibling.send >= MOBILE_INITIAL_CREDIT + mobile_window_limit(&budget) / 32);
             }
             drop((reader, siblings));
             assert_eq!(budget.snapshot().used, 0);
@@ -3013,7 +3018,7 @@ mod mobile_tests {
                 budget.set_pressure(false);
                 assert_eq!(
                     clients[0].grant(false, 1 << 20),
-                    mobile_window_limit(&budget) / 4
+                    MOBILE_INITIAL_CREDIT + mobile_window_limit(&budget) / 8
                 );
                 for client in &mut clients {
                     for _ in 0..10 {

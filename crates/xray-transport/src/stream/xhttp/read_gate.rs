@@ -1483,7 +1483,12 @@ impl StreamUnread {
                 // round trips. Split half the gate among eight active
                 // readers on first progress. All grants still compete
                 // for the same finite pool, including further growth.
-                (self.connection.gate.limit / 16).min(max).min(room / 2)
+                // The pool pays only the increment, not the initial
+                // protocol window. Leaving eight initial windows in the
+                // pool let the first two readers take another turn early.
+                (PROTOCOL_WINDOW + self.connection.gate.limit / 16)
+                    .min(max)
+                    .min(room / 2)
             } else if state.taken_since_growth >= effective {
                 estimate
             } else {
@@ -1801,11 +1806,12 @@ mod tests {
             let reader = conn.register(id);
             assert_eq!(reader.opening_grant(), 0);
             conn.received(id, 8192);
-            assert_eq!(reader.consumed(8192), (8192, limit / 16 - PROTOCOL_WINDOW));
-            conn.received(id, limit / 16);
+            assert_eq!(reader.consumed(8192), (8192, limit / 16));
+            conn.received(id, PROTOCOL_WINDOW + limit / 16);
             readers.push(reader);
         }
-        assert_eq!(gate.unread(), limit / 2);
+        assert_eq!(gate.unread(), 8 * PROTOCOL_WINDOW + limit / 2);
+        assert_eq!(gate.grant(1), 0);
         assert!(!gate.is_closed());
         drop(readers);
         assert_eq!(gate.unread(), 0);
