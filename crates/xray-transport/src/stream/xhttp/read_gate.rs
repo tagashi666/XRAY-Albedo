@@ -1248,9 +1248,7 @@ impl ConnectionStreams {
     }
 
     fn register_as(self: &Arc<Self>, id: u32, opens: bool) -> StreamUnread {
-        // A mobile stream starts at the negotiated window. Only a reader
-        // that actually consumes DATA can earn additional credit.
-        let awaiting = opens && self.windows.is_some() && self.gate.growth.is_none();
+        let awaiting = opens && self.windows.is_some();
         let now = Instant::now();
         let state = Arc::new(Mutex::new(StreamState {
             unread: 0,
@@ -1378,7 +1376,23 @@ impl StreamUnread {
         if state.was_reset || !std::mem::take(&mut state.awaiting) {
             return 0;
         }
-        let opening = self.connection.gate.opening_window(room);
+        let gate = &self.connection.gate;
+        if let Some(growth) = &gate.growth {
+            // Reserve a share at response HEADERS. Sending the first
+            // WINDOW_UPDATE here avoids waiting for an entire DATA round
+            // trip on an already busy connection. Status-only POSTs have
+            // no opening, and all later growth uses this same pool.
+            let awaiting = gate.awaiting.fetch_sub(1, Ordering::Relaxed).max(1);
+            let remaining = growth.available.load(Ordering::Relaxed);
+            let desired = (remaining / awaiting)
+                .min(max.min(OPEN_MOST).saturating_sub(state.window))
+                .min(room / 2);
+            let grant = gate.grant(desired);
+            state.window += grant;
+            gate.load.fetch_add(grant, Ordering::Relaxed);
+            return grant;
+        }
+        let opening = gate.opening_window(room);
         self.connection
             .gate
             .awaiting
@@ -1474,22 +1488,7 @@ impl StreamUnread {
             }
             // A first short response can precede a large, synchronous
             // write. Further BDP growth requires consuming a full window.
-            let first_xhttp = max > PROTOCOL_WINDOW
-                && state.window == PROTOCOL_WINDOW
-                && self.connection.gate.growth.is_some()
-                && state.taken_since_growth == bytes;
-            let target = if first_xhttp {
-                // On a long path, doubling from 64 KiB costs several
-                // round trips. Split half the gate among eight active
-                // readers on first progress. All grants still compete
-                // for the same finite pool, including further growth.
-                // The pool pays only the increment, not the initial
-                // protocol window. Leaving eight initial windows in the
-                // pool let the first two readers take another turn early.
-                (PROTOCOL_WINDOW + self.connection.gate.limit / 16)
-                    .min(max)
-                    .min(room / 2)
-            } else if state.taken_since_growth >= effective {
+            let target = if state.taken_since_growth >= effective {
                 estimate
             } else {
                 estimate.min(128 << 10)
@@ -1497,13 +1496,6 @@ impl StreamUnread {
             if target > state.window && state.taken_since_growth != 0 && !state.was_reset {
                 grant = self.connection.gate.grant(target - state.window);
                 state.window += grant;
-                if first_xhttp && grant != 0 {
-                    self.connection
-                        .gate
-                        .load
-                        .fetch_add(grant, Ordering::Relaxed);
-                    state.ran_dry = false;
-                }
                 state.restart_growth(now);
             } else if state.ran_dry
                 && state.taken_since_growth >= effective
@@ -1797,18 +1789,17 @@ mod tests {
     }
 
     #[test]
-    fn mobile_xhttp_first_progress_shares_credit_across_eight_readers() {
+    fn mobile_xhttp_response_headers_share_credit_across_eight_readers() {
         let limit = 4 << 20;
         let gate = ReadGate::mobile(limit, PROTOCOL_WINDOW, limit / 2);
         let conn = ConnectionStreams::with_stream_windows(gate.clone(), limit, 1 << 20);
-        let mut readers = Vec::new();
-        for id in (1..=15).step_by(2) {
-            let reader = conn.register(id);
+        let status = conn.register_status_only(17);
+        let readers: Vec<_> = (1..=15).step_by(2).map(|id| conn.register(id)).collect();
+        assert_eq!(status.opening_grant(), 0);
+        for reader in &readers {
+            assert_eq!(reader.opening_grant(), limit / 16);
             assert_eq!(reader.opening_grant(), 0);
-            conn.received(id, 8192);
-            assert_eq!(reader.consumed(8192), (8192, limit / 16));
-            conn.received(id, PROTOCOL_WINDOW + limit / 16);
-            readers.push(reader);
+            conn.received(reader.id, PROTOCOL_WINDOW + limit / 16);
         }
         assert_eq!(gate.unread(), 8 * PROTOCOL_WINDOW + limit / 2);
         assert_eq!(gate.grant(1), 0);
@@ -1822,15 +1813,15 @@ mod tests {
         let gate = ReadGate::mobile(4 << 20, PROTOCOL_WINDOW, PROTOCOL_WINDOW);
         let conn = ConnectionStreams::with_stream_windows(gate, 4 << 20, 1 << 20);
         let first = conn.register(1);
+        assert_eq!(first.opening_grant(), PROTOCOL_WINDOW);
         let second = conn.register(3);
-        assert_eq!(first.opening_grant(), 0);
         assert_eq!(second.opening_grant(), 0);
         let consume = |id, reader: &StreamUnread| {
             reader.ran_dry();
             conn.received(id, PROTOCOL_WINDOW);
             reader.consumed(PROTOCOL_WINDOW)
         };
-        assert_eq!(consume(1, &first), (PROTOCOL_WINDOW, PROTOCOL_WINDOW));
+        assert_eq!(consume(1, &first), (PROTOCOL_WINDOW, 0));
         assert_eq!(consume(3, &second), (PROTOCOL_WINDOW, 0));
         drop(first);
         assert_eq!(consume(3, &second), (PROTOCOL_WINDOW, PROTOCOL_WINDOW));
@@ -2038,7 +2029,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn mobile_readers_above_reopen_can_resume_until_the_gate_really_closes() {
-        let gate = ReadGate::mobile(1 << 20, PROTOCOL_WINDOW, 1 << 18);
+        let gate = ReadGate::mobile(1 << 20, PROTOCOL_WINDOW, 0);
         let conn = ConnectionStreams::with_stream_windows(gate.clone(), 1 << 20, 1 << 18);
         let readers: Vec<_> = (0..15)
             .map(|i| {

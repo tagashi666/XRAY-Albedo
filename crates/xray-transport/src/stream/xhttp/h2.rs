@@ -443,9 +443,11 @@ pub async fn connect_h2_with_options(
     // Keep headroom for frame completions on concurrently reading sockets.
     let gate = budget.shared(|| {
         let unread = limit - limit / 8;
-        // Even if all grown readers stop, keep at least half the gate
-        // available for the normal 65,535-byte stream openings.
-        ReadGate::mobile(unread, read_gate::PROTOCOL_WINDOW, unread / 2)
+        // Leave the same 1.75 MiB for ordinary 65,535-byte openings
+        // in both profiles. Even with all growth tied up, 24 paused
+        // downloads and the next control request can coexist.
+        let extra = unread.saturating_sub(28 * (1 << 16));
+        ReadGate::mobile(unread, read_gate::PROTOCOL_WINDOW, extra)
     });
     let connection_window = connection_window.min(limit as u32);
     let max_stream = window.max().min((limit / 2) as u32);
@@ -574,13 +576,6 @@ async fn connect_h2_with_policy(
     } else {
         window.initial()
     };
-    let threshold = if budget.is_some() && regulated {
-        // Use the real opening window on mobile. Returning a DATA frame
-        // at a time leaves space for the next burst while the update travels.
-        window.update_threshold().min(16 << 10)
-    } else {
-        window.update_threshold()
-    };
     let (io, last_read) = WatchedIo::new(
         io,
         read_idle.is_some(),
@@ -608,7 +603,7 @@ async fn connect_h2_with_policy(
         .initial_window_size(stream_window)
         .initial_connection_window_size(connection_window)
         .send_header_table_size_limit(params.max_encoder_header_table_size)
-        .stream_window_update_threshold(threshold)
+        .stream_window_update_threshold(window.update_threshold())
         .initial_max_send_streams(INITIAL_MAX_SEND_STREAMS);
     if !go_defaults {
         builder.header_table_size(params.max_decoder_header_table_size);
