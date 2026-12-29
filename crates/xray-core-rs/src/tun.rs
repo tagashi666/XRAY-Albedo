@@ -1319,6 +1319,10 @@ pub(crate) async fn serve_tun_endpoint(
     iface_config.random_seed = DEFAULT_RANDOM_SEED;
     let mut iface = Interface::new(iface_config, &mut device, Instant::now());
     iface.set_any_ip(true);
+    // Visit fewer idle sockets per active download, but rotate the first
+    // sender if a bounded device runs out of packet credit mid-scan.
+    iface.set_round_robin_egress(true);
+    iface.set_tcp_egress_burst(4);
     let mut sockets = SocketSet::new(Vec::new());
     let mut tcp_listeners = HashMap::new();
     let mut tcp_flows = HashMap::new();
@@ -3581,32 +3585,27 @@ fn drain_tcp_remote_data_to_sockets(
     flow_budget_state: &mut FlowBudgetState,
 ) {
     let mut drained_bytes = 0usize;
-    let mut polled_after_stall = false;
-
     for _ in 0..TCP_REMOTE_DRAIN_MAX_PASSES_PER_TICK {
         let written = write_remote_data_to_sockets(sockets, flows, flow_budget_state);
         drained_bytes = drained_bytes.saturating_add(written);
 
-        // A remote that closed before the client's handshake ACK (such as a
-        // blackhole) waits like pending data: this pass ran before the stack
-        // processed that ACK, so poll and retry instead of stalling an idle
-        // client until its next segment.
-        let has_pending_remote_data = flow_budget_state.pending_total_bytes() > 0
+        // A queued ACK can free a full transmit ring or let a remote that
+        // closed during the handshake send its FIN. Without input a stalled
+        // pass cannot free acknowledged bytes. The caller still drives
+        // egress (including timers and retries) after reading uploads.
+        let pending = flow_budget_state.pending_total_bytes() > 0
             || flow_budget_state.tcp_fin_waits_for_handshake;
-        if written == 0 && !has_pending_remote_data {
-            break;
-        }
-        if written == 0 && polled_after_stall {
+        if written == 0 && (!pending || device.inbound.is_empty()) {
             break;
         }
 
         device.stack_polls += 1;
         iface.poll(Instant::now(), device, sockets);
-
+        // Revisit blocked delivery grants after another flow freed its
+        // quota, even if the last queued byte has just been written.
         if drained_bytes >= TCP_REMOTE_DRAIN_MAX_BYTES_PER_TICK {
             break;
         }
-        polled_after_stall = written == 0;
     }
 }
 
@@ -3619,6 +3618,13 @@ fn write_remote_data_to_sockets(
     flow_budget_state.tcp_fin_waits_for_handshake = false;
 
     for (handle, flow) in flows {
+        if flow.pending_remote.is_empty()
+            && flow.pending_remote_delivery.is_none()
+            && !flow.remote_closed
+            && !flow.remote_aborted
+        {
+            continue;
+        }
         let socket = sockets.get_mut::<tcp::Socket>(*handle);
         if flow.ready_to_reset(socket) {
             socket.abort();
@@ -12286,6 +12292,16 @@ mod tests {
             flow.pending_remote_bytes = 1024;
         }
         flow_budget_state.record_pending_remote_enqueue(0, 1024);
+        // An unchanged full ring must not cost an extra stack poll.
+        drain_tcp_remote_data_to_sockets(
+            &mut iface,
+            &mut device,
+            &mut sockets,
+            &mut tcp_flows,
+            &mut flow_budget_state,
+        );
+        assert_eq!(device.stack_polls, 0);
+        assert_eq!(flow_budget_state.pending_total_bytes(), 1024);
         device.push_inbound(Bytes::from(build_ipv4_tcp_packet(
             client_ip,
             client_port,
@@ -12297,6 +12313,13 @@ mod tests {
             &[],
         )));
 
+        // Even when egress is blocked, ingress must retire the acknowledged
+        // prefix and make room for the rest of the response.
+        let mobile = Budget::low_memory();
+        device.budget = Some(mobile.clone());
+        let full = mobile
+            .try_reserve(Category::TunPacket, mobile.limit(Category::TunPacket))
+            .unwrap();
         drain_tcp_remote_data_to_sockets(
             &mut iface,
             &mut device,
@@ -12305,6 +12328,23 @@ mod tests {
             &mut flow_budget_state,
         );
 
+        assert_eq!(device.stack_polls, 2);
+        assert_eq!(sockets.get::<tcp::Socket>(handle).send_queue(), 1024);
+        assert!(device.blocked);
+        assert!(!device.has_pending_outbound());
+        // The retry needs no new input, and keeps the original bytes.
+        drop(full);
+        device.blocked = false;
+        let now = Instant::now();
+        while iface.poll_egress(now, &mut device, &mut sockets) != PollResult::None {}
+        assert!(!device.blocked);
+        let mut received = Vec::new();
+        while let Some(packet) = device.pop_outbound() {
+            let len = ipv4_tcp_payload_len(&packet).unwrap();
+            received.extend_from_slice(&packet[packet.len() - len..]);
+        }
+        assert_eq!(received, [0x7b; 1024], "new data after egress resumes");
+        assert_eq!(mobile.snapshot().used, 0);
         let flow = tcp_flows.get(&handle).unwrap();
         assert!(flow.pending_remote.is_empty());
         assert_eq!(flow.pending_remote_bytes, 0);
@@ -12380,8 +12420,7 @@ mod tests {
             tcp::State::SynReceived
         );
 
-        // As in process_tun_packet, the ACK is queued and first polled by the
-        // drain, after its initial write pass.
+        // As in process_tun_packet, the ACK is queued for the next stack drive.
         device.push_inbound(Bytes::from(build_ipv4_tcp_packet(
             client_ip,
             client_port,
@@ -12399,6 +12438,7 @@ mod tests {
             &mut tcp_flows,
             &mut flow_budget_state,
         );
+        assert_eq!(device.stack_polls, 1);
         assert_eq!(
             sockets.get::<tcp::Socket>(handle).state(),
             tcp::State::FinWait1
@@ -12560,6 +12600,39 @@ mod tests {
             );
             sent_reset && self.tcp_flows.is_empty()
         }
+    }
+
+    #[test]
+    fn queued_peer_reset_disposes_of_the_remote_queue_before_egress() {
+        let mut h = TcpCloseHarness::established();
+        let flow = h.tcp_flows.get_mut(&h.handle).unwrap();
+        flow.pending_remote
+            .push_back(Bytes::from_static(b"pending"));
+        flow.pending_remote_bytes = 7;
+        h.flow_budget_state.record_pending_remote_enqueue(0, 7);
+        h.device.push_inbound(Bytes::from(build_ipv4_tcp_packet(
+            TcpCloseHarness::CLIENT_IP,
+            TcpCloseHarness::CLIENT_PORT,
+            TcpCloseHarness::SERVER_IP,
+            TcpCloseHarness::SERVER_PORT,
+            h.client_seq,
+            h.server_seq + 1,
+            TCP_ACK | 0x04,
+            &[],
+        )));
+        drain_tcp_remote_data_to_sockets(
+            &mut h.iface,
+            &mut h.device,
+            &mut h.sockets,
+            &mut h.tcp_flows,
+            &mut h.flow_budget_state,
+        );
+        assert_eq!(h.state(), tcp::State::Closed);
+        assert_eq!(h.device.stack_polls, 1);
+        assert!(!h.device.has_pending_outbound());
+        cleanup_closed_tcp_flows(&mut h.sockets, &mut h.tcp_flows, &mut h.flow_budget_state);
+        assert!(h.tcp_flows.is_empty());
+        assert_eq!(h.flow_budget_state.pending_total_bytes(), 0);
     }
 
     #[test]
