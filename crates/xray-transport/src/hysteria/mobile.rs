@@ -33,6 +33,9 @@ pub(super) const BULK_THRESHOLD: usize = OPENING;
 // connection windows, even before the normal 64 KiB sample.
 pub(super) const FANOUT_THRESHOLD: usize = 4 * START;
 pub(super) const DOWNLOAD_SAMPLE: usize = 4 * MOBILE_OPENING;
+// One bounded step towards the next response window, after application
+// progress. A small exchange is not evidence of sustained download demand.
+pub(super) const SHORT_GRANT: usize = 8 * KIB;
 
 fn opening(budget: &Budget) -> usize {
     if budget.is_low_memory() {
@@ -55,6 +58,7 @@ struct Growth {
     download_limit: usize,
     upload_limit: usize,
     downloading: AtomicUsize,
+    active_credit: AtomicUsize,
     paid_upload: Mutex<usize>,
     epoch: Instant,
     congested_until_ms: AtomicU64,
@@ -76,6 +80,7 @@ impl Growth {
             download_limit,
             upload_limit,
             downloading: AtomicUsize::new(0),
+            active_credit: AtomicUsize::new(0),
             paid_upload: Mutex::new(0),
             epoch: Instant::now(),
             congested_until_ms: AtomicU64::new(0),
@@ -288,6 +293,10 @@ impl Windows {
     }
 
     fn allowance(&self, upload: bool) -> usize {
+        self.allowance_for(upload, false)
+    }
+
+    fn allowance_for(&self, upload: bool, joining: bool) -> usize {
         let free = self
             .budget
             .limit(Category::Hy2)
@@ -316,11 +325,17 @@ impl Windows {
         };
         let used = held.as_ref().map_or(0, OwnedSemaphorePermit::num_permits);
         let available = pool.available_permits();
-        let share = if !upload && self.readers != 0 {
-            let active = self.growth.downloading.load(Ordering::Relaxed);
-            // Count all paid grants, including windows that survive EOF.
-            // The category can bind before the pool on a large graph.
-            let usable = limit - available + free.min(available);
+        let share = if !upload && (self.readers != 0 || joining) {
+            // A node can have spent its initial share on quiet siblings
+            // without a single bulk reader. Include this prospective
+            // reader and its already-paid MAX_DATA in the same estimate.
+            // Publish neither until Quinn accepts the larger grant.
+            let active = self.growth.downloading.load(Ordering::Relaxed) + usize::from(joining);
+            // Never promise another node credit that an idle connection
+            // still owns. MAX_DATA survives EOF and cannot be reclaimed.
+            let active_paid =
+                self.growth.active_credit.load(Ordering::Relaxed) + if joining { used } else { 0 };
+            let usable = active_paid.saturating_add(free.min(available)).min(limit);
             usable / active.clamp(nodes.min(24), nodes)
         } else {
             limit / nodes
@@ -360,6 +375,10 @@ impl Windows {
         }
         if upload {
             *paid += delta;
+        } else if self.readers != 0 {
+            self.growth
+                .active_credit
+                .fetch_add(delta, Ordering::Relaxed);
         }
         match held {
             Some(existing) => existing.merge(grant),
@@ -444,10 +463,7 @@ impl Windows {
     // opening credit, and 1 -> N buys it again outside the bulk pool.
     // MAX_DATA includes 5/4 headroom; stream grants use the inverse ratio.
     fn admission_credit(&self, streams: usize) -> usize {
-        let bulk = self
-            .download_permit
-            .as_ref()
-            .map_or(0, OwnedSemaphorePermit::num_permits);
+        let bulk = self.paid_download();
         (streams * self.initial_stream()).max((self.receive - bulk) * 4 / 5)
     }
 
@@ -472,14 +488,44 @@ impl Windows {
         } else {
             0
         };
-        self.target(bytes)
+        // Once a reader has consumed several opening windows, a slow
+        // ramp leaves the peer flow-control blocked across multiple RTTs.
+        // Advance faster on a fan-out, still within the same paid share.
+        let target = if self.growth.download_limit == FANOUT_DOWNLOAD
+            && Arc::strong_count(&self.growth) > 2
+            && bytes >= DOWNLOAD_SAMPLE
+        {
+            bytes.saturating_mul(8).min(4 << 20)
+        } else {
+            self.target(bytes)
+        };
+        target
             .max(paid)
             .min(stream_cap.saturating_sub(initial))
             .min(usable.saturating_sub(other))
             // Opening windows already cover silent sockets. Only readers
             // actually using extra credit should divide the bulk share.
-            .min(usable / (self.readers + usize::from(held == 0)).max(1))
+            .min(usable / (self.readers + usize::from(held <= SHORT_GRANT)).max(1))
             .max(held)
+    }
+
+    fn download_cap(&self, held: usize, bytes: usize) -> Option<usize> {
+        if self.growth.download_limit == FANOUT_DOWNLOAD
+            && Arc::strong_count(&self.growth) > 2
+            && bytes < DOWNLOAD_SAMPLE
+        {
+            return (bytes >= BULK_THRESHOLD
+                && held < SHORT_GRANT
+                && !self.budget.under_pressure())
+            .then_some(SHORT_GRANT);
+        }
+        self.growing(bytes, false).then_some(usize::MAX)
+    }
+
+    fn download_offer(&self, streams: usize, held: usize, bytes: usize, cap: usize) -> usize {
+        let joining = self.readers == 0 && cap > SHORT_GRANT;
+        self.offer(streams, held, bytes, self.allowance_for(false, joining))
+            .min(cap)
     }
 
     pub(super) fn download(
@@ -490,10 +536,10 @@ impl Windows {
         held: &mut usize,
         bytes: usize,
     ) {
-        if !self.growing(bytes, false) {
+        let Some(cap) = self.download_cap(*held, bytes) else {
             return;
-        }
-        let mut offer = self.offer(streams, *held, bytes, self.allowance(false));
+        };
+        let mut offer = self.download_offer(streams, *held, bytes, cap);
         if offer <= *held {
             return;
         }
@@ -501,14 +547,14 @@ impl Windows {
         if !self.extend_receive(connection, (total * 5).div_ceil(4), true) {
             // Another category can exhaust the Core between snapshot and
             // reservation. Only reuse credit that is already paid for.
-            offer = self.offer(streams, *held, bytes, 0);
+            offer = self.offer(streams, *held, bytes, 0).min(cap);
         }
         if offer > *held
             && recv
                 .set_receive_window(VarInt::from_u32((self.initial_stream() + offer) as u32))
                 .is_ok()
         {
-            if *held == 0 {
+            if *held <= SHORT_GRANT && offer > SHORT_GRANT {
                 self.start_reader();
             }
             self.outstanding += offer - *held;
@@ -519,14 +565,32 @@ impl Windows {
     fn start_reader(&mut self) {
         if self.readers == 0 {
             self.growth.downloading.fetch_add(1, Ordering::Relaxed);
+            self.growth
+                .active_credit
+                .fetch_add(self.paid_download(), Ordering::Relaxed);
         }
         self.readers += 1;
     }
 
     pub(super) fn release(&mut self, held: usize) {
         self.outstanding -= held;
+        if held > SHORT_GRANT {
+            self.stop_reader();
+        }
+    }
+
+    fn paid_download(&self) -> usize {
+        self.download_permit
+            .as_ref()
+            .map_or(0, OwnedSemaphorePermit::num_permits)
+    }
+
+    fn stop_reader(&mut self) {
         self.readers -= 1;
         if self.readers == 0 {
+            self.growth
+                .active_credit
+                .fetch_sub(self.paid_download(), Ordering::Relaxed);
             self.growth.downloading.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -544,6 +608,9 @@ impl Drop for Windows {
         if self.readers != 0 {
             // A driver failure can retire a whole connection before its
             // application streams have been dropped.
+            self.growth
+                .active_credit
+                .fetch_sub(self.paid_download(), Ordering::Relaxed);
             self.growth.downloading.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -552,6 +619,114 @@ impl Drop for Windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_bulk_reader_can_join_after_short_replies_spend_the_nodes_opening_share() {
+        let budget = Budget::mobile();
+        budget.sync_scope(|| {
+            let mut nodes: Vec<_> = (0..150)
+                .map(|_| Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap())
+                .collect();
+            let node = &mut nodes[0];
+            let streams = 8;
+            let base = streams * node.initial_stream();
+            assert!(node.reserve_receive(base * 5 / 4, false));
+            let mut quiet = Vec::new();
+            for _ in 0..7 {
+                let cap = node.download_cap(0, BULK_THRESHOLD).unwrap();
+                let grant = node.download_offer(streams, 0, BULK_THRESHOLD, cap);
+                assert!((1..=SHORT_GRANT).contains(&grant));
+                node.outstanding += grant;
+                assert!(node.reserve_receive(((base + node.outstanding) * 5).div_ceil(4), true));
+                quiet.push(grant);
+            }
+            assert_eq!(node.allowance(false), 0);
+            assert_eq!(
+                node.download_offer(streams, 0, BULK_THRESHOLD, SHORT_GRANT),
+                0
+            );
+            let cap = node.download_cap(0, DOWNLOAD_SAMPLE).unwrap();
+            let grant = node.download_offer(streams, 0, DOWNLOAD_SAMPLE, cap);
+            assert!(grant > SHORT_GRANT);
+            assert_eq!(node.growth.downloading.load(Ordering::Relaxed), 0);
+            assert_eq!(node.growth.active_credit.load(Ordering::Relaxed), 0);
+            let total = base + node.outstanding + grant;
+            assert!(node.reserve_receive((total * 5).div_ceil(4), true));
+            node.start_reader();
+            node.outstanding += grant;
+            assert_eq!(node.growth.downloading.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                node.growth.active_credit.load(Ordering::Relaxed),
+                node.paid_download()
+            );
+            node.release(grant);
+            for held in quiet {
+                node.release(held);
+            }
+            assert_eq!(node.outstanding, 0);
+            assert_eq!(node.growth.downloading.load(Ordering::Relaxed), 0);
+            assert_eq!(node.growth.active_credit.load(Ordering::Relaxed), 0);
+        });
+        assert_eq!(budget.snapshot().used, 0);
+    }
+
+    #[test]
+    fn quiet_fanout_does_not_count_as_active_or_lend_its_irrevocable_window_twice() {
+        let budget = Budget::mobile();
+        budget.sync_scope(|| {
+            let mut nodes: Vec<_> = (0..150)
+                .map(|_| Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap())
+                .collect();
+            for node in &mut nodes {
+                assert_eq!(node.download_cap(0, BULK_THRESHOLD), Some(SHORT_GRANT));
+                let grant = node
+                    .offer(1, 0, BULK_THRESHOLD, node.allowance(false))
+                    .min(SHORT_GRANT);
+                assert_eq!(grant, SHORT_GRANT);
+                assert!(node.reserve_receive(START + grant * 5 / 4, true));
+                node.outstanding = grant;
+                assert_eq!(node.download_cap(grant, 20 * KIB), None);
+            }
+            assert_eq!(nodes[0].growth.downloading.load(Ordering::Relaxed), 0);
+            assert_eq!(nodes[0].growth.active_credit.load(Ordering::Relaxed), 0);
+            let available =
+                budget.limit(Category::Hy2) - budget.snapshot().used - nodes[0].spare(false, 0);
+            for node in &mut nodes[..24] {
+                node.start_reader();
+            }
+            for node in &mut nodes[..24] {
+                let share = node.allowance(false);
+                assert_eq!(share, available / 24);
+                assert!(node.reserve_receive(node.receive + share, true));
+            }
+            assert_eq!(budget.snapshot().denied, 0);
+            for node in &mut nodes {
+                node.release(SHORT_GRANT);
+            }
+            assert_eq!(nodes[0].growth.downloading.load(Ordering::Relaxed), 24);
+            nodes.drain(..24);
+            assert_eq!(nodes[0].growth.active_credit.load(Ordering::Relaxed), 0);
+            assert_eq!(nodes[0].growth.downloading.load(Ordering::Relaxed), 0);
+            budget.set_pressure(true);
+            assert_eq!(nodes[0].download_cap(0, BULK_THRESHOLD), None);
+            assert_eq!(nodes[0].download_cap(SHORT_GRANT, DOWNLOAD_SAMPLE), None);
+        });
+        assert_eq!(budget.snapshot().used, 0);
+    }
+
+    #[test]
+    fn sustained_reader_steps_past_the_short_grant_within_its_paid_share() {
+        let budget = Budget::mobile();
+        budget.sync_scope(|| {
+            let node = Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap();
+            let _peer = Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap();
+            let offer = node.offer(1, 0, DOWNLOAD_SAMPLE, node.allowance(false));
+            assert_eq!(offer, 8 * DOWNLOAD_SAMPLE);
+            let small = node.offer(1, 0, DOWNLOAD_SAMPLE, 48 * KIB);
+            assert!(small <= 48 * KIB);
+            assert_eq!(node.offer(1, 0, DOWNLOAD_SAMPLE, 0), 0);
+        });
+    }
 
     #[test]
     fn udp_send_queue_is_paid_once_and_survives_session_churn() {
@@ -676,9 +851,9 @@ mod tests {
                 }
                 assert!(budget.snapshot().used <= budget.limit(Category::Hy2) - ADMISSION_SPARE);
                 nodes[0].start_reader();
-                nodes[0].release(0);
+                nodes[0].stop_reader();
                 assert_eq!(nodes[0].growth.downloading.load(Ordering::Relaxed), 24);
-                nodes[0].release(0);
+                nodes[0].stop_reader();
                 nodes.truncate(1);
                 assert_eq!(nodes[0].growth.downloading.load(Ordering::Relaxed), 0);
                 assert!(nodes[0].allowance(true) > 0);

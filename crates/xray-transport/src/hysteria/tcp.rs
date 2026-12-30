@@ -178,12 +178,14 @@ impl HysteriaTcpStream {
         } else {
             &mut self.downloaded
         };
-        let before =
-            if !upload && self.receive_grant == 0 && *traffic < super::mobile::DOWNLOAD_SAMPLE {
-                download_sample(*traffic, bytes, &mut self.first_download)
-            } else {
-                *traffic
-            };
+        let before = if !upload
+            && self.receive_grant <= super::mobile::SHORT_GRANT
+            && *traffic < super::mobile::DOWNLOAD_SAMPLE
+        {
+            download_sample(*traffic, bytes, &mut self.first_download)
+        } else {
+            *traffic
+        };
         *traffic = before.saturating_add(bytes);
         if upload
             && before < super::mobile::FANOUT_THRESHOLD
