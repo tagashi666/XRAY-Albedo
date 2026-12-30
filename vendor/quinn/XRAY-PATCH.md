@@ -47,6 +47,25 @@ unidirectional and peer-initiated streams and leaves the connection default unch
 Single-slot endpoints prepare only one metadata entry and one input
 descriptor on each poll. The GRO buffer and wire limits are unchanged.
 
+The endpoint now hands off a run of up to eight consecutive protocol events
+for one connection in a single channel message. A mobile client usually
+offers one receive slot, so a run can span successive ready socket reads
+within the same driver turn. It never waits for more packets. A handle
+change, a stateless response, a new connection, the work limit, Pending
+or a socket error flushes the run. Rebind and Close retain their own channel
+messages. The connection driver counts the original events and yields for
+transmit and timers at 128, completing a final run of at most seven more.
+Empty reads and ignored connection resets also count toward the receive
+work limit.
+
+A single event needs no batch allocation. Under sustained traffic one empty
+event vector per endpoint can be reused without waiting on the other driver.
+Packet buffers are never pooled or shared across independent socket reads.
+The final GRO segment, including a plain datagram, moves intact into the
+protocol decoder. This avoids splitting off a redundant empty handle.
+The receive tests check single events, run boundaries and order, buffer
+reuse under contention, and GRO with a shorter final segment.
+
 `AsyncUdpSocket::max_receive_batch` lets a socket ask its endpoint for fewer
 receive slots than quinn-udp's `BATCH_SIZE`, 32 on Linux and Android. The
 endpoint sizes its receive buffer for that many datagrams, clamped to
@@ -89,3 +108,7 @@ the code. The workspace never enabled it: it builds its own
 
 No source file of this crate changes for the two sections above. Apply
 XRAY-PATCH.diff with zero fuzz.
+
+The connection driver owns the receiving end of its event channel.
+Terminating or cancelling the driver releases undelivered event batches
+even if an application still holds a connection or stream handle.

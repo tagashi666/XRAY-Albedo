@@ -55,14 +55,13 @@ impl Connecting {
             handle,
             conn,
             endpoint_events,
-            conn_events,
             on_handshake_data_send,
             on_connected_send,
             socket,
             runtime.clone(),
         );
 
-        let driver = ConnectionDriver::new(conn.clone());
+        let driver = ConnectionDriver::new(conn.clone(), conn_events);
         runtime.spawn(Box::pin(
             async {
                 if let Err(e) = driver.await {
@@ -238,18 +237,21 @@ impl Future for ZeroRttAccepted {
 #[must_use = "connection drivers must be spawned for their connections to function"]
 #[derive(Debug)]
 struct ConnectionDriver {
+    // Drop queued datagrams with the driver, even when the application
+    // retains a stream or a connection handle after closure.
+    events: mpsc::UnboundedReceiver<ConnectionEvent>,
     conn: ConnectionRef,
     span: Span,
 }
 
 impl ConnectionDriver {
-    fn new(conn: ConnectionRef) -> Self {
+    fn new(conn: ConnectionRef, events: mpsc::UnboundedReceiver<ConnectionEvent>) -> Self {
         let span = {
             let conn = &mut conn.state.lock("poll");
             debug_span!("drive", id = conn.handle.0)
         };
 
-        Self { conn, span }
+        Self { events, conn, span }
     }
 }
 
@@ -257,19 +259,24 @@ impl Future for ConnectionDriver {
     type Output = Result<(), io::Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
-        let conn = &mut *self.conn.state.lock("poll");
-        let _guard = self.span.enter();
+        let this = self.get_mut();
+        let conn = &mut *this.conn.state.lock("poll");
+        let _guard = this.span.enter();
 
-        if let Err(e) = conn.process_conn_events(&self.conn.shared, cx) {
-            conn.terminate(e, &self.conn.shared);
-            return Poll::Ready(Ok(()));
-        }
-        let mut keep_going = conn.drive_transmit(cx)?;
+        let mut keep_going = match conn.process_conn_events(&mut this.events, &this.conn.shared, cx)
+        {
+            Ok(more) => more,
+            Err(e) => {
+                conn.terminate(e, &this.conn.shared);
+                return Poll::Ready(Ok(()));
+            }
+        };
+        keep_going |= conn.drive_transmit(cx)?;
         // If a timer expires, there might be more to transmit. When we transmit something, we
         // might need to reset a timer. Hence, we must loop until neither happens.
         keep_going |= conn.drive_timer(cx);
         conn.forward_endpoint_events();
-        conn.forward_app_events(&self.conn.shared);
+        conn.forward_app_events(&this.conn.shared);
 
         if !conn.inner.is_drained() {
             if keep_going {
@@ -924,7 +931,6 @@ impl ConnectionRef {
         handle: ConnectionHandle,
         conn: proto::Connection,
         endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
-        conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
         on_handshake_data: oneshot::Sender<()>,
         on_connected: oneshot::Sender<bool>,
         socket: Arc<dyn AsyncUdpSocket>,
@@ -940,7 +946,6 @@ impl ConnectionRef {
                 connected: false,
                 timer: None,
                 timer_deadline: None,
-                conn_events,
                 endpoint_events,
                 blocked_writers: FxHashMap::default(),
                 blocked_readers: FxHashMap::default(),
@@ -1022,7 +1027,6 @@ pub(crate) struct State {
     connected: bool,
     timer: Option<Pin<Box<dyn AsyncTimer>>>,
     timer_deadline: Option<Instant>,
-    conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
     endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
     pub(crate) blocked_writers: FxHashMap<StreamId, Waker>,
     pub(crate) blocked_readers: FxHashMap<StreamId, Waker>,
@@ -1116,21 +1120,27 @@ impl State {
     /// If this returns `Err`, the endpoint is dead, so the driver should exit immediately.
     fn process_conn_events(
         &mut self,
+        events: &mut mpsc::UnboundedReceiver<ConnectionEvent>,
         shared: &Shared,
         cx: &mut Context,
-    ) -> Result<(), ConnectionError> {
-        loop {
-            match self.conn_events.poll_recv(cx) {
+    ) -> Result<bool, ConnectionError> {
+        // Count actual events, not channel messages. Finish the last run
+        // in order, then yield for transmit, timers and application wakes.
+        let mut processed = 0;
+        while processed < 128 {
+            match events.poll_recv(cx) {
                 Poll::Ready(Some(ConnectionEvent::Rebind(socket))) => {
                     self.socket = socket;
                     self.io_poller = self.socket.clone().create_io_poller();
                     self.inner.local_address_changed();
+                    processed += 1;
                 }
-                Poll::Ready(Some(ConnectionEvent::Proto(event))) => {
-                    self.inner.handle_event(event);
+                Poll::Ready(Some(ConnectionEvent::Proto(events))) => {
+                    processed += events.deliver(|event| self.inner.handle_event(event));
                 }
                 Poll::Ready(Some(ConnectionEvent::Close { reason, error_code })) => {
                     self.close(error_code, reason, shared);
+                    processed += 1;
                 }
                 Poll::Ready(None) => {
                     return Err(ConnectionError::TransportError(proto::TransportError {
@@ -1140,10 +1150,11 @@ impl State {
                     }));
                 }
                 Poll::Pending => {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
+        Ok(true)
     }
 
     fn forward_app_events(&mut self, shared: &Shared) {

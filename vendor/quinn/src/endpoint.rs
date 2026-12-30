@@ -575,7 +575,7 @@ impl State {
                 .senders
                 .get_mut(&ch)
                 .unwrap()
-                .send(ConnectionEvent::Proto(event));
+                .send(ConnectionEvent::Proto(ProtoEvents::One(event)));
         }
 
         true
@@ -781,6 +781,8 @@ struct RecvState {
     /// Number of datagrams `recv_buf` holds, at most `BATCH_SIZE`
     recv_batch: usize,
     recv_limiter: WorkLimiter,
+    // Created lazily when two packets for one connection arrive together.
+    spare_events: Option<Arc<Mutex<Vec<proto::ConnectionEvent>>>>,
 }
 
 impl RecvState {
@@ -807,6 +809,7 @@ impl RecvState {
             recv_buf: recv_buf.into(),
             recv_batch,
             recv_limiter: WorkLimiter::new(RECV_TIME_BOUND),
+            spare_events: None,
         }
     }
 
@@ -836,6 +839,13 @@ impl RecvState {
         now: Instant,
     ) -> Result<PollProgress, io::Error> {
         let mut received_connection_packet = false;
+        // A capped mobile socket can still produce several consecutive
+        // reads in one driver turn. Never hold events across a poll boundary.
+        let senders = &self.connections.senders;
+        let mut run = EventRun::new(&mut self.spare_events, |handle, events| {
+            // A dropped connection can still be waiting for cleanup.
+            let _ = senders[&handle].send(ConnectionEvent::Proto(events));
+        });
         let batch = self.recv_batch;
         let mut metas = [RecvMeta::default(); N];
         let mut iovs: [IoSliceMut; N] = {
@@ -851,11 +861,11 @@ impl RecvState {
         loop {
             match socket.poll_recv(cx, &mut iovs[..batch], &mut metas[..batch]) {
                 Poll::Ready(Ok(msgs)) => {
-                    self.recv_limiter.record_work(msgs);
+                    self.recv_limiter.record_work(msgs.max(1));
                     for (meta, buf) in metas.iter().zip(iovs.iter()).take(msgs) {
                         let mut data: BytesMut = buf[0..meta.len].into();
                         while !data.is_empty() {
-                            let buf = data.split_to(meta.stride.min(data.len()));
+                            let buf = take_segment(&mut data, meta.stride);
                             let mut response_buffer = Vec::new();
                             match endpoint.handle(
                                 now,
@@ -866,6 +876,7 @@ impl RecvState {
                                 &mut response_buffer,
                             ) {
                                 Some(DatagramEvent::NewConnection(incoming)) => {
+                                    run.flush();
                                     if self.connections.close.is_none() {
                                         self.incoming.push_back(incoming);
                                     } else {
@@ -875,16 +886,11 @@ impl RecvState {
                                     }
                                 }
                                 Some(DatagramEvent::ConnectionEvent(handle, event)) => {
-                                    // Ignoring errors from dropped connections that haven't yet been cleaned up
                                     received_connection_packet = true;
-                                    let _ = self
-                                        .connections
-                                        .senders
-                                        .get_mut(&handle)
-                                        .unwrap()
-                                        .send(ConnectionEvent::Proto(event));
+                                    run.push(handle, event);
                                 }
                                 Some(DatagramEvent::Response(transmit)) => {
+                                    run.flush();
                                     respond(transmit, &response_buffer, socket);
                                 }
                                 None => {}
@@ -901,7 +907,9 @@ impl RecvState {
                 // Ignore ECONNRESET as it's undefined in QUIC and may be injected by an
                 // attacker
                 Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::ConnectionReset => {
-                    continue;
+                    // Even a stream of ignored errors must yield to the
+                    // work limiter and hand off any pending datagrams.
+                    self.recv_limiter.record_work(1);
                 }
                 Poll::Ready(Err(e)) => {
                     return Err(e);
@@ -934,4 +942,209 @@ struct PollProgress {
     received_connection_packet: bool,
     /// Whether datagram handling was interrupted early by the work limiter for fairness
     keep_going: bool,
+}
+
+// Keep the last (usually only) datagram intact. Splitting at its full length
+// would promote BytesMut to shared storage just to drop the empty handle.
+fn take_segment(data: &mut BytesMut, stride: usize) -> BytesMut {
+    if stride == 0 || data.len() <= stride {
+        mem::take(data)
+    } else {
+        data.split_to(stride)
+    }
+}
+
+const EVENTS_PER_RUN: usize = 8;
+
+/// One channel message. A lone packet needs no allocation for batching.
+#[derive(Debug)]
+pub(crate) enum ProtoEvents<T> {
+    One(T),
+    Many {
+        events: Vec<T>,
+        spare: Arc<Mutex<Vec<T>>>,
+    },
+}
+
+impl<T> ProtoEvents<T> {
+    pub(crate) fn deliver(self, mut consume: impl FnMut(T)) -> usize {
+        match self {
+            Self::One(event) => {
+                consume(event);
+                1
+            }
+            Self::Many { mut events, spare } => {
+                let count = events.len();
+                for event in events.drain(..) {
+                    consume(event);
+                }
+                // Reuse at most one empty allocation per endpoint. Neither
+                // driver waits for the other to return or take a spare.
+                if let Ok(mut slot) = spare.try_lock() {
+                    if events.capacity() > slot.capacity() {
+                        *slot = events;
+                    }
+                }
+                count
+            }
+        }
+    }
+}
+
+/// One contiguous run within one socket poll. Flushing on Drop also covers
+/// the error path, the receive work limit and migration to another socket.
+struct EventRun<'a, T, F: FnMut(ConnectionHandle, ProtoEvents<T>)> {
+    pending: Option<(ConnectionHandle, ProtoEvents<T>)>,
+    spare: &'a mut Option<Arc<Mutex<Vec<T>>>>,
+    send: F,
+}
+
+impl<'a, T, F: FnMut(ConnectionHandle, ProtoEvents<T>)> EventRun<'a, T, F> {
+    fn new(spare: &'a mut Option<Arc<Mutex<Vec<T>>>>, send: F) -> Self {
+        Self {
+            pending: None,
+            spare,
+            send,
+        }
+    }
+
+    fn push(&mut self, handle: ConnectionHandle, event: T) {
+        if self.pending.as_ref().is_some_and(|(id, _)| *id != handle) {
+            self.flush();
+        }
+        if let Some((_, ProtoEvents::Many { events, .. })) = &mut self.pending {
+            events.push(event);
+            if events.len() == EVENTS_PER_RUN {
+                self.flush();
+            }
+            return;
+        }
+        if let Some((_, ProtoEvents::One(first))) = self.pending.take() {
+            let spare = self.spare.get_or_insert_default().clone();
+            let mut events = spare
+                .try_lock()
+                .map(|mut slot| mem::take(&mut *slot))
+                .unwrap_or_default();
+            events.push(first);
+            events.push(event);
+            self.pending = Some((handle, ProtoEvents::Many { events, spare }));
+        } else {
+            self.pending = Some((handle, ProtoEvents::One(event)));
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some((handle, events)) = self.pending.take() {
+            (self.send)(handle, events);
+        }
+    }
+}
+
+impl<T, F: FnMut(ConnectionHandle, ProtoEvents<T>)> Drop for EventRun<'_, T, F> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+#[cfg(test)]
+mod receive_tests {
+    use super::*;
+
+    #[test]
+    fn a_single_event_is_forwarded_on_return_without_a_batch_allocation() {
+        let mut spare = None;
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let handle = ConnectionHandle(2);
+        {
+            let mut run = EventRun::new(&mut spare, |id, events| {
+                sender.send((id, events)).unwrap();
+            });
+            run.push(handle, 42);
+        }
+        drop(sender);
+        assert!(spare.is_none());
+        let (id, events) = receiver.try_recv().unwrap();
+        assert_eq!(id, handle);
+        assert!(matches!(events, ProtoEvents::One(42)));
+        assert!(receiver.is_closed());
+        assert!(receiver.is_empty());
+    }
+
+    #[test]
+    fn a_handle_change_control_boundary_or_poll_exit_preserves_wire_order() {
+        let mut spare = None;
+        let mut delivered = Vec::new();
+        let mut sizes = Vec::new();
+        let a = ConnectionHandle(1);
+        let b = ConnectionHandle(2);
+        {
+            let mut run = EventRun::new(&mut spare, |id, events| {
+                sizes.push(events.deliver(|value| delivered.push((id, value))));
+            });
+            for value in 0..3 {
+                run.push(a, value);
+            }
+            run.push(b, 3);
+            run.push(b, 4);
+            run.flush();
+            for value in 5..24 {
+                run.push(b, value);
+            }
+            run.push(a, 24);
+        }
+        assert_eq!(sizes, [3, 2, 8, 8, 3, 1]);
+        let expected: Vec<_> = (0..25)
+            .map(|value| (if (3..24).contains(&value) { b } else { a }, value))
+            .collect();
+        assert_eq!(delivered, expected);
+    }
+
+    #[test]
+    fn recycled_storage_never_keeps_packets_or_waits_for_another_driver() {
+        let mut spare = None;
+        let packet = Arc::new(0);
+        let mut total = 0;
+        let mut push = || {
+            let mut run = EventRun::new(&mut spare, |_, events| {
+                total += events.deliver(drop);
+            });
+            for _ in 0..EVENTS_PER_RUN {
+                run.push(ConnectionHandle(1), Arc::clone(&packet));
+            }
+            drop(run);
+            spare.as_ref().unwrap().clone()
+        };
+        let pool = push();
+        assert_eq!(Arc::strong_count(&packet), 1);
+        let original = pool.lock().unwrap().as_ptr();
+        push();
+        let locked = pool.lock().unwrap();
+        assert_eq!(locked.as_ptr(), original);
+        assert!(locked.is_empty());
+        assert!(locked.capacity() >= EVENTS_PER_RUN);
+        // Contention must fall back to a temporary buffer on both sides.
+        push();
+        assert_eq!(Arc::strong_count(&packet), 1);
+        assert_eq!(total, EVENTS_PER_RUN * 3);
+    }
+
+    #[test]
+    fn segment_extraction_handles_plain_gro_and_short_final_packets() {
+        for stride in [0, 3, 8, 12] {
+            let mut data = BytesMut::from(&b"abcdefgh"[..]);
+            let mut packets = Vec::new();
+            while !data.is_empty() {
+                packets.push(take_segment(&mut data, stride));
+            }
+            if stride == 3 {
+                assert_eq!(packets.len(), 3);
+                assert_eq!(&packets[0][..], b"abc");
+                assert_eq!(&packets[1][..], b"def");
+                assert_eq!(&packets[2][..], b"gh");
+            } else {
+                assert_eq!(packets.len(), 1);
+                assert_eq!(&packets[0][..], b"abcdefgh");
+            }
+        }
+    }
 }
