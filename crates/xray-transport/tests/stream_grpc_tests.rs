@@ -6117,6 +6117,15 @@ mod stream_grpc_flow_control_tests {
         assert!(budget.snapshot().used > 0);
     }
 
+    // send_data only enqueues DATA on the peer. The control response
+    // can overtake a paused stream's final frame. Observe the client-side
+    // charge before opening the control call, within the same deadline.
+    async fn wait_for_paused_data(budget: &xray_transport::mobile_budget::Budget, minimum: usize) {
+        while budget.snapshot().used < minimum {
+            tokio::task::yield_now().await;
+        }
+    }
+
     #[tokio::test]
     async fn mobile_sixteen_paused_calls_leave_room_for_a_control_request() {
         use xray_transport::mobile_budget::Budget;
@@ -6134,6 +6143,7 @@ mod stream_grpc_flow_control_tests {
                 for _ in 0..16 {
                     paused.push(open_flow(&dialer, &transport, addr).await);
                 }
+                wait_for_paused_data(&budget, 16 * initial).await;
                 let mut control = open_flow(&dialer, &transport, addr).await;
                 let mut buf = vec![0; VICTIM_PAYLOAD.len()];
                 control.read_exact(&mut buf).await.unwrap();
@@ -6164,6 +6174,7 @@ mod stream_grpc_flow_control_tests {
                 for _ in 0..4 {
                     stalled.push(open_flow(&dialer, &transport, addr).await);
                 }
+                wait_for_paused_data(&budget, 4 * window).await;
                 let mut victim = open_flow(&dialer, &transport, addr).await;
                 let mut buf = vec![0; VICTIM_PAYLOAD.len()];
                 victim.read_exact(&mut buf).await.unwrap();

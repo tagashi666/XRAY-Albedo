@@ -991,7 +991,10 @@ static RECEIVE_BUDGET: Mutex<()> = Mutex::const_new(());
 
 /// A download that keeps its reader busy grows the stream window past its
 /// initial 2 MiB, as quic-go auto-tunes it; fixed maxima keep it at 2 MiB.
-#[tokio::test]
+// Give the server, the delay relay and the receiving driver separate
+// workers. Serializing all three can throttle a debug build below the
+// growth threshold even with a continuously draining application.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn a_fast_download_grows_the_stream_receive_window() {
     let _budget = RECEIVE_BUDGET.lock().await;
     let tuned = credit_after_a_fast_download(H3QuicConfig::default()).await;
