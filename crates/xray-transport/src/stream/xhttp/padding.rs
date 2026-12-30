@@ -13,7 +13,7 @@ use super::config::{NormalizedRange, XhttpPaddingMethod};
 
 const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const BASE62_REJECTION_LIMIT: u8 = 248;
-const TOKENISH_TOLERANCE_BYTES: usize = 2;
+const TOKENISH_TOLERANCE_BYTES: u64 = 2;
 const TOKENISH_MAX_ADJUSTMENTS: usize = 150;
 
 #[derive(Debug, Error)]
@@ -75,10 +75,10 @@ pub fn generate_padding<R: RngCore + ?Sized>(
 
 fn repeat_x(length: u32) -> Result<String, PaddingError> {
     let length = length as usize;
-    let mut padding = String::new();
+    let mut padding = Vec::new();
     padding.try_reserve_exact(length)?;
-    padding.extend(std::iter::repeat_n('X', length));
-    Ok(padding)
+    padding.resize(length, b'X');
+    Ok(String::from_utf8(padding).expect("ASCII padding"))
 }
 
 /// Returns `None` only when the random source fails, which signals the
@@ -112,35 +112,39 @@ fn generate_tokenish<R: RngCore + ?Sized>(
         }
     }
 
-    // Every byte came from BASE62, hence this conversion cannot fail.
-    let mut padding = String::from_utf8(bytes).expect("base62 is valid UTF-8");
-    let target = target_huffman_bytes as usize;
+    // Each adjustment adds or removes one ASCII symbol. Keep the unrounded
+    // bit count instead of rescanning all previous bytes up to 150 times.
+    let mut bits = huffman_bits(&bytes);
+    let target = u64::from(target_huffman_bytes);
     let mut adjust = b'X';
     for _ in 0..TOKENISH_MAX_ADJUSTMENTS {
-        let current = hpack_huffman_encoded_len(padding.as_bytes());
+        let current = bits.div_ceil(8);
         if current.abs_diff(target) <= TOKENISH_TOLERANCE_BYTES {
-            return Ok(Some(padding));
+            break;
         }
 
         if current < target {
-            padding.push(adjust as char);
+            bytes.push(adjust);
+            bits += u64::from(HPACK_HUFFMAN_CODE_LENGTHS[usize::from(adjust)]);
             adjust = if adjust == b'X' { b'Z' } else { b'X' };
-        } else if padding.len() > 1 {
-            padding.pop();
+        } else if bytes.len() > 1 {
+            let removed = bytes.pop().expect("nonempty token");
+            bits -= u64::from(HPACK_HUFFMAN_CODE_LENGTHS[usize::from(removed)]);
         } else {
-            return Ok(Some(padding));
+            break;
         }
     }
 
-    Ok(Some(padding))
+    Ok(Some(
+        String::from_utf8(bytes).expect("base62 is valid UTF-8"),
+    ))
 }
 
-fn hpack_huffman_encoded_len(input: &[u8]) -> usize {
-    let bits: usize = input
+fn huffman_bits(input: &[u8]) -> u64 {
+    input
         .iter()
-        .map(|byte| usize::from(HPACK_HUFFMAN_CODE_LENGTHS[usize::from(*byte)]))
-        .sum();
-    bits.div_ceil(8)
+        .map(|byte| u64::from(HPACK_HUFFMAN_CODE_LENGTHS[usize::from(*byte)]))
+        .sum()
 }
 
 // RFC 7541 Appendix B. Keeping the byte-length table local avoids pulling a
@@ -186,7 +190,7 @@ mod tests {
             generate_padding(XhttpPaddingMethod::RepeatX, 5, &mut rng).unwrap(),
             "XXXXX"
         );
-        assert_eq!(hpack_huffman_encoded_len("XZXZX".as_bytes()), "XZXZX".len());
+        assert_eq!(huffman_bits(b"XZXZX").div_ceil(8), 5);
     }
 
     #[test]
@@ -194,7 +198,46 @@ mod tests {
         let mut rng = StepRng::new(0x0123_4567_89ab_cdef, 0x1020_3040_5060_7080);
         let padding = generate_padding(XhttpPaddingMethod::Tokenish, 800, &mut rng).unwrap();
         assert!(padding.bytes().all(|byte| BASE62.contains(&byte)));
-        assert!(hpack_huffman_encoded_len(padding.as_bytes()).abs_diff(800) <= 2);
+        assert!(huffman_bits(padding.as_bytes()).div_ceil(8).abs_diff(800) <= 2);
+    }
+
+    #[test]
+    fn tokenish_incremental_adjustment_matches_full_rescan_and_rng_position() {
+        for target in [1_u32, 7, 64, 800, 4096, 65535] {
+            let mut rng = StepRng::new(0x0123_4567_89ab_cdef, 0x1020_3040_5060_7080);
+            let mut reference = rng.clone();
+            let got = generate_padding(XhttpPaddingMethod::Tokenish, target, &mut rng).unwrap();
+            let initial = (target as usize * 5).div_ceil(4);
+            let mut expected = Vec::new();
+            while expected.len() < initial {
+                let mut entropy = [0; 256];
+                reference.try_fill_bytes(&mut entropy).unwrap();
+                expected.extend(
+                    entropy
+                        .into_iter()
+                        .filter(|&b| b < BASE62_REJECTION_LIMIT)
+                        .map(|b| BASE62[usize::from(b) % BASE62.len()]),
+                );
+            }
+            expected.truncate(initial);
+            let mut insert = b'X';
+            for _ in 0..TOKENISH_MAX_ADJUSTMENTS {
+                let current = huffman_bits(&expected).div_ceil(8);
+                if current.abs_diff(u64::from(target)) <= TOKENISH_TOLERANCE_BYTES {
+                    break;
+                }
+                if current < u64::from(target) {
+                    expected.push(insert);
+                    insert = if insert == b'X' { b'Z' } else { b'X' };
+                } else if expected.len() > 1 {
+                    expected.pop();
+                } else {
+                    break;
+                }
+            }
+            assert_eq!(got.as_bytes(), expected);
+            assert_eq!(rng.next_u64(), reference.next_u64());
+        }
     }
 
     #[test]

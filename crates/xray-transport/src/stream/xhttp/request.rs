@@ -5,8 +5,11 @@
 //! session/sequence metadata, then the streaming content type. HTTP engines
 //! consume the result without reinterpreting its target or headers.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::RngCore;
 use thiserror::Error;
 
@@ -69,23 +72,20 @@ pub fn compose_stream_request<R: RngCore + ?Sized>(
     };
     let mut parts = request_parts(config);
 
-    let padding_base_url = absolute_url(endpoint, &parts);
-    apply_padding(config, &padding_base_url, &mut parts, rng)?;
+    apply_padding(config, endpoint, &mut parts, rng)?;
     apply_metadata(&config.session, session_id, &mut parts);
 
     if body == XhttpStreamBody::Streaming && !config.no_grpc_header {
         set_generated_header(&mut parts.headers, "Content-Type", "application/grpc");
     }
 
-    Ok(XhttpRequest {
+    Ok(parts.finish(
         method,
-        target: parts.target(),
-        headers: parts.headers,
-        body: match body {
+        match body {
             XhttpStreamBody::None => XhttpRequestBody::None,
             XhttpStreamBody::Streaming => XhttpRequestBody::Streaming,
         },
-    })
+    ))
 }
 
 pub fn compose_packet_request<R: RngCore + ?Sized>(
@@ -103,17 +103,11 @@ pub fn compose_packet_request<R: RngCore + ?Sized>(
 
     // Xray snapshots URL.String before padding and before either metadata
     // value. In particular, a Referer never exposes the session identifier.
-    let padding_base_url = absolute_url(endpoint, &parts);
-    apply_padding(config, &padding_base_url, &mut parts, rng)?;
+    apply_padding(config, endpoint, &mut parts, rng)?;
     apply_metadata(&config.session, session_id, &mut parts);
     apply_metadata(&config.sequence, sequence, &mut parts);
 
-    Ok(XhttpRequest {
-        method,
-        target: parts.target(),
-        headers: parts.headers,
-        body,
-    })
+    Ok(parts.finish(method, body))
 }
 
 fn validated_uplink_method(config: &XhttpConfig) -> Result<&str, XhttpRequestError> {
@@ -132,53 +126,44 @@ fn validate_query(config: &XhttpConfig) -> Result<(), XhttpRequestError> {
     }
 }
 
-struct RequestParts {
+struct RequestParts<'a> {
+    // Escaping is byte-local. Reuse this prefix when adding metadata
+    // rather than escaping the unmodified path for both URL and target.
     path: String,
-    raw_query: String,
-    fragment: String,
+    raw_query: Cow<'a, str>,
     headers: HeaderMap,
 }
 
-impl RequestParts {
-    fn target(&self) -> String {
-        let mut target = escape_decoded_path(&self.path);
+impl RequestParts<'_> {
+    fn finish(self, method: String, body: XhttpRequestBody) -> XhttpRequest {
+        let mut target = self.path;
         if !self.raw_query.is_empty() {
             target.push('?');
             target.push_str(&self.raw_query);
         }
-        target
+        XhttpRequest {
+            method,
+            target,
+            headers: self.headers,
+            body,
+        }
     }
 }
 
-fn request_parts(config: &XhttpConfig) -> RequestParts {
+fn request_parts(config: &XhttpConfig) -> RequestParts<'_> {
     let mut headers = config.headers.clone();
     apply_masquerade(&mut headers, "fetch");
     RequestParts {
-        path: config.path.clone(),
-        raw_query: config.raw_query.clone(),
-        fragment: config.fragment.clone(),
+        path: escape_decoded_path(&config.path),
+        raw_query: Cow::Borrowed(&config.raw_query),
         headers,
     }
 }
 
-fn absolute_url(endpoint: &XhttpEndpoint, parts: &RequestParts) -> String {
-    let mut url = format!(
-        "{}://{}{}",
-        endpoint.scheme.as_str(),
-        endpoint.authority,
-        parts.target()
-    );
-    if !parts.fragment.is_empty() {
-        url.push('#');
-        url.push_str(&parts.fragment);
-    }
-    url
-}
-
 fn apply_padding<R: RngCore + ?Sized>(
     config: &XhttpConfig,
-    padding_base_url: &str,
-    parts: &mut RequestParts,
+    endpoint: &XhttpEndpoint,
+    parts: &mut RequestParts<'_>,
     rng: &mut R,
 ) -> Result<(), XhttpRequestError> {
     let length = draw_range(config.padding.range, rng)?;
@@ -207,23 +192,36 @@ fn apply_padding<R: RngCore + ?Sized>(
             set_generated_header(&mut parts.headers, header, &padding);
         }
         XhttpPaddingPlacement::Query if !padding.is_empty() && !key.is_empty() => {
-            parts.raw_query = set_query_value(&parts.raw_query, key.as_bytes(), padding.as_bytes());
+            parts.raw_query = Cow::Owned(set_query_value(
+                &parts.raw_query,
+                key.as_bytes(),
+                padding.as_bytes(),
+            ));
         }
         XhttpPaddingPlacement::QueryInHeader => {
             // Go deliberately assigns RawQuery directly here instead of using
             // url.Values, so the configured key remains byte-for-byte.
-            let (before_fragment, fragment) = padding_base_url
-                .split_once('#')
-                .map_or((padding_base_url, None), |(url, fragment)| {
-                    (url, Some(fragment))
-                });
-            let base = before_fragment
-                .split_once('?')
-                .map_or(before_fragment, |(without_query, _)| without_query);
-            let mut padded_url = format!("{base}?{key}={padding}");
-            if let Some(fragment) = fragment {
+            // Replace the raw query directly. The escaped path cannot
+            // contain '?' or '#', and the fragment is never part of it.
+            let scheme = endpoint.scheme.as_str();
+            let mut padded_url = String::with_capacity(
+                scheme.len()
+                    + endpoint.authority.len()
+                    + parts.path.len()
+                    + key.len()
+                    + padding.len()
+                    + config.fragment.len()
+                    + 6,
+            );
+            write!(
+                padded_url,
+                "{scheme}://{}{}?{key}={padding}",
+                endpoint.authority, parts.path
+            )
+            .expect("format into String");
+            if !config.fragment.is_empty() {
                 padded_url.push('#');
-                padded_url.push_str(fragment);
+                padded_url.push_str(&config.fragment);
             }
             set_generated_header(&mut parts.headers, header, &padded_url);
         }
@@ -232,7 +230,7 @@ fn apply_padding<R: RngCore + ?Sized>(
     Ok(())
 }
 
-fn apply_metadata(config: &XhttpMetadataConfig, value: &str, parts: &mut RequestParts) {
+fn apply_metadata(config: &XhttpMetadataConfig, value: &str, parts: &mut RequestParts<'_>) {
     if value.is_empty() {
         return;
     }
@@ -242,15 +240,25 @@ fn apply_metadata(config: &XhttpMetadataConfig, value: &str, parts: &mut Request
             if !parts.path.ends_with('/') {
                 parts.path.push('/');
             }
-            parts.path.push_str(value);
+            if value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+            {
+                parts.path.push_str(value);
+            } else {
+                parts.path.push_str(&escape_decoded_path(value));
+            }
         }
         XhttpMetadataPlacement::Cookie => add_cookie(&mut parts.headers, &config.key, value),
         XhttpMetadataPlacement::Header => {
             set_generated_header(&mut parts.headers, &config.key, value);
         }
         XhttpMetadataPlacement::Query => {
-            parts.raw_query =
-                set_query_value(&parts.raw_query, config.key.as_bytes(), value.as_bytes());
+            parts.raw_query = Cow::Owned(set_query_value(
+                &parts.raw_query,
+                config.key.as_bytes(),
+                value.as_bytes(),
+            ));
         }
     }
 }
@@ -266,7 +274,19 @@ fn place_packet_payload<R: RngCore + ?Sized>(
             Ok(XhttpRequestBody::Bytes(payload))
         }
         XhttpUplinkDataPlacement::Header | XhttpUplinkDataPlacement::Cookie => {
-            let encoded = base64url_no_padding(&payload);
+            let encoded = URL_SAFE_NO_PAD.encode(&payload);
+            drop(payload);
+            // Each Base64URL chunk is already cookie-safe. Build the map
+            // value once rather than copying all earlier chunks for every
+            // appended cookie. The first existing Cookie remains the prefix.
+            let mut cookies = (config.uplink_data.placement == XhttpUplinkDataPlacement::Cookie
+                && !encoded.is_empty())
+            .then(|| {
+                (
+                    config.uplink_data.key.replace(['\r', '\n'], "-"),
+                    headers.get("Cookie").unwrap_or_default().to_owned(),
+                )
+            });
             let mut offset = 0;
             let mut index = 0_u64;
             while offset < encoded.len() {
@@ -282,17 +302,22 @@ fn place_packet_payload<R: RngCore + ?Sized>(
                         &format!("{}-{index}", config.uplink_data.key),
                         chunk,
                     ),
-                    XhttpUplinkDataPlacement::Cookie => add_cookie(
-                        headers,
-                        &format!("{}_{index}", config.uplink_data.key),
-                        chunk,
-                    ),
+                    XhttpUplinkDataPlacement::Cookie => {
+                        let (key, cookie) = cookies.as_mut().expect("nonempty encoded cookie");
+                        if !cookie.is_empty() {
+                            cookie.push_str("; ");
+                        }
+                        write!(cookie, "{key}_{index}={chunk}").expect("format into String");
+                    }
                     XhttpUplinkDataPlacement::Auto | XhttpUplinkDataPlacement::Body => {
                         unreachable!("body placements returned above")
                     }
                 }
                 offset = end;
                 index += 1;
+            }
+            if let Some((_, cookie)) = cookies {
+                headers.set("Cookie", &cookie);
             }
             Ok(XhttpRequestBody::None)
         }
@@ -362,9 +387,9 @@ fn set_query_value(raw_query: &str, key: &[u8], value: &[u8]) -> String {
             if !encoded.is_empty() {
                 encoded.push('&');
             }
-            encoded.push_str(&encode_query_component(&key));
+            append_query_component(&mut encoded, &key);
             encoded.push('=');
-            encoded.push_str(&encode_query_component(&value));
+            append_query_component(&mut encoded, &value);
         }
     }
     encoded
@@ -398,9 +423,8 @@ fn hex(byte: u8) -> Option<u8> {
     }
 }
 
-fn encode_query_component(value: &[u8]) -> String {
+fn append_query_component(encoded: &mut String, value: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut encoded = String::new();
     for &byte in value {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
             encoded.push(byte as char);
@@ -412,26 +436,6 @@ fn encode_query_component(value: &[u8]) -> String {
             encoded.push(HEX[usize::from(byte & 0x0f)] as char);
         }
     }
-    encoded
-}
-
-fn base64url_no_padding(input: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut encoded = String::with_capacity(input.len().saturating_add(2) / 3 * 4);
-    for chunk in input.chunks(3) {
-        let a = chunk[0];
-        let b = chunk.get(1).copied().unwrap_or(0);
-        let c = chunk.get(2).copied().unwrap_or(0);
-        encoded.push(ALPHABET[usize::from(a >> 2)] as char);
-        encoded.push(ALPHABET[usize::from(((a & 0x03) << 4) | (b >> 4))] as char);
-        if chunk.len() > 1 {
-            encoded.push(ALPHABET[usize::from(((b & 0x0f) << 2) | (c >> 6))] as char);
-        }
-        if chunk.len() > 2 {
-            encoded.push(ALPHABET[usize::from(c & 0x3f)] as char);
-        }
-    }
-    encoded
 }
 
 #[cfg(test)]
@@ -680,6 +684,32 @@ mod tests {
                 "session={session_placement:?} seq={seq_placement:?}"
             );
         }
+    }
+
+    #[test]
+    fn encoded_cookie_keeps_first_existing_value_and_unpadded_base64url() {
+        let mut config = config_with_padding(5);
+        config.uplink_data.placement = XhttpUplinkDataPlacement::Cookie;
+        config.uplink_data.key = "x-data".to_owned();
+        config.uplink_data.chunk_size = NormalizedRange::exact(3);
+        let mut headers = HeaderMap::new();
+        headers.add("Cookie", "existing=first");
+        headers.add("Cookie", "existing=second");
+        let mut rng = StepRng::new(0, 0);
+        place_packet_payload(&config, Vec::new(), &mut headers, &mut rng).unwrap();
+        assert_eq!(headers.iter().count(), 2);
+        place_packet_payload(
+            &config,
+            vec![0xfb, 0xff, 0xff, 0xab],
+            &mut headers,
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(headers.iter().count(), 1);
+        assert_eq!(
+            headers.get("Cookie"),
+            Some("existing=first; x-data_0=-__; x-data_1=_qw")
+        );
     }
 
     #[test]

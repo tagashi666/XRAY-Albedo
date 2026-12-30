@@ -29,6 +29,9 @@ pub const DEFAULT_MAX_RESPONSE_HEAD_BYTES: usize = 10 << 20;
 
 const IO_BUFFER_BYTES: usize = 8 * 1024;
 const MAX_UPLOAD_CHUNK_BYTES: usize = 16 * 1024;
+// Enough space for the largest lowercase hex size and its CRLF.
+const CHUNK_PREFIX: usize =
+    (usize::BITS - MAX_UPLOAD_CHUNK_BYTES.leading_zeros()).div_ceil(4) as usize + 2;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
 const MAX_TRAILER_BYTES: usize = 64 * 1024;
 
@@ -394,17 +397,28 @@ async fn run_chunk_worker<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    let mut buffer = vec![0u8; MAX_UPLOAD_CHUNK_BYTES];
+    // Read straight into the final frame. Its prefix grows backwards
+    // from the payload, so a short chunk never has to move.
+    let mut buffer = vec![0u8; CHUNK_PREFIX + MAX_UPLOAD_CHUNK_BYTES + 2];
+    buffer[CHUNK_PREFIX - 2..CHUNK_PREFIX].copy_from_slice(b"\r\n");
     loop {
-        let read = input.read(&mut buffer).await?;
+        let read = input
+            .read(&mut buffer[CHUNK_PREFIX..CHUNK_PREFIX + MAX_UPLOAD_CHUNK_BYTES])
+            .await?;
         if read == 0 {
             break;
         }
 
-        let prefix = format!("{read:x}\r\n");
-        writer.write_all(prefix.as_bytes()).await?;
-        writer.write_all(&buffer[..read]).await?;
-        writer.write_all(b"\r\n").await?;
+        let mut start = CHUNK_PREFIX - 2;
+        let mut size = read;
+        while size != 0 {
+            start -= 1;
+            buffer[start] = b"0123456789abcdef"[size & 15];
+            size >>= 4;
+        }
+        let end = CHUNK_PREFIX + read;
+        buffer[end..end + 2].copy_from_slice(b"\r\n");
+        writer.write_all(&buffer[start..end + 2]).await?;
         // Go's Transport wraps request chunks in FlushAfterChunkWriter so a
         // slowly produced upload is visible to the server immediately.
         writer.flush().await?;
@@ -493,8 +507,10 @@ where
     pub(crate) async fn open_with_status(mut self) -> Result<(u16, H1ResponseBody<R>), H1Error> {
         let mut received = Vec::with_capacity(1024);
         let mut consumed_head_bytes = 0usize;
+        let mut scan = 0;
         loop {
-            if let Some(position) = find_header_end(&received) {
+            if let Some(offset) = find_header_end(&received[scan..]) {
+                let position = scan + offset;
                 let head_bytes = position + 4;
                 if consumed_head_bytes
                     .checked_add(head_bytes)
@@ -509,6 +525,7 @@ where
                 if (100..=199).contains(&parsed.status) && parsed.status != 101 {
                     consumed_head_bytes += head_bytes;
                     received.drain(..head_bytes);
+                    scan = 0;
                     continue;
                 }
                 let body = received.split_off(head_bytes);
@@ -540,6 +557,9 @@ where
                     "connection closed before response headers completed".to_owned(),
                 ));
             }
+            // Only a terminator starting in the last three bytes can
+            // straddle this read. Avoid rescanning an entire split head.
+            scan = received.len().saturating_sub(3);
             received.extend_from_slice(&chunk[..read]);
         }
     }
@@ -766,6 +786,25 @@ where
         }
     }
 
+    /// Constrain a direct socket read to this payload. Anything beyond
+    /// its last byte belongs to the framing or to the next HTTP exchange.
+    fn poll_payload(
+        &mut self,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+        remaining: u64,
+    ) -> Poll<io::Result<usize>> {
+        let wanted = output
+            .remaining()
+            .min(usize_from_u64(remaining))
+            .min(IO_BUFFER_BYTES);
+        let mut target = ReadBuf::new(output.initialize_unfilled_to(wanted));
+        std::task::ready!(Pin::new(&mut self.reader).poll_read(cx, &mut target))?;
+        let read = target.filled().len();
+        output.advance(read);
+        Poll::Ready(Ok(read))
+    }
+
     fn poll_content_length(
         &mut self,
         cx: &mut Context<'_>,
@@ -776,48 +815,25 @@ where
             return Poll::Ready(Ok(()));
         }
 
-        let copied = self.copy_buffered(output, usize_from_u64(remaining));
-        if copied > 0 {
-            let remaining = remaining - copied as u64;
-            self.state = if remaining == 0 {
-                BodyState::Done {
-                    reusable: self.reusable_when_framed,
-                }
-            } else {
-                BodyState::ContentLength(remaining)
-            };
-            return Poll::Ready(Ok(()));
-        }
-
-        let wanted = output
-            .remaining()
-            .min(usize_from_u64(remaining))
-            .min(IO_BUFFER_BYTES);
-        let mut scratch = [0u8; IO_BUFFER_BYTES];
-        let mut read_buffer = ReadBuf::new(&mut scratch[..wanted]);
-        match Pin::new(&mut self.reader).poll_read(cx, &mut read_buffer) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Ready(Ok(())) => {
-                let read = read_buffer.filled().len();
-                if read == 0 {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "HTTP/1.1 response body ended before Content-Length",
-                    )));
-                }
-                output.put_slice(read_buffer.filled());
-                let remaining = remaining - read as u64;
-                self.state = if remaining == 0 {
-                    BodyState::Done {
-                        reusable: self.reusable_when_framed,
-                    }
-                } else {
-                    BodyState::ContentLength(remaining)
-                };
-                Poll::Ready(Ok(()))
+        let mut copied = self.copy_buffered(output, usize_from_u64(remaining));
+        if copied == 0 {
+            copied = std::task::ready!(self.poll_payload(cx, output, remaining))?;
+            if copied == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "HTTP/1.1 response body ended before Content-Length",
+                )));
             }
         }
+        let remaining = remaining - copied as u64;
+        self.state = if remaining == 0 {
+            BodyState::Done {
+                reusable: self.reusable_when_framed,
+            }
+        } else {
+            BodyState::ContentLength(remaining)
+        };
+        Poll::Ready(Ok(()))
     }
 
     fn poll_close_delimited(
@@ -860,6 +876,8 @@ where
                         Poll::Ready(Ok(line)) => line,
                     };
                     let size = parse_chunk_size(&line)?;
+                    self.line_buffer = line;
+                    self.line_buffer.clear();
                     chunk_state = if size == 0 {
                         ChunkState::Trailers {
                             total: 0,
@@ -875,7 +893,22 @@ where
                         return Poll::Ready(Ok(()));
                     }
 
-                    let copied = self.copy_buffered(output, usize_from_u64(remaining));
+                    let mut copied = self.copy_buffered(output, usize_from_u64(remaining));
+                    // A small tail can share a read with the terminator
+                    // and the next chunk. Deliver full blocks in place.
+                    if copied == 0
+                        && remaining >= IO_BUFFER_BYTES as u64
+                        && output.remaining() >= IO_BUFFER_BYTES
+                    {
+                        self.state = BodyState::Chunked(chunk_state);
+                        copied = std::task::ready!(self.poll_payload(cx, output, remaining))?;
+                        if copied == 0 {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "HTTP/1.1 chunk ended before its declared size",
+                            )));
+                        }
+                    }
                     if copied > 0 {
                         let remaining = remaining - copied as u64;
                         self.state = if remaining == 0 {

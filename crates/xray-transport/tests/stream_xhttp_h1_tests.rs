@@ -186,6 +186,91 @@ async fn cancelled_flush_resumes_partially_written_chunk_without_duplication() {
 }
 
 #[tokio::test]
+async fn upload_keeps_exact_hex_sizes_and_crlf_across_reused_chunks() {
+    let (client, mut server) = tokio::io::duplex(128 * 1024);
+    let headers = HeaderMap::new();
+    let request = H1Request {
+        method: "POST",
+        target: "/chunked",
+        host: "example.com",
+        headers: &headers,
+    };
+    let (mut upload, _response) = start_chunked_request(client, &request).await.unwrap();
+    read_request_head(&mut server).await.unwrap();
+    let mut expected = Vec::new();
+    for size in [16384, 1, 15, 16, 255, 256, 4095, 4096, 13] {
+        let payload = vec![size as u8; size];
+        upload.write_all(&payload).await.unwrap();
+        upload.flush().await.unwrap();
+        expected.extend_from_slice(format!("{size:x}\r\n").as_bytes());
+        expected.extend_from_slice(&payload);
+        expected.extend_from_slice(b"\r\n");
+    }
+    upload.shutdown().await.unwrap();
+    expected.extend_from_slice(b"0\r\n\r\n");
+    let mut actual = vec![0; expected.len()];
+    server.read_exact(&mut actual).await.unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn large_direct_reads_respect_existing_output_and_next_response_bytes() {
+    let data: Vec<u8> = (0..3 * 8192 + 71).map(|i| (i % 251) as u8).collect();
+    for chunked in [false, true] {
+        let head = if chunked {
+            format!("Transfer-Encoding: chunked\r\n\r\n{:x}\r\n", data.len())
+        } else {
+            format!("Content-Length: {}\r\n\r\n", data.len())
+        };
+        let mut wire = format!("HTTP/1.1 200 OK\r\n{head}").into_bytes();
+        wire.extend_from_slice(&data);
+        if chunked {
+            wire.extend_from_slice(b"\r\n0\r\nTrailer-A: 1\r\n\r\n");
+        }
+        wire.extend_from_slice(b"NEXT");
+        let mut response = PendingResponse::new(ScriptedReader::all_at_once(&wire))
+            .open()
+            .await
+            .unwrap();
+        let mut received = Vec::new();
+        let mut storage = vec![0; 16384];
+        loop {
+            let mut output = ReadBuf::new(&mut storage);
+            output.put_slice(b"prefix");
+            poll_fn(|cx| Pin::new(&mut response).poll_read(cx, &mut output))
+                .await
+                .unwrap();
+            assert_eq!(&output.filled()[..6], b"prefix");
+            if output.filled().len() == 6 {
+                break;
+            }
+            received.extend_from_slice(&output.filled()[6..]);
+        }
+        assert_eq!(received, data);
+        let (mut reader, mut tail) = response.into_reusable().unwrap();
+        reader.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"NEXT");
+    }
+}
+
+#[tokio::test]
+async fn fragmented_large_head_preserves_split_terminators_across_interim_responses() {
+    let wire = format!(
+        "HTTP/1.1 103 Early\r\nX-Long: {}\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        "a".repeat(32768)
+    );
+    let mut body = PendingResponse::new(ScriptedReader::one_byte_at_a_time(wire.as_bytes()))
+        .with_response_head_limit(wire.len() - 2)
+        .unwrap()
+        .open()
+        .await
+        .unwrap();
+    let mut received = Vec::new();
+    body.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, b"ok");
+}
+
+#[tokio::test]
 async fn content_length_body_preserves_overread_for_reuse() {
     let reader =
         ScriptedReader::all_at_once(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloNEXT");
