@@ -195,6 +195,10 @@ pub(crate) const STALLED_STREAMS: StalledStreams = StalledStreams::Reset;
 const FRAME_HEADER_LEN: usize = 9;
 const DATA_FRAME: u8 = 0x0;
 const PADDED: u8 = 0x8;
+// Match h2's DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD. Small frames can
+// exhaust connection-level metadata long before the unread byte limit.
+pub(crate) const SMALL_DATA: usize = 256;
+const COMPACT_AFTER_FRAMES: usize = 64;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -806,6 +810,12 @@ struct StreamState {
     last_progress: Instant,
     /// Ends the stream when its reader stalled; `None` once used.
     reset: Option<ResetStream>,
+    // A mobile XHTTP reader starts in its caller. Move a standing queue
+    // into compact blocks only when it would pin the HTTP parser's pages.
+    compact: Option<Box<dyn FnOnce() + Send>>,
+    // Number of small DATA entries not yet extracted from h2. Independent
+    // of byte credit, which still belongs to the reader until delivery.
+    small_frames: Option<usize>,
     /// The gate reset the stream: DATA still arriving counts nothing.
     was_reset: bool,
     /// The least `unread` since the connection's last evaluation.
@@ -856,6 +866,26 @@ struct StreamState {
 }
 
 impl StreamState {
+    fn compact_backlog(&mut self, stalled: bool) {
+        if self.was_reset || self.compact.is_none() {
+            return;
+        }
+        // A short burst normally drains on the next reader poll. Bound
+        // large bursts immediately, and compact smaller standing queues
+        // during the normal evaluation pass, without another timer.
+        if self
+            .small_frames
+            .is_some_and(|count| count >= COMPACT_AFTER_FRAMES)
+            || self.unread >= STREAM_HIGH * 2
+            || (stalled && self.unread >= STREAM_FLOOR)
+        {
+            if let Some(start) = self.compact.take() {
+                self.small_frames = None;
+                start();
+            }
+        }
+    }
+
     fn return_growth(&mut self, gate: &ReadGate) {
         if let Some(readers) = self.readers.take() {
             readers.fetch_sub(1, Ordering::Relaxed);
@@ -1247,6 +1277,8 @@ impl ConnectionStreams {
         for stream in &streams {
             let mut stream = lock(stream);
             let idle = now.saturating_duration_since(stream.last_progress);
+            let standing = stream.measured && stream.least >= STREAM_FLOOR;
+            stream.compact_backlog(standing && idle >= EVAL_EVERY);
             if stream.unread > 0 && idle >= STALL_AFTER {
                 stalled += stream.unread;
             }
@@ -1324,6 +1356,8 @@ impl ConnectionStreams {
             unread: 0,
             last_progress: now,
             reset: None,
+            compact: None,
+            small_frames: (self.regulates() && self.gate.growth.is_some()).then_some(0),
             was_reset: false,
             least: 0,
             taken: 0,
@@ -1359,9 +1393,14 @@ impl ConnectionStreams {
         }
     }
 
+    #[cfg(test)]
+    fn received(&self, id: u32, bytes: usize) -> usize {
+        self.received_batch(id, bytes, 0)
+    }
+
     /// DATA arrived for stream `id`: `bytes` count until its reader takes
     /// them. Nothing counts for a stream without a reader.
-    fn received(&self, id: u32, bytes: usize) -> usize {
+    fn received_batch(&self, id: u32, bytes: usize, small_frames: usize) -> usize {
         let record = || {
             let streams = lock(&self.streams);
             let stream = streams.get(&id)?;
@@ -1369,8 +1408,16 @@ impl ConnectionStreams {
             if state.was_reset {
                 return Some(false);
             }
-            state.unread += bytes;
-            self.add(bytes);
+            if bytes > 0 {
+                state.unread += bytes;
+                self.add(bytes);
+            }
+            if small_frames != 0 {
+                if let Some(pending) = &mut state.small_frames {
+                    *pending = pending.saturating_add(small_frames);
+                }
+            }
+            state.compact_backlog(false);
             Some(true)
         };
         // A miss might race a registration. Retry only after it finishes,
@@ -1415,6 +1462,30 @@ impl std::fmt::Debug for StreamUnread {
 }
 
 impl StreamUnread {
+    /// h2 has released the frame descriptors. A partial application read
+    /// leaves the rest of the payload charged normally.
+    pub(crate) fn extracted_small_frames(&self, count: usize) {
+        let mut state = lock(&self.state);
+        if let Some(pending) = &mut state.small_frames {
+            *pending = pending.saturating_sub(count);
+        }
+    }
+
+    /// Only regulated XHTTP connections can detect a standing queue.
+    /// The callback may schedule a task, but cannot take the body or h2
+    /// locks from inside the socket reader.
+    pub(crate) fn compact_when_behind(&self, start: Box<dyn FnOnce() + Send>) {
+        if self.connection.gate.growth.is_none() || !self.connection.regulates() {
+            start();
+            return;
+        }
+        let mut state = lock(&self.state);
+        if !state.was_reset {
+            state.compact = Some(start);
+            state.compact_backlog(false);
+        }
+    }
+
     /// Count a bulk gRPC reader until reset or Drop. The stream may still
     /// be owned by the application long after the gate resets its body.
     pub(crate) fn track_reader(&self, readers: &Arc<AtomicUsize>) -> bool {
@@ -1599,7 +1670,24 @@ impl StreamUnread {
                     let bulk = (pool.extra - pool.speculative())
                         .max(pool.initial)
                         .min(pool.extra);
-                    let share = bulk / readers.load(Ordering::Relaxed).max(1);
+                    let active = readers.load(Ordering::Relaxed).max(1);
+                    let share = bulk / active;
+                    // At 900 Mbit/s and a 40 ms RTT a single transfer
+                    // needs about 4.3 MiB in flight. Earn the last step
+                    // only after draining a full shared window. A queued
+                    // reader, an opening, or another bulk flow keeps the
+                    // ordinary ceiling. No credit bypasses gate.grant().
+                    const SHARED: usize = 3 << 20;
+                    let ceiling = if active == 1
+                        && effective >= SHARED
+                        && state.ran_dry
+                        && state.unread == 0
+                        && state.withheld == 0
+                    {
+                        max
+                    } else {
+                        max.min(SHARED)
+                    };
                     // Let the rest of the batch register before the first
                     // reader can spend a full MiB on its own.
                     let ramp = if effective < 128 << 10 {
@@ -1607,7 +1695,7 @@ impl StreamUnread {
                     } else {
                         OPEN_MOST.max(effective * 2)
                     };
-                    max.min(pool.initial + share).min(ramp)
+                    ceiling.min(pool.initial + share).min(ramp)
                 } else {
                     0
                 }
@@ -1751,9 +1839,20 @@ pub(crate) struct FrameCounter {
     pad_next: bool,
     /// Padding at the end of the current frame, which counts nothing.
     pad_left: usize,
+    /// Yield between dense batches so the newly scheduled compactor can
+    /// return frame metadata before another network read.
+    small_since_yield: usize,
 }
 
 impl FrameCounter {
+    pub(crate) fn yield_for_compaction(&mut self) -> bool {
+        if self.small_since_yield < COMPACT_AFTER_FRAMES {
+            return false;
+        }
+        self.small_since_yield = 0;
+        true
+    }
+
     /// Payload bytes of the frame being read that have not arrived yet. A
     /// connection always reads its current frame to its end: h2 hands a
     /// reader no part of a DATA frame before all of it.
@@ -1799,12 +1898,20 @@ impl FrameCounter {
         let mut charged = 0;
         let mut last_id = 0;
         let mut pending = 0;
+        let mut small_frames = 0;
+        let track_frames = connection.regulates() && connection.gate.growth.is_some();
         while !bytes.is_empty() {
             if self.payload_left > 0 {
                 if self.pad_next {
                     self.pad_next = false;
                     self.pad_left = usize::from(bytes[0]);
                     self.payload_left -= 1;
+                    if track_frames && self.payload_left.saturating_sub(self.pad_left) < SMALL_DATA
+                    {
+                        last_id = self.data_of.expect("padded DATA");
+                        small_frames += 1;
+                        self.small_since_yield += 1;
+                    }
                     bytes = &bytes[1..];
                     continue;
                 }
@@ -1814,10 +1921,6 @@ impl FrameCounter {
                     // This slice cannot be handed to h2 until the entire
                     // read is counted. Consecutive DATA frames for the
                     // same call need only one lookup and one pair of locks.
-                    if id != last_id && pending != 0 {
-                        charged += connection.received(last_id, pending);
-                        pending = 0;
-                    }
                     last_id = id;
                     pending += data;
                 }
@@ -1839,14 +1942,26 @@ impl FrameCounter {
             self.payload_left = length;
             self.pad_left = 0;
             let data = h[3] == DATA_FRAME && length > 0;
-            if h[3] == DATA_FRAME {
-                on_data(length);
-            }
             self.data_of = data.then_some(id);
             self.pad_next = data && h[4] & PADDED != 0;
+            if h[3] == DATA_FRAME {
+                on_data(length);
+                if id != last_id && (pending != 0 || small_frames != 0) {
+                    charged += connection.received_batch(last_id, pending, small_frames);
+                    pending = 0;
+                    small_frames = 0;
+                }
+                last_id = id;
+                // A zero length frame has no subsequent payload callback.
+                // Padded frames are classified after the pad length byte.
+                if track_frames && !self.pad_next && length < SMALL_DATA {
+                    small_frames += 1;
+                    self.small_since_yield += 1;
+                }
+            }
         }
-        if pending != 0 {
-            charged += connection.received(last_id, pending);
+        if pending != 0 || small_frames != 0 {
+            charged += connection.received_batch(last_id, pending, small_frames);
         }
         charged
     }
@@ -1977,6 +2092,97 @@ mod tests {
     }
 
     #[test]
+    fn small_frame_backlog_uses_data_length_and_is_repaid_on_extraction() {
+        let gate = ReadGate::mobile(5 << 20, PROTOCOL_WINDOW, 3 << 20);
+        let conn = ConnectionStreams::with_stream_windows(gate.clone(), 5 << 20, 2 << 20);
+        let stream = conn.register(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        stream.compact_when_behind(Box::new(move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+        }));
+        let mut counter = FrameCounter::default();
+        let tiny = frame(DATA_FRAME, 0, 1, &[7]);
+        let empty = frame(DATA_FRAME, 0, 1, &[]);
+        assert_eq!(counter.observe(&conn, &tiny.repeat(40)), 40);
+        stream.extracted_small_frames(40);
+        assert_eq!(gate.unread(), 40, "extraction alone returns no wire credit");
+        assert_eq!(counter.observe(&conn, &empty.repeat(32)), 0);
+        assert_eq!(counter.observe(&conn, &tiny.repeat(31)), 31);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let mut padded = vec![255, 9];
+        padded.extend_from_slice(&[0; 255]);
+        // The pad length arrives separately. Its payload is one byte,
+        // even though its declared frame length exceeds 256.
+        let wire = frame(DATA_FRAME, PADDED, 1, &padded);
+        for byte in wire.chunks(1) {
+            counter.observe(&conn, byte);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(gate.unread(), 72);
+        assert!(counter.yield_for_compaction());
+        assert!(!counter.yield_for_compaction());
+        assert_eq!(stream.consumed(72).0, 72);
+        assert_eq!(gate.unread(), 0);
+    }
+
+    #[test]
+    fn grpc_frame_sampling_never_schedules_xhttp_compaction() {
+        let gate = ReadGate::mobile(6 << 20, 48 << 10, 4 << 20);
+        let conn = ConnectionStreams::new(gate.clone());
+        let stream = conn.register(1);
+        let mut counter = FrameCounter::default();
+        let wire = frame(DATA_FRAME, 0, 1, &[5]).repeat(96);
+        let mut samples = 0;
+        assert_eq!(counter.observe_with(&conn, &wire, |_| samples += 1), 96);
+        assert_eq!(samples, 96);
+        assert!(!counter.yield_for_compaction());
+        assert!(lock(&stream.state).small_frames.is_none());
+        assert_eq!(stream.consumed_with_estimate(96, 0), (96, 0));
+        assert_eq!(gate.unread(), 0);
+    }
+
+    #[test]
+    fn a_bulk_queue_received_before_headers_are_polled_compacts_only_once() {
+        let gate = ReadGate::mobile(5 << 20, PROTOCOL_WINDOW, 3 << 20);
+        let connection = ConnectionStreams::with_stream_windows(gate.clone(), 5 << 20, 2 << 20);
+        let stream = connection.register(1);
+        connection.received(1, STREAM_HIGH * 2);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        stream.compact_when_behind(Box::new(move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+        }));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        connection.received(1, 1024);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(gate.unread(), STREAM_HIGH * 2 + 1024);
+        drop(stream);
+        assert_eq!(gate.unread(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn small_mobile_queue_compacts_only_after_a_standing_interval() {
+        let gate = ReadGate::mobile(5 << 20, PROTOCOL_WINDOW, 3 << 20);
+        let connection = ConnectionStreams::with_stream_windows(gate.clone(), 5 << 20, 2 << 20);
+        let stream = connection.register(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        stream.compact_when_behind(Box::new(move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+        }));
+        connection.received(1, STREAM_FLOOR);
+        tokio::time::advance(EVAL_EVERY).await;
+        connection.evaluate();
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        tokio::time::advance(EVAL_EVERY).await;
+        connection.evaluate();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(stream.consumed(STREAM_FLOOR).0, STREAM_FLOOR);
+        assert_eq!(gate.unread(), 0);
+    }
+
+    #[test]
     fn mobile_pressure_pauses_growth_but_keeps_returning_regular_credit() {
         use crate::mobile_budget::Category;
         for category in [Category::Grpc, Category::H2] {
@@ -2038,6 +2244,42 @@ mod tests {
         assert!(!gate.is_closed());
         drop(readers);
         assert_eq!(gate.unread(), 0);
+    }
+
+    #[test]
+    fn only_a_lone_draining_xhttp_reader_can_earn_the_long_path_step() {
+        for cap in [2 << 20, 3 << 20, 4608 << 10] {
+            let limit = 9 << 20;
+            let extra = (limit - limit / 8) - 28 * (1 << 16);
+            let gate = ReadGate::mobile(limit - limit / 8, PROTOCOL_WINDOW, extra);
+            let conn = ConnectionStreams::with_stream_windows(gate.clone(), limit, cap);
+            let first = conn.register(1);
+            let mut window = PROTOCOL_WINDOW + first.opening_grant();
+            for _ in 0..5 {
+                conn.received(1, window);
+                window += first.consumed(window).1;
+            }
+            assert_eq!(window, (cap as usize).min(3 << 20));
+            let other = conn.register(3);
+            other.opening_grant();
+            conn.received(3, PROTOCOL_WINDOW);
+            other.consumed(PROTOCOL_WINDOW);
+            first.ran_dry();
+            conn.received(1, window);
+            assert_eq!(first.consumed(window).1, 0);
+            drop(other);
+            first.ran_dry();
+            conn.received(1, window);
+            window += first.consumed(window).1;
+            assert_eq!(window, cap as usize);
+            let pool = gate.growth.as_ref().unwrap();
+            assert_eq!(
+                pool.available.load(Ordering::Relaxed),
+                extra - (window - PROTOCOL_WINDOW)
+            );
+            drop(first);
+            assert_eq!(pool.available.load(Ordering::Relaxed), extra);
+        }
     }
 
     #[test]

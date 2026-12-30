@@ -12,7 +12,7 @@ use std::future::{poll_fn, Future};
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{ready, Context, Poll, Waker};
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -450,9 +450,11 @@ pub async fn connect_h2_with_options(
         ReadGate::mobile(unread, read_gate::PROTOCOL_WINDOW, extra)
     });
     let connection_window = connection_window.min(limit as u32);
-    // Keep the existing per-reader ceiling. The extra room is for
-    // concurrent connections, including those returning a short reply.
-    let max_stream = window.max().min((limit / 2).min(3 << 20) as u32);
+    // A single fast path can need more than 3 MiB in flight. The gate
+    // requires sustained consumption and an empty queue before the last
+    // step. Even then leave half of H2 to the other streams. LowMemory
+    // stays at 2 MiB and explicit smaller windows still take precedence.
+    let max_stream = window.max().min((limit / 2) as u32);
     let window = if max_stream <= read_gate::PROTOCOL_WINDOW as u32 {
         H2ReceiveWindow::Fixed(max_stream)
     } else {
@@ -921,6 +923,12 @@ impl AsyncRead for WatchedIo {
         let this = self.get_mut();
         // Between frames, a closed gate stops the read; within one, the read
         // takes no more than the rest of the frame while the gate is closed.
+        if let Some((_, counter)) = &mut this.gate {
+            if counter.yield_for_compaction() {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+        }
         let mut frame_left = None;
         if let Some((streams, counter)) = &this.gate {
             let left = counter.frame_left();
@@ -1403,6 +1411,15 @@ impl H2PendingResponse {
             self.bdp.take(),
         );
         body.unread = self.unread.take();
+        if let (Some(drain), Some(received)) = (&body.drain, &body.received) {
+            let drain = Arc::clone(drain);
+            let received = Arc::clone(received);
+            if let Some(unread) = &body.unread {
+                unread.compact_when_behind(Box::new(move || drain.start(received)));
+            } else {
+                drain.start(received);
+            }
+        }
         if let (Some(unread), Some(flow)) = (&body.unread, body.flow.as_mut()) {
             // A regulated stream opens with its share of the opening budget.
             let grant = unread.opening_grant();
@@ -1425,6 +1442,10 @@ impl H2PendingResponse {
                     // here, and of what the stream withheld: the reader that
                     // would have returned it may never read again.
                     let dropped = guard.discard();
+                    // Dropping a direct receiver gives back DATA still in
+                    // h2. Only the dequeued tail and withheld bytes need
+                    // an explicit release here.
+                    guard.inline = None;
                     if let Some(flow) = flow.as_mut() {
                         let _ = flow.release_capacity(dropped + withheld);
                     }
@@ -1462,7 +1483,7 @@ pub struct H2ResponseBody {
     /// Absent for a response that ended with its HEADERS.
     received: Option<Arc<Mutex<ReceivedBody>>>,
     flow: Option<FlowControl>,
-    drain: Option<JoinHandle<()>>,
+    drain: Option<Arc<ReceiveDrain>>,
     trailers: Option<HeaderMap>,
     eof: bool,
     failure: Option<String>,
@@ -1482,10 +1503,50 @@ pub struct H2ResponseBody {
 /// blocks of one size need fewer allocations, which the allocator reuses.
 const RECEIVED_BLOCK_SIZE: usize = 16 * 1024;
 
-/// DATA received for one response and not yet read, filled by
-/// [`drain_response`].
+/// A pending read and the compactor never poll one receive stream
+/// concurrently. The handoff happens only inside the spawned task, under
+/// the same short lock the reader and reset handler use.
+#[derive(Debug)]
+struct ReceiveDrain {
+    runtime: tokio::runtime::Handle,
+    task: OnceLock<JoinHandle<()>>,
+}
+
+impl ReceiveDrain {
+    fn new() -> Self {
+        Self {
+            runtime: tokio::runtime::Handle::current(),
+            task: OnceLock::new(),
+        }
+    }
+
+    fn start(&self, received: Arc<Mutex<ReceivedBody>>) {
+        self.task.get_or_init(|| {
+            // A shared gate can trigger this callback on a different
+            // driver or on a reader polled outside a Tokio runtime.
+            self.runtime.spawn(async move {
+                let recv = lock_received(&received).inline.take();
+                if let Some(recv) = recv {
+                    drain_response(recv, received).await;
+                }
+            })
+        });
+    }
+}
+
+impl Drop for ReceiveDrain {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// DATA received for one response. Active mobile readers copy directly
+/// into the caller's buffer. Stalled readers use [`drain_response`].
 #[derive(Debug, Default)]
 struct ReceivedBody {
+    inline: Option<RecvStream>,
     /// The first frame and sealed blocks. A burst of many tiny DATA
     /// frames must not retain a separate queue entry per frame.
     chunks: VecDeque<Bytes>,
@@ -1496,6 +1557,69 @@ struct ReceivedBody {
 }
 
 impl ReceivedBody {
+    /// Drain ready frames in the caller, including a partial final read.
+    /// Keep a strict quantum even for a peer sending many tiny frames.
+    /// The next poll delivers a terminal result after any valid prefix.
+    fn read_inline(
+        &mut self,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+        extracted: &mut usize,
+    ) {
+        let Some(mut recv) = self.inline.take() else {
+            return;
+        };
+        const FRAME_QUANTUM: usize = 32;
+        let before = output.remaining();
+        for _ in 0..FRAME_QUANTUM {
+            if output.remaining() == 0 {
+                self.inline = Some(recv);
+                return;
+            }
+            match recv.poll_data(cx) {
+                Poll::Pending => {
+                    self.inline = Some(recv);
+                    return;
+                }
+                Poll::Ready(Some(Ok(mut chunk))) => {
+                    if chunk.len() < read_gate::SMALL_DATA {
+                        *extracted += 1;
+                    }
+                    let take = output.remaining().min(chunk.len());
+                    output.put_slice(&chunk[..take]);
+                    if take < chunk.len() {
+                        chunk.advance(take);
+                        self.push(chunk);
+                    }
+                }
+                Poll::Ready(Some(Err(source))) => {
+                    self.end = Some(ReceivedEnd::Failed(format!(
+                        "HTTP/2 response DATA failed: {source}"
+                    )));
+                    return;
+                }
+                Poll::Ready(None) => {
+                    self.end = Some(match recv.poll_trailers(cx) {
+                        Poll::Pending => {
+                            self.inline = Some(recv);
+                            return;
+                        }
+                        Poll::Ready(Ok(trailers)) => ReceivedEnd::Trailers(trailers),
+                        Poll::Ready(Err(source)) => ReceivedEnd::Failed(format!(
+                            "HTTP/2 response trailers failed: {source}"
+                        )),
+                    });
+                    return;
+                }
+            }
+        }
+        self.inline = Some(recv);
+        if output.remaining() == before {
+            // Only empty DATA frames. No h2 waker was registered.
+            cx.waker().wake_by_ref();
+        }
+    }
+
     /// Queues a frame for the reader. One that has to wait behind others is
     /// copied out of h2's read buffer, end to end into shared blocks.
     fn push(&mut self, chunk: Bytes) {
@@ -1649,13 +1773,15 @@ impl H2ResponseBody {
             };
         };
         let flow = recv.flow_control().clone();
-        let received = Arc::new(Mutex::new(ReceivedBody::default()));
-        let drain = tokio::spawn(drain_response(recv, Arc::clone(&received)));
+        let received = Arc::new(Mutex::new(ReceivedBody {
+            inline: Some(recv),
+            ..ReceivedBody::default()
+        }));
         Self {
             headers,
             received: Some(received),
             flow: Some(flow),
-            drain: Some(drain),
+            drain: Some(Arc::new(ReceiveDrain::new())),
             trailers: None,
             eof: false,
             failure: None,
@@ -1685,13 +1811,29 @@ impl H2ResponseBody {
         }
     }
 
-    fn fail(&mut self, message: String) -> io::Error {
-        self.failure = Some(message.clone());
+    fn cancel_receive(&mut self) {
         self.shared.cancel();
         self.release_withheld();
-        if let Some(drain) = self.drain.take() {
-            drain.abort();
+        if let Some(received) = &self.received {
+            let mut guard = lock_received(received);
+            guard.inline = None;
+            let dropped = guard.discard();
+            // A live upload can keep h2's stream reference after the
+            // response is gone. Return extracted but unread bytes now.
+            guard.end.get_or_insert(ReceivedEnd::Trailers(None));
+            drop(guard);
+            if dropped != 0 {
+                if let Some(flow) = &mut self.flow {
+                    let _ = flow.release_capacity(dropped);
+                }
+            }
         }
+        self.drain = None;
+    }
+
+    fn fail(&mut self, message: String) -> io::Error {
+        self.failure = Some(message.clone());
+        self.cancel_receive();
         self.received = None;
         self.flow = None;
         self.unread = None;
@@ -1701,16 +1843,8 @@ impl H2ResponseBody {
 
 impl Drop for H2ResponseBody {
     fn drop(&mut self) {
-        // h2 releases a closed stream's credit only once every handle to it
-        // is gone, and the upload half may outlive this.
-        self.release_withheld();
-        if !self.eof {
-            self.shared.cancel();
-        }
-        // Dropping the receive stream with the flow-control handle returns
-        // any unread credit to the connection.
-        if let Some(drain) = self.drain.take() {
-            drain.abort();
+        if !self.eof && self.failure.is_none() {
+            self.cancel_receive();
         }
     }
 }
@@ -1737,7 +1871,14 @@ impl AsyncRead for H2ResponseBody {
             return Poll::Ready(Ok(()));
         };
         let mut guard = lock_received(received);
-        let copied = guard.read_into(output);
+        guard.reader = None;
+        let before = output.remaining();
+        guard.read_into(output);
+        let mut extracted = 0;
+        if output.remaining() > 0 && guard.inline.is_some() {
+            guard.read_inline(cx, output, &mut extracted);
+        }
+        let copied = before - output.remaining();
         if copied == 0 {
             match guard.end.take() {
                 Some(ReceivedEnd::Trailers(trailers)) => {
@@ -1758,6 +1899,9 @@ impl AsyncRead for H2ResponseBody {
                     guard.reader = Some(cx.waker().clone());
                     drop(guard);
                     if let Some(unread) = &this.unread {
+                        if extracted > 0 {
+                            unread.extracted_small_frames(extracted);
+                        }
                         unread.ran_dry();
                     }
                     return Poll::Pending;
@@ -1769,7 +1913,12 @@ impl AsyncRead for H2ResponseBody {
         // The stream may withhold part of what was read, or get back
         // what it withheld (see `read_gate::regulate`).
         let (returned, grant) = match &this.unread {
-            Some(unread) => unread.consumed(copied),
+            Some(unread) => {
+                if extracted > 0 {
+                    unread.extracted_small_frames(extracted);
+                }
+                unread.consumed(copied)
+            }
             None => (copied, 0),
         };
         let release = match this.flow.as_mut() {
@@ -1787,9 +1936,10 @@ impl AsyncRead for H2ResponseBody {
             None => Ok(()),
         };
         if let Err(source) = release {
-            return Poll::Ready(Err(
-                this.fail(format!("HTTP/2 response flow control failed: {source}"))
-            ));
+            // AsyncRead must report the bytes already placed in output
+            // before surfacing a terminal error.
+            this.fail(format!("HTTP/2 response flow control failed: {source}"));
+            return Poll::Ready(Ok(()));
         }
         if let Some(bdp) = &this.bdp {
             bdp.record_data(copied);
@@ -1817,6 +1967,184 @@ fn state_io_error() -> io::Error {
 mod tests {
     use super::*;
     use crate::stream::XhttpConfigInput;
+
+    async fn mobile_response(
+        budget: &Budget,
+    ) -> (H2Client, H2ResponseBody, SendStream<Bytes>, JoinHandle<()>) {
+        let (io, peer) = tokio::io::duplex(128 << 10);
+        let params = H2ClientParams::default();
+        let (client, server) = tokio::join!(
+            connect_h2_with_options(
+                Box::new(io),
+                None,
+                H2ReceiveWindow::constrained(STREAM_WINDOW_SIZE),
+                CONNECTION_WINDOW_SIZE,
+                &params,
+                budget,
+            ),
+            h2::server::handshake(peer),
+        );
+        let client = client.unwrap();
+        let mut server = server.unwrap();
+        let request = Request::get("https://example.test/stream")
+            .body(())
+            .unwrap();
+        let pending = client.start_fixed(request, Bytes::new()).await.unwrap();
+        let (_, mut respond) = server.accept().await.unwrap().unwrap();
+        let send = respond
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        let task = tokio::spawn(async move { while let Some(Ok(_)) = server.accept().await {} });
+        let body = pending.open().await.unwrap();
+        (client, body, send, task)
+    }
+
+    #[tokio::test]
+    async fn compacting_from_a_non_tokio_thread_uses_the_body_runtime() {
+        let drain = Arc::new(ReceiveDrain::new());
+        let outside = drain.clone();
+        std::thread::spawn(move || {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            outside.start(Arc::new(Mutex::new(ReceivedBody::default())));
+        })
+        .join()
+        .unwrap();
+        let task = drain.task.get().expect("drain scheduled");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mobile_compacts_unread_short_data_not_a_lifetime_total() {
+        use tokio::io::AsyncReadExt;
+        let budget = Budget::mobile();
+        let (client, mut body, mut send, task) = mobile_response(&budget).await;
+        let gate = client.streams.as_ref().unwrap().gate();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for _ in 0..40 {
+                send.send_data(Bytes::from_static(b"a"), false).unwrap();
+            }
+            let mut first = [0; 40];
+            body.read_exact(&mut first).await.unwrap();
+            assert_eq!(first, [b'a'; 40]);
+            for _ in 0..40 {
+                send.send_data(Bytes::from_static(b"b"), false).unwrap();
+            }
+            while gate.unread() != 40 {
+                tokio::task::yield_now().await;
+            }
+            assert!(body.drain.as_ref().unwrap().task.get().is_none());
+            for _ in 0..24 {
+                send.send_data(Bytes::from_static(b"c"), false).unwrap();
+            }
+            while body.drain.as_ref().unwrap().task.get().is_none() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(gate.unread(), 64);
+            send.send_data(Bytes::new(), true).unwrap();
+            let mut rest = Vec::new();
+            body.read_to_end(&mut rest).await.unwrap();
+            assert_eq!(&rest[..40], &[b'b'; 40]);
+            assert_eq!(&rest[40..], &[b'c'; 24]);
+        })
+        .await
+        .unwrap();
+        assert_eq!(gate.unread(), 0);
+        assert_eq!(budget.snapshot().used, 0);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn mobile_active_reader_preserves_partial_frames_and_trailers_without_a_worker() {
+        use tokio::io::AsyncReadExt;
+        for budget in [Budget::mobile(), Budget::low_memory()] {
+            let (client, mut body, mut send, task) = mobile_response(&budget).await;
+            let gate = client.streams.as_ref().unwrap().gate();
+            send.send_data(Bytes::from_static(b"abcdef"), false)
+                .unwrap();
+            let mut first = [0; 2];
+            body.read_exact(&mut first).await.unwrap();
+            assert_eq!(first, *b"ab");
+            assert_eq!(gate.unread(), 4);
+            for i in 0..40 {
+                send.send_data(Bytes::from(vec![i]), false).unwrap();
+            }
+            let mut trailers = HeaderMap::new();
+            trailers.insert("x-result", "ok".parse().unwrap());
+            send.send_trailers(trailers).unwrap();
+            let mut tail = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), body.read_to_end(&mut tail))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&tail[..4], b"cdef");
+            assert!(tail[4..].iter().copied().eq(0..40));
+            assert_eq!(body.trailers().unwrap()["x-result"], "ok");
+            assert!(body.drain.as_ref().unwrap().task.get().is_none());
+            assert_eq!(gate.unread(), 0);
+            assert_eq!(budget.snapshot().used, 0);
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn mobile_handoff_keeps_the_partial_head_before_compacted_data() {
+        use tokio::io::AsyncReadExt;
+        let budget = Budget::mobile();
+        let (client, mut body, mut send, task) = mobile_response(&budget).await;
+        let gate = client.streams.as_ref().unwrap().gate();
+        send.send_data(Bytes::from_static(b"first"), false).unwrap();
+        assert_eq!(body.read_u8().await.unwrap(), b'f');
+        let payload: Vec<u8> = (0..(260 << 10)).map(|i| (i % 251) as u8).collect();
+        send.send_data(Bytes::copy_from_slice(&payload), true)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while body.drain.as_ref().unwrap().task.get().is_none()
+                || lock_received(body.received.as_ref().unwrap())
+                    .inline
+                    .is_some()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a standing queue must switch to compact blocks");
+        let mut tail = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), body.read_to_end(&mut tail))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&tail[..4], b"irst");
+        assert_eq!(&tail[4..], payload);
+        assert_eq!(gate.unread(), 0);
+        assert_eq!(budget.snapshot().used, 0);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mobile_gate_reset_discards_inline_tail_and_fails_the_reader() {
+        use tokio::io::AsyncReadExt;
+        let budget = Budget::low_memory();
+        let (client, mut body, mut send, task) = mobile_response(&budget).await;
+        let gate = client.streams.as_ref().unwrap().gate();
+        send.send_data(Bytes::from_static(b"abcd"), false).unwrap();
+        assert_eq!(body.read_u8().await.unwrap(), b'a');
+        assert_eq!(gate.unread(), 3);
+        tokio::time::advance(read_gate::STALL_AFTER).await;
+        assert_eq!(gate.check(Instant::now(), read_gate::Check::Frozen), 3);
+        assert_eq!(
+            body.read_u8().await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+        assert_eq!(gate.unread(), 0);
+        assert_eq!(budget.snapshot().used, 0);
+        task.abort();
+    }
 
     #[tokio::test]
     async fn mobile_partial_data_can_share_a_read_but_keeps_its_tail_under_pressure() {
