@@ -844,7 +844,7 @@ impl H3ConnectionDriver {
             return Poll::Pending;
         }
         let payment = if connection > tuning.connection {
-            let Some(payment) = window.reserve_shared(connection - tuning.connection) else {
+            let Some(payment) = window.reserve_shared(connection - tuning.connection, true) else {
                 return Poll::Pending;
             };
             Some(payment)
@@ -881,7 +881,7 @@ impl H3ConnectionDriver {
             return false;
         }
         let payment = if required > tuning.connection {
-            let Some(payment) = window.reserve_shared(required - tuning.connection) else {
+            let Some(payment) = window.reserve_shared(required - tuning.connection, false) else {
                 return false;
             };
             Some(payment)
@@ -975,7 +975,7 @@ impl QuicSendWindow {
 // their inbound opening, but fund substantial request bodies separately.
 // Windows must stay booked until the driver drops, even for an idle GET.
 const MOBILE_INITIAL_CREDIT: u64 = 8 * 1024;
-const SHARED_BULK_WINDOW: u64 = 40 << 10;
+const SHARED_BULK_WINDOW: u64 = 32 << 10;
 const MOBILE_INITIAL_SEND: u64 = 4 * 1024;
 const DEDICATED_RECEIVE_MAX: u64 = 5632 << 10;
 
@@ -1129,9 +1129,20 @@ impl MobileCredit {
             )
         };
         let target = wanted.min(maximum);
-        if target <= *current || self.budget.under_pressure() {
+        if target <= *current {
             return wanted.min(*current);
         }
+        // A POST must drain for its application stream to make progress.
+        // Leave it a small first flight from the independent upload pool
+        // even if sustained downloads latched the internal high mark.
+        let target = if self.budget.under_pressure() {
+            if !send || *current != MOBILE_INITIAL_SEND || !self.budget.permits_small_opening() {
+                return *current;
+            }
+            target.min(32 << 10)
+        } else {
+            target
+        };
         // A final incomplete doubling still represents useful bandwidth.
         let delta = (target - *current).min(pool.available_permits() as u64) as u32;
         if delta == 0 {
@@ -1477,9 +1488,22 @@ impl ReceiveTuning {
 }
 
 impl XhttpReceiveWindow {
-    fn reserve_shared(&self, extra: u64) -> Option<(Reservation, OwnedSemaphorePermit)> {
+    fn reserve_shared(
+        &self,
+        extra: u64,
+        opening: bool,
+    ) -> Option<(Reservation, OwnedSemaphorePermit)> {
         let credit = lock_unpoisoned(self.mobile.as_ref()?);
-        if credit.budget.under_pressure() {
+        // A small new GET can use the space of a retired sibling even
+        // while automatic pressure is latched. Bulk readers never get
+        // this exception and actual credit is charged before opening.
+        let small = opening && extra <= 2 * MOBILE_INITIAL_CREDIT;
+        let allowed = if small {
+            credit.budget.permits_small_opening()
+        } else {
+            !credit.budget.under_pressure()
+        };
+        if !allowed {
             return None;
         }
         // Neither the startup credit for independent dials nor a POST
@@ -3502,6 +3526,45 @@ mod mobile_tests {
         assert!(budget.snapshot().used <= budget.limit(Category::H3));
         drop((reader, others));
         assert_eq!(budget.snapshot().used, 0);
+    }
+
+    #[test]
+    fn internal_pressure_keeps_a_small_get_and_post_but_host_warnings_stop_growth() {
+        for budget in [Budget::mobile(), Budget::low_memory()] {
+            let mut quic = H3QuicConfig::default();
+            quic.apply_xhttp_limits(&budget);
+            let mut window = quic.receive_window(MemoryClass::Constrained);
+            let open = || MobileCredit::new(budget.clone(), MOBILE_INITIAL_CREDIT).unwrap();
+            let credit = Arc::new(Mutex::new(open()));
+            window.mobile = Some(credit.clone());
+            let mut posts = open();
+            let tcp = budget
+                .try_reserve(Category::TunTcp, budget.limit(Category::TunTcp))
+                .unwrap();
+            let other = budget
+                .try_reserve(Category::Grpc, budget.snapshot().limit / 4)
+                .unwrap();
+            assert!(budget.under_pressure());
+            assert!(window.reserve_shared(16 << 10, false).is_none());
+            assert!(window.reserve_shared(32 << 10, true).is_none());
+            assert_eq!(
+                window.reserve_shared(16 << 10, true).is_some(),
+                !budget.is_low_memory()
+            );
+            let allowed = if budget.is_low_memory() {
+                MOBILE_INITIAL_SEND
+            } else {
+                32 << 10
+            };
+            assert_eq!(posts.grant(true, 128 << 10), allowed);
+            assert_eq!(posts.grant(true, 128 << 10), allowed);
+            budget.set_pressure(true);
+            assert!(window.reserve_shared(16 << 10, true).is_none());
+            assert_eq!(open().grant(true, 128 << 10), MOBILE_INITIAL_SEND);
+            drop((other, tcp, posts, window, credit));
+            budget.set_pressure(false);
+            assert_eq!(budget.snapshot().used, 0);
+        }
     }
 
     #[test]

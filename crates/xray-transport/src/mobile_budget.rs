@@ -180,6 +180,15 @@ impl Budget {
     pub fn under_pressure(&self) -> bool {
         self.is_mobile() && self.snapshot().pressure
     }
+    /// Optional growth stops at the high mark, but a small opening on
+    /// an existing connection can be cheaper than a replacement handshake.
+    /// Host warnings and the LowMemory policy always take precedence.
+    pub(crate) fn permits_small_opening(&self) -> bool {
+        let state = self.0.state.lock().unwrap();
+        let c = &state.counters;
+        !state.warning && (!c.pressure || (!self.is_low_memory() && c.used < c.limit - c.limit / 8))
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         self.0.state.lock().unwrap().counters
     }

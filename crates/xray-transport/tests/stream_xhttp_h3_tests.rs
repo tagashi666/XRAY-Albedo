@@ -2561,7 +2561,7 @@ async fn mobile_h3_busy_gets_share_only_real_peer_capacity_without_stalling_a_si
                         .await
                         .unwrap()
                         .unwrap();
-                    let active = 2 * (8 << 10) + (40 << 10);
+                    let active = 2 * (8 << 10) + (32 << 10);
                     let before = 3 * (8 << 10);
                     assert_eq!(
                         budget.snapshot().used - start,
