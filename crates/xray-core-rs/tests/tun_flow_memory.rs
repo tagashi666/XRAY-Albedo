@@ -1550,6 +1550,7 @@ async fn run_mobile_phases(config: String) {
     let stalled = get("ALBEDO_STALL", 1);
     let uploads = get("ALBEDO_UPLOAD", 1);
     let cycles = get("ALBEDO_CYCLES", 1);
+    let pressure = get("ALBEDO_PRESSURE", 0) != 0;
     let quiet_ms = get("ALBEDO_QUIET_MS", 20);
     let rest_ms = get("ALBEDO_REST_MS", 0);
     let rush = get("ALBEDO_RUSH", 0);
@@ -1567,6 +1568,9 @@ async fn run_mobile_phases(config: String) {
     let mut core =
         Core::with_tun_runtime_options(config, TunRuntimeOptions::with_profile(profile)).unwrap();
     core.start().await.unwrap();
+    if pressure {
+        assert!(holds > 0 && stalled > 0 && downloads > 0 && uploads > 0 && rush > 0);
+    }
     let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let SocketAddr::V4(target) = server.local_addr().unwrap() else {
         unreachable!()
@@ -1656,6 +1660,10 @@ async fn run_mobile_phases(config: String) {
         ] {
             if indices.is_empty() {
                 continue;
+            }
+            if pressure && phase == "down" {
+                core.set_memory_pressure(true);
+                assert!(core.mobile_budget_snapshot().pressure);
             }
             let mut sent = vec![0; indices.len()];
             let mut replies = vec![0; indices.len()];
@@ -1768,6 +1776,12 @@ async fn run_mobile_phases(config: String) {
             }
             let budget = core.mobile_budget_snapshot();
             assert!(budget.peak <= budget.limit);
+            if pressure && phase == "down" {
+                assert!(budget.pressure);
+                core.set_memory_pressure(false);
+                assert!(!core.mobile_budget_snapshot().pressure);
+                println!("pressure_recovered cycle={cycle} used={}", budget.used);
+            }
             let uploaded = if op == b'u' {
                 UP * uploads
             } else if op == b'c' {

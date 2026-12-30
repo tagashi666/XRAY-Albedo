@@ -227,7 +227,7 @@ def reality(root, args, stack):
 
 
 @contextlib.contextmanager
-def relay(port):
+def relay(port, *, lte=False):
     """Approximate the tester's path only between the two proxy processes."""
     def tc(*args):
         subprocess.run(["tc", *args], check=True)
@@ -235,11 +235,14 @@ def relay(port):
     tc("qdisc", "add", "dev", "lo", "root", "handle", "1:", "prio", "bands", "3",
        "priomap", *(["0"] * 16))
     try:
-        for band, field, rate in ((2, "dport", "300mbit"), (3, "sport", "900mbit")):
+        rates = ("8mbit", "40mbit") if lte else ("300mbit", "900mbit")
+        for band, field, rate in ((2, "dport", rates[0]), (3, "sport", rates[1])):
             tc("qdisc", "add", "dev", "lo", "parent", f"1:{band}", "handle", f"{band}0:",
-               "netem", "delay", "20ms", "rate", rate, "limit", "8192")
-            tc("filter", "add", "dev", "lo", "protocol", "ip", "parent", "1:", "prio",
-               str(band), "u32", "match", "ip", field, str(port), "0xffff", "flowid", f"1:{band}")
+               "netem", "delay", "60ms" if lte else "20ms", "rate", rate, "limit",
+               "192" if lte else "8192", *(("loss", "1%") if lte else ()))
+            for number in port if isinstance(port, list) else [port]:
+                tc("filter", "add", "dev", "lo", "protocol", "ip", "parent", "1:", "prio",
+                   str(band), "u32", "match", "ip", field, str(number), "0xffff", "flowid", f"1:{band}")
         yield
     finally:
         tc("qdisc", "del", "dev", "lo", "root")

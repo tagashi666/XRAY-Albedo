@@ -34,6 +34,7 @@ CASES = {
     "speed": (100, 0, 24, 24, 0, 20, 0),
     "cancel": (60, 0, 0, 0, 0, 0, 16),
     "small": (4, 2, 0, 4, 0, 0, 0),
+    "pressure": (4, 2, 4, 4, 0, 4, 0),
 }
 PHASES = ("hold", "stall", "down", "up", "drop-recovery", "rush", "cancel")
 
@@ -193,6 +194,8 @@ def main():
     parser.add_argument("--quiet-ms", type=int, default=250)
     parser.add_argument("--disable-chrome-parrot", action="store_true")
     args = parser.parse_args()
+    if "pressure" in args.cases and args.profile == "desktop":
+        parser.error("the pressure case requires a mobile profile")
     if args.nodes is None:
         args.nodes = 150 if "big" in args.cases else 40 if set(args.modes) & {"mix", "leastLoad"} else 1
     if args.nodes < 5 and set(args.modes) & {"mix", "leastLoad"}:
@@ -225,6 +228,7 @@ def main():
                         env = dict(os.environ, ALBEDO_TEST_GRAPH=str(client), TUN_MEMORY_PROFILE=args.profile,
                                    ALBEDO_HOLD=str(hold), ALBEDO_STALL=str(stall), ALBEDO_UPLOAD=str(upload),
                                    ALBEDO_CYCLES=str(args.cycles), ALBEDO_QUIET_MS=str(args.quiet_ms),
+                                   ALBEDO_PRESSURE=str(int(case == "pressure")),
                                    ALBEDO_REST_MS="20000" if case == "rest" else "0",
                                    ALBEDO_STORM=str(storm), ALBEDO_RUSH=str(rush),
                                    ALBEDO_DOWNLOAD=str(down), ALBEDO_CANCEL=str(cancel))
@@ -233,6 +237,8 @@ def main():
                                                 timeout=30+args.cycles*(160+args.quiet_ms/1000))
                         print(result.stdout, flush=True)
                         result.check_returncode()
+                        if case == "pressure" and result.stdout.count("pressure_recovered cycle=") != args.cycles:
+                            raise RuntimeError("missing pressure recovery observations")
                         verify_output(result.stdout, case, args.cycles, args.nodes, mode)
                 finally:
                     proc.terminate()
