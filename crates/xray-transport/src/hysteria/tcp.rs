@@ -146,11 +146,11 @@ fn poll_send(
     opening: bool,
 ) -> Poll<io::Result<usize>> {
     let mut write = || AsyncWrite::poll_write(Pin::new(&mut *send), cx, input);
-    let result = write();
-    if result.is_pending() && shared.mobile && opening && input.len() <= 1024 {
-        return shared.with_control_room(write).unwrap_or(Poll::Pending);
+    if shared.mobile {
+        shared.poll_mobile_send(opening && input.len() <= 1024, write)
+    } else {
+        write()
     }
-    result
 }
 
 // Two short replies minutes apart do not indicate a bulk transfer. Time

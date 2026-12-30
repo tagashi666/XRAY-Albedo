@@ -230,16 +230,30 @@ impl Shared {
         Ok(())
     }
 
-    // Called only for a blocked handshake or small initial application
-    // message. Never hold the window lock across an await.
-    pub(super) fn with_control_room<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
+    // Serialize the short, synchronous write poll with changes to the
+    // connection-wide send window. A bulk writer must not consume the
+    // extra opening allowance between raising it and polling a control
+    // write. No guard survives a Pending return.
+    pub(super) fn poll_mobile_send<T>(
+        &self,
+        opening: bool,
+        mut write: impl FnMut() -> std::task::Poll<T>,
+    ) -> std::task::Poll<T> {
         let windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
-        let (temporary, restore) = windows.as_ref()?.control_room()?;
-        let connection = self.connection().ok()?;
+        let result = write();
+        if result.is_ready() || !opening {
+            return result;
+        }
+        let Some((temporary, restore)) = windows.as_ref().and_then(|w| w.control_room()) else {
+            return result;
+        };
+        let Ok(connection) = self.connection() else {
+            return result;
+        };
         connection.set_send_window(temporary);
         let result = write();
         connection.set_send_window(restore);
-        Some(result)
+        result
     }
 
     fn tcp_count(&self) -> usize {
