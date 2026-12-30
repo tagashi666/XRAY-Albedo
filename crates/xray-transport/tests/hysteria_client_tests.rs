@@ -80,7 +80,9 @@ impl Mock {
             let Ok(connection) = accepting.accept().await.unwrap().await else {
                 return;
             };
-            tx.send(connection.clone()).await.unwrap();
+            if !matches!(mode, Mode::AuthStall) {
+                tx.send(connection.clone()).await.unwrap();
+            }
             let mut http3: h3::server::Connection<_, Bytes> =
                 h3::server::Connection::new(h3_quinn::Connection::new(connection.clone()))
                     .await
@@ -99,6 +101,8 @@ impl Mock {
             let padding = request.headers()["hysteria-padding"].as_bytes();
             assert!((256..2048).contains(&padding.len()));
             if matches!(mode, Mode::AuthStall) {
+                // Both cancellation cases require an actual pending POST.
+                tx.send(connection.clone()).await.unwrap();
                 pending::<()>().await;
             }
             let status = if matches!(mode, Mode::Rejected) {
@@ -247,13 +251,34 @@ async fn auth_deadline_and_caller_cancellation_close_pending_connection() {
     let (mut server, tls) = Mock::start(Mode::AuthStall);
     let mut config = server.config();
     config.limits.operation_timeout = Duration::from_millis(100);
+    // The operation timer also covers TLS. Freeze it while the real UDP
+    // sockets complete setup so a busy runner cannot spend all 100 ms
+    // before the server observes the request. Keep the executor runnable
+    // to prevent automatic clock advancement, with a wall-clock watchdog.
+    tokio::time::pause();
+    let started = std::time::Instant::now();
+    let task = tokio::spawn(async move { HysteriaClient::connect(config, &tls).await });
+    let connection = {
+        let accepted = server.connection();
+        tokio::pin!(accepted);
+        loop {
+            tokio::select! {
+                connection = &mut accepted => break connection,
+                () = tokio::task::yield_now() => {
+                    assert!(started.elapsed() < DEADLINE, "auth request did not reach peer");
+                }
+            }
+        }
+    };
+    tokio::time::advance(Duration::from_millis(99)).await;
+    assert!(!task.is_finished());
+    tokio::time::advance(Duration::from_millis(2)).await;
+    tokio::time::resume();
     assert_eq!(
-        HysteriaClient::connect(config, &tls).await.err(),
+        timeout(DEADLINE, task).await.unwrap().unwrap().err(),
         Some(HysteriaError::Timeout)
     );
-    timeout(DEADLINE, server.connection().await.closed())
-        .await
-        .unwrap();
+    timeout(DEADLINE, connection.closed()).await.unwrap();
 
     let (mut server, tls) = Mock::start(Mode::AuthStall);
     let config = server.config();
