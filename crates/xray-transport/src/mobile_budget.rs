@@ -246,11 +246,30 @@ impl Budget {
         }
     }
 
-    fn charge(&self, category: Category, bytes: usize, spare: usize) -> bool {
+    fn charge(
+        &self,
+        category: Category,
+        bytes: usize,
+        spare: usize,
+        pressure_step: Option<usize>,
+    ) -> bool {
         if !self.is_mobile() || bytes == 0 {
             return true;
         }
         let mut s = self.0.state.lock().unwrap();
+        // Recheck the optional step while holding the accounting lock. A
+        // host warning can arrive between sampling and taking the credit.
+        if let Some(step) = pressure_step {
+            let c = &s.counters;
+            if s.warning
+                || (c.pressure
+                    && (self.is_low_memory()
+                        || bytes > step
+                        || c.used.saturating_add(bytes) > c.limit - c.limit / 8))
+            {
+                return false;
+            }
+        }
         // A snapshot used for sizing an optional increase may be stale
         // after another session grows. Test its floor under the same lock.
         let ok = (spare == 0
@@ -298,7 +317,7 @@ impl Budget {
     }
 
     pub fn try_reserve(&self, category: Category, bytes: usize) -> Option<Reservation> {
-        self.charge(category, bytes, 0).then(|| Reservation {
+        self.charge(category, bytes, 0, None).then(|| Reservation {
             budget: self.clone(),
             category,
             bytes,
@@ -465,10 +484,24 @@ impl Reservation {
     }
 
     pub(crate) fn try_grow_preserving(&mut self, extra: usize, spare: usize) -> bool {
+        self.try_grow_guarded(extra, spare, None)
+    }
+
+    /// Limit optional growth during automatic pressure. A host warning
+    /// blocks it entirely, even if the request fits the individual pool.
+    pub(crate) fn try_grow_guarded(
+        &mut self,
+        extra: usize,
+        spare: usize,
+        pressure_step: Option<usize>,
+    ) -> bool {
         let Some(next) = self.bytes.checked_add(extra) else {
             return false;
         };
-        if !self.budget.charge(self.category, extra, spare) {
+        if !self
+            .budget
+            .charge(self.category, extra, spare, pressure_step)
+        {
             return false;
         }
         self.bytes = next;

@@ -36,6 +36,11 @@ pub(super) const DOWNLOAD_SAMPLE: usize = 4 * MOBILE_OPENING;
 // One bounded step towards the next response window, after application
 // progress. A small exchange is not evidence of sustained download demand.
 pub(super) const SHORT_GRANT: usize = 8 * KIB;
+// Give simultaneously starting senders a chance to use their separate
+// pool before the first readers spend all the common headroom. Once the
+// small step is funded it cannot be taken again under automatic pressure.
+const FIRST_READ: usize = 32 * KIB;
+const FIRST_WRITE: usize = 64 * KIB;
 
 fn opening(budget: &Budget) -> usize {
     if budget.is_low_memory() {
@@ -370,7 +375,12 @@ impl Windows {
         let Ok(grant) = Arc::clone(pool).try_acquire_many_owned(delta as u32) else {
             return false;
         };
-        if !self.charge.try_grow_preserving(delta, spare) {
+        let step = if upload {
+            FIRST_WRITE
+        } else {
+            FIRST_READ * 5 / 4
+        };
+        if !self.charge.try_grow_guarded(delta, spare, Some(step)) {
             return false;
         }
         if upload {
@@ -441,13 +451,28 @@ impl Windows {
         }
     }
 
+    fn upload_target(&self, bytes: usize) -> usize {
+        if self.growing(bytes, true) {
+            return START + self.target(bytes);
+        }
+        if self.growth.download_limit == FANOUT_DOWNLOAD
+            && bytes >= FANOUT_THRESHOLD
+            && self.send < START + FIRST_WRITE
+            && self.budget.permits_small_opening()
+        {
+            return START + FIRST_WRITE;
+        }
+        self.send
+    }
+
     pub(super) fn upload(&mut self, connection: &Connection, bytes: usize) -> bool {
         let cap = self.path_limit(connection, bytes).unwrap_or(usize::MAX);
         let mut wanted = self.send;
-        if cap > self.send && self.growing(bytes, true) {
-            wanted = (START + self.target(bytes))
-                .min(self.send + self.allowance(true))
-                .min(cap);
+        if cap > self.send {
+            let target = self.upload_target(bytes);
+            if target > self.send {
+                wanted = target.min(self.send + self.allowance(true)).min(cap);
+            }
         }
         // FIN does not discard unacknowledged writes. Keep the high-water
         // charge through retransmissions and reuse it for later uploads.
@@ -519,7 +544,23 @@ impl Windows {
                 && !self.budget.under_pressure())
             .then_some(SHORT_GRANT);
         }
-        self.growing(bytes, false).then_some(usize::MAX)
+        if self.growing(bytes, false) {
+            // Other streams already hold credit on this connection. Start
+            // this reader with one moderate step, then re-evaluate at the
+            // next 64 KiB sample. Do not penalize a solitary bulk reader.
+            if self.growth.download_limit == FANOUT_DOWNLOAD
+                && bytes < 2 * FANOUT_THRESHOLD
+                && self.outstanding > held
+            {
+                return (held < FIRST_READ).then_some(FIRST_READ);
+            }
+            return Some(usize::MAX);
+        }
+        (self.growth.download_limit == FANOUT_DOWNLOAD
+            && bytes >= DOWNLOAD_SAMPLE
+            && held < FIRST_READ
+            && self.budget.permits_small_opening())
+        .then_some(FIRST_READ)
     }
 
     fn download_offer(&self, streams: usize, held: usize, bytes: usize, cap: usize) -> usize {
@@ -619,6 +660,76 @@ impl Drop for Windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiplexed_readers_share_the_first_step_while_uploads_start() {
+        let budget = Budget::mobile();
+        budget.sync_scope(|| {
+            let mut node = Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap();
+            let _peer = Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap();
+            let quiet = 5 * SHORT_GRANT;
+            node.outstanding = quiet;
+            let cap = node.download_cap(0, DOWNLOAD_SAMPLE).unwrap();
+            assert_eq!(node.download_offer(6, 0, DOWNLOAD_SAMPLE, cap), FIRST_READ);
+            node.outstanding += FIRST_READ;
+            assert_eq!(node.download_cap(FIRST_READ, FANOUT_THRESHOLD), None);
+            assert_eq!(
+                node.download_cap(FIRST_READ, 2 * FANOUT_THRESHOLD),
+                Some(usize::MAX)
+            );
+            node.outstanding -= quiet;
+            assert_eq!(
+                node.download_cap(FIRST_READ, FANOUT_THRESHOLD),
+                Some(usize::MAX)
+            );
+        });
+    }
+
+    #[test]
+    fn automatic_pressure_allows_a_bounded_start_but_never_overrides_the_host() {
+        for budget in [Budget::mobile(), Budget::low_memory()] {
+            budget.sync_scope(|| {
+                let mut node = Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap();
+                let _peer = Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap();
+                let limit = budget.snapshot().limit;
+                let _tcp = budget.try_reserve(Category::TunTcp, limit / 2).unwrap();
+                let _h2 = budget.try_reserve(Category::H2, limit / 4).unwrap();
+                assert!(budget.under_pressure());
+                assert_eq!(node.upload_target(FANOUT_THRESHOLD - 1), START);
+                if budget.is_low_memory() {
+                    assert_eq!(node.upload_target(FANOUT_THRESHOLD), START);
+                    assert_eq!(node.download_cap(0, FANOUT_THRESHOLD), None);
+                    assert!(!node.grow(KIB, true));
+                    return;
+                }
+                assert_eq!(node.upload_target(FANOUT_THRESHOLD), START + FIRST_WRITE);
+                assert_eq!(
+                    node.download_cap(SHORT_GRANT, DOWNLOAD_SAMPLE),
+                    Some(FIRST_READ)
+                );
+                assert_eq!(node.download_cap(FIRST_READ, 1024 * KIB), None);
+                let before = budget.snapshot().used;
+                assert!(!node.grow(FIRST_WRITE + 1, true));
+                budget.set_pressure(true);
+                assert_eq!(node.upload_target(FANOUT_THRESHOLD), START);
+                assert_eq!(node.download_cap(0, DOWNLOAD_SAMPLE), None);
+                // Simulate a warning racing an already computed offer.
+                assert!(!node.grow(FIRST_WRITE, true));
+                assert_eq!(budget.snapshot().used, before);
+                budget.set_pressure(false);
+                assert!(node.grow(FIRST_WRITE, true));
+                node.send += FIRST_WRITE;
+                assert_eq!(node.upload_target(1024 * KIB), node.send);
+                let headroom = limit - limit / 8 - budget.snapshot().used;
+                let _h3 = budget.try_reserve(Category::H3, headroom - KIB).unwrap();
+                assert!(!node.grow(2 * KIB, false));
+                assert!(node.grow(KIB, false));
+                assert_eq!(budget.snapshot().used, limit - limit / 8);
+                assert_eq!(node.download_cap(0, DOWNLOAD_SAMPLE), None);
+            });
+            assert_eq!(budget.snapshot().used, 0);
+        }
+    }
 
     #[test]
     fn first_bulk_reader_can_join_after_short_replies_spend_the_nodes_opening_share() {
