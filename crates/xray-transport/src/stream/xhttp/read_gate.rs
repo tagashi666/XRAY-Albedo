@@ -269,6 +269,7 @@ impl std::fmt::Debug for ReadGate {
 
 struct MobileGrowth {
     initial: usize,
+    extra: usize,
     available: AtomicUsize,
 }
 
@@ -286,6 +287,7 @@ impl ReadGate {
             STALLED_STREAMS,
             Some(MobileGrowth {
                 initial,
+                extra,
                 available: AtomicUsize::new(extra),
             }),
         )
@@ -787,6 +789,7 @@ impl Drop for Watching {
 }
 
 struct StreamState {
+    readers: Option<Arc<AtomicUsize>>,
     /// DATA received and not yet taken by the reader.
     unread: usize,
     /// When the reader last took something, or the stream was registered.
@@ -844,6 +847,9 @@ struct StreamState {
 
 impl StreamState {
     fn return_growth(&mut self, gate: &ReadGate) {
+        if let Some(readers) = self.readers.take() {
+            readers.fetch_sub(1, Ordering::Relaxed);
+        }
         if let Some(growth) = &gate.growth {
             let extra = std::mem::replace(&mut self.window, growth.initial) - growth.initial;
             if extra != 0 {
@@ -1251,6 +1257,7 @@ impl ConnectionStreams {
         let awaiting = opens && self.windows.is_some();
         let now = Instant::now();
         let state = Arc::new(Mutex::new(StreamState {
+            readers: None,
             unread: 0,
             last_progress: now,
             reset: None,
@@ -1345,6 +1352,20 @@ impl std::fmt::Debug for StreamUnread {
 }
 
 impl StreamUnread {
+    /// Count a bulk gRPC reader until reset or Drop. The stream may still
+    /// be owned by the application long after the gate resets its body.
+    pub(crate) fn track_reader(&self, readers: &Arc<AtomicUsize>) -> bool {
+        let mut state = lock(&self.state);
+        if state.was_reset {
+            return false;
+        }
+        if state.readers.is_none() {
+            readers.fetch_add(1, Ordering::Relaxed);
+            state.readers = Some(Arc::clone(readers));
+        }
+        true
+    }
+
     /// What ends the stream if its reader stalls and the gate resets it.
     pub(crate) fn on_reset(&self, reset: ResetStream) {
         let mut state = lock(&self.state);
@@ -1383,11 +1404,26 @@ impl StreamUnread {
             // trip on an already busy connection. Status-only POSTs have
             // no opening, and all later growth uses this same pool.
             let awaiting = gate.awaiting.fetch_sub(1, Ordering::Relaxed).max(1);
-            let remaining = growth.available.load(Ordering::Relaxed);
+            // A short response can stay open indefinitely. Keep two thirds
+            // of a production pool for readers that actually consume a
+            // window. A small pool still permits one full initial grant.
+            let reserve = growth
+                .extra
+                .saturating_sub((growth.extra / 3).max(OPEN_MOST));
+            let remaining = growth
+                .available
+                .load(Ordering::Relaxed)
+                .saturating_sub(reserve);
             let desired = (remaining / awaiting)
                 .min(max.min(OPEN_MOST).saturating_sub(state.window))
                 .min(room / 2);
-            let grant = gate.grant(desired);
+            let grant = growth
+                .available
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    (left > reserve && desired != 0)
+                        .then(|| left.saturating_sub(desired).max(reserve))
+                })
+                .map_or(0, |left| desired.min(left - reserve));
             state.window += grant;
             gate.load.fetch_add(grant, Ordering::Relaxed);
             return grant;
@@ -1797,15 +1833,57 @@ mod tests {
         let readers: Vec<_> = (1..=15).step_by(2).map(|id| conn.register(id)).collect();
         assert_eq!(status.opening_grant(), 0);
         for reader in &readers {
-            assert_eq!(reader.opening_grant(), limit / 16);
+            assert_eq!(reader.opening_grant(), limit / 32);
             assert_eq!(reader.opening_grant(), 0);
-            conn.received(reader.id, PROTOCOL_WINDOW + limit / 16);
+            conn.received(reader.id, PROTOCOL_WINDOW + limit / 32);
         }
-        assert_eq!(gate.unread(), 8 * PROTOCOL_WINDOW + limit / 2);
-        assert_eq!(gate.grant(1), 0);
+        assert_eq!(gate.unread(), 8 * PROTOCOL_WINDOW + limit / 4);
+        assert_eq!(
+            gate.growth
+                .as_ref()
+                .unwrap()
+                .available
+                .load(Ordering::Relaxed),
+            limit / 4
+        );
         assert!(!gate.is_closed());
         drop(readers);
         assert_eq!(gate.unread(), 0);
+    }
+
+    #[test]
+    fn held_xhttp_responses_leave_bulk_credit_across_nodes() {
+        let gate = ReadGate::mobile(5 << 20, PROTOCOL_WINDOW, 3 << 20);
+        let mut held = Vec::new();
+        for _ in 0..100 {
+            let conn = ConnectionStreams::with_stream_windows(gate.clone(), 5 << 20, 2 << 20);
+            let reader = conn.register(1);
+            reader.opening_grant();
+            conn.received(1, 16384);
+            assert_eq!(reader.consumed(16384), (16384, 0));
+            held.push(reader);
+        }
+        for _ in 0..24 {
+            let conn = ConnectionStreams::with_stream_windows(gate.clone(), 5 << 20, 2 << 20);
+            let reader = conn.register(1);
+            assert_eq!(reader.opening_grant(), 0);
+            reader.ran_dry();
+            conn.received(1, PROTOCOL_WINDOW);
+            assert_eq!(
+                reader.consumed(PROTOCOL_WINDOW),
+                (PROTOCOL_WINDOW, PROTOCOL_WINDOW)
+            );
+            held.push(reader);
+        }
+        drop(held);
+        assert_eq!(
+            gate.growth
+                .as_ref()
+                .unwrap()
+                .available
+                .load(Ordering::Relaxed),
+            3 << 20
+        );
     }
 
     #[test]
@@ -2069,16 +2147,24 @@ mod tests {
                 .1
         };
         let paused = connection.register(1);
+        let readers = Arc::new(AtomicUsize::new(0));
+        assert!(paused.track_reader(&readers));
+        assert!(paused.track_reader(&readers));
+        assert_eq!(readers.load(Ordering::Relaxed), 1);
         assert_eq!(grow(1, &paused), PROTOCOL_WINDOW);
         connection.received(1, 16);
         tokio::time::advance(STALL_AFTER).await;
         assert_eq!(gate.check(Instant::now(), Check::Frozen), 16);
         let second = connection.register(3);
+        assert_eq!(readers.load(Ordering::Relaxed), 0);
+        assert!(!paused.track_reader(&readers));
+        assert!(second.track_reader(&readers));
         assert_eq!(grow(3, &second), PROTOCOL_WINDOW);
         drop(paused);
         let third = connection.register(5);
         assert_eq!(grow(5, &third), 0);
         drop(second);
+        assert_eq!(readers.load(Ordering::Relaxed), 0);
         assert_eq!(grow(5, &third), PROTOCOL_WINDOW);
     }
 

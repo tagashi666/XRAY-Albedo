@@ -252,9 +252,13 @@ impl HunkDecoder {
         } else {
             self.buffer.capacity()
         };
-        // Small messages copy at most one payload. Large messages take
-        // the allocation and split off at most one DATA frame as a tail.
-        let overlap = target.min(MAX_RETAINED_DECODER_CAPACITY);
+        // The stream delivers decoded bytes in place. Compacting a spent
+        // large Hunk may still need a copy of the last DATA frame's tail.
+        let overlap = if target > MAX_RETAINED_DECODER_CAPACITY {
+            bytes.len()
+        } else {
+            0
+        };
         if !charge.try_grow((target + overlap).saturating_sub(charge.bytes())) {
             return false;
         }
@@ -279,6 +283,48 @@ impl HunkDecoder {
 
     pub fn push(&mut self, bytes: &[u8]) {
         self.buffer.extend_from_slice(bytes);
+    }
+
+    /// Fast path for a complete one-field Hunk in one DATA frame. Both
+    /// protobuf modes interpret a single field identically. Any tail, other
+    /// fields, compression, or split prefix goes through the full decoder.
+    pub(super) fn whole_hunk<'a>(&self, chunk: &'a [u8]) -> Option<&'a [u8]> {
+        if self.buffered_len() != 0 || chunk.len() < 8 || chunk[0] != 0 || chunk[5] != 0x0a {
+            return None;
+        }
+        let size = u32::from_be_bytes(chunk[1..5].try_into().ok()?) as usize;
+        if size > MAX_RECEIVE_MESSAGE_SIZE || size != chunk.len() - GRPC_HEADER_LEN {
+            return None;
+        }
+        let (length, width) = read_varint(&chunk[6..]).ok()?;
+        let payload = &chunk[6 + width..];
+        (length == payload.len() as u64 && !payload.is_empty()).then_some(payload)
+    }
+
+    /// Keep a partially delivered message in the input allocation. The
+    /// stream drains this range before appending any more DATA. In a DATA
+    /// frame containing many Hunks, advance a cursor instead of shifting
+    /// the entire tail on every read.
+    pub(super) fn next_range(&mut self) -> Result<Option<std::ops::Range<usize>>, String> {
+        let Some((bytes, length)) = self.parse_message()? else {
+            self.compact();
+            return Ok(None);
+        };
+        let start = self.consumed + GRPC_HEADER_LEN;
+        self.consumed += length;
+        Ok(Some(start..start + bytes))
+    }
+
+    pub(super) fn slice(&self, range: std::ops::Range<usize>) -> &[u8] {
+        &self.buffer[range]
+    }
+
+    pub(super) fn delivered(&mut self) {
+        if self.consumed == self.buffer.len()
+            || self.buffer.capacity() > MAX_RETAINED_DECODER_CAPACITY
+        {
+            self.compact();
+        }
     }
 
     /// The next complete message's payload, or `None` when more bytes are
@@ -552,6 +598,78 @@ fn read_varint(bytes: &[u8]) -> Result<(u64, usize), String> {
 #[cfg(test)]
 mod memory_tests {
     use super::*;
+
+    #[test]
+    fn whole_hunk_requires_one_complete_message_and_no_buffered_prefix() {
+        let frame = encode_hunk(&[0x5a; 512]);
+        for mode in [HunkMode::Single, HunkMode::Multi] {
+            let mut decoder = HunkDecoder::new(mode);
+            assert_eq!(decoder.whole_hunk(&frame), Some(&frame[8..]));
+            for end in 0..frame.len() {
+                assert!(decoder.whole_hunk(&frame[..end]).is_none());
+            }
+            for offset in [0, 4, 5, 6] {
+                let mut malformed = frame.clone();
+                malformed[offset] ^= 1;
+                assert!(decoder.whole_hunk(&malformed).is_none());
+            }
+            assert!(decoder
+                .whole_hunk(&[frame.clone(), frame.clone()].concat())
+                .is_none());
+            assert!(decoder.whole_hunk(&encode_hunk(&[])).is_none());
+            decoder.push(&frame[..1]);
+            assert!(decoder.whole_hunk(&frame).is_none());
+        }
+    }
+
+    #[test]
+    fn in_place_reads_keep_message_boundaries_and_partial_tails() {
+        let first = encode_hunk(&vec![0x41; 128 << 10]);
+        let second = encode_hunk(b"next");
+        let repeat = [0, 0, 0, 0, 6, 10, 1, 65, 10, 1, 66];
+        for mode in [HunkMode::Single, HunkMode::Multi] {
+            let mut decoder = HunkDecoder::new(mode);
+            decoder.push(&first);
+            decoder.push(&second[..3]);
+            let range = decoder.next_range().unwrap().unwrap();
+            assert_eq!(range.len(), 128 << 10);
+            assert!(decoder.slice(range).iter().all(|&b| b == 0x41));
+            decoder.delivered();
+            assert_eq!(decoder.buffered_len(), 3);
+            assert!(decoder.retained() <= MAX_RETAINED_DECODER_CAPACITY);
+            assert!(decoder.next_range().unwrap().is_none());
+            decoder.push(&second[3..]);
+            decoder.push(&repeat);
+            let range = decoder.next_range().unwrap().unwrap();
+            assert_eq!(decoder.slice(range), b"next");
+            decoder.delivered();
+            let range = decoder.next_range().unwrap().unwrap();
+            let expected: &[u8] = if mode == HunkMode::Single {
+                b"B"
+            } else {
+                b"AB"
+            };
+            assert_eq!(decoder.slice(range), expected);
+            decoder.delivered();
+            assert_eq!(decoder.retained(), 0);
+        }
+    }
+
+    #[test]
+    fn charged_small_message_uses_one_allocation_of_credit() {
+        use crate::mobile_budget::{Budget, Category};
+        let budget = Budget::low_memory();
+        let mut charge = budget.try_reserve(Category::Grpc, 0).unwrap();
+        let mut decoder = HunkDecoder::new(HunkMode::Single);
+        let frame = encode_hunk(&[7; 8192]);
+        assert!(decoder.push_charged(&frame, &mut charge));
+        assert_eq!(charge.bytes(), decoder.buffer.capacity());
+        let range = decoder.next_range().unwrap().unwrap();
+        assert_eq!(decoder.slice(range), &[7; 8192]);
+        decoder.delivered();
+        charge.shrink_to(decoder.retained());
+        assert_eq!(budget.snapshot().used, 0);
+    }
 
     #[test]
     fn a_large_message_does_not_pin_its_allocation_for_the_stream_lifetime() {

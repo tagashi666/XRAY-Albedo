@@ -68,21 +68,11 @@ pub struct GrpcStream {
     uplink: Arc<Mutex<Option<SendStream<Bytes>>>>,
     write_wait: Option<super::mobile::WriteWait>,
     unread: Option<StreamUnread>,
+    demand: super::mobile::Demand,
     read_charge: Option<Reservation>,
     decoder: HunkDecoder,
-    /// A decoded `Hunk` payload part-way through being handed to the caller.
-    ///
-    /// A payload reaches the caller in three copies: h2's `Bytes` into
-    /// `HunkDecoder`'s buffer (`framing.rs`, `push`), that buffer into the
-    /// `Vec` `parse_hunk` returns, and this into the caller's `ReadBuf`. Two
-    /// of the three are avoidable — a decoder holding `Bytes` could slice a
-    /// payload that arrived inside a single DATA frame instead of copying it,
-    /// and a payload that fits the caller's buffer whole never needs to land
-    /// here at all — but both are decoder API changes, and the uplink is the
-    /// side a relay's cost sits on. Deferred until there is a benchmark number
-    /// to move.
-    pending_read: Vec<u8>,
-    pending_read_pos: usize,
+    /// Bytes of a decoded Hunk still awaiting delivery in the decoder.
+    pending_read: std::ops::Range<usize>,
     /// The encoded `Hunk` that has not been handed to h2 in full yet, because
     /// the flow-control window ran out mid-frame.
     pending_write: Bytes,
@@ -237,10 +227,10 @@ impl GrpcStream {
             uplink,
             write_wait: None,
             unread,
+            demand: super::mobile::Demand::default(),
             read_charge,
             decoder: HunkDecoder::new(mode),
-            pending_read: Vec::new(),
-            pending_read_pos: 0,
+            pending_read: 0..0,
             pending_write: Bytes::new(),
             accepted: None,
             accepted_input: None,
@@ -306,21 +296,40 @@ impl GrpcStream {
         }
         self.decoder.discard();
         self.read_charge = None;
+        self.end_reading();
+    }
+
+    fn end_reading(&mut self) {
         self.unread = None;
+        self.demand = super::mobile::Demand::default();
+    }
+
+    fn update_credit(&mut self, bytes: usize) {
+        if let (Some(unread), Some(mobile)) = (&self.unread, &self.driver.mobile) {
+            self.demand.record(bytes);
+            let estimate = self.demand.estimate(mobile, unread);
+            let (_, extra) = unread.consumed_with_estimate(bytes, estimate);
+            if extra > 0 {
+                // A reset may take the downlink lock during gate evaluation.
+                let mut downlink = self.downlink.lock().unwrap_or_else(|e| e.into_inner());
+                if let Downlink::Reading(recv) = &mut *downlink {
+                    let _ = recv.flow_control().grant_capacity(extra);
+                }
+            }
+        }
     }
 
     fn deliver(&mut self, output: &mut ReadBuf<'_>) -> bool {
-        let remaining = &self.pending_read[self.pending_read_pos..];
-        let take = remaining.len().min(output.remaining());
+        let take = self.pending_read.len().min(output.remaining());
         if take == 0 {
             return false;
         }
 
-        output.put_slice(&remaining[..take]);
-        self.pending_read_pos += take;
-        if self.pending_read_pos == self.pending_read.len() {
-            self.pending_read = Vec::new();
-            self.pending_read_pos = 0;
+        let start = self.pending_read.start;
+        output.put_slice(self.decoder.slice(start..start + take));
+        self.pending_read.start += take;
+        if self.pending_read.is_empty() {
+            self.decoder.delivered();
             if let Some(charge) = &mut self.read_charge {
                 charge.shrink_to(self.decoder.retained());
             }
@@ -514,7 +523,7 @@ impl GrpcStream {
         // `Downlink`.
         let trailers = ready!(recv.poll_trailers(cx));
         drop(downlink);
-        self.unread = None;
+        self.end_reading();
         let trailers =
             trailers.map_err(|error| h2_io_error("could not read the gRPC trailers", &error))?;
 
@@ -577,7 +586,7 @@ impl GrpcStream {
     fn finish_downlink(&mut self) -> io::Result<()> {
         // A half-open upload can outlive the complete response. Once
         // trailers arrive no receive credit is needed, even on failure.
-        self.unread = None;
+        self.end_reading();
         // Checked before the status because it is the more precise complaint:
         // grpc-go turns an EOF inside a message into `io.ErrUnexpectedEOF`
         // rather than letting it pass as the end of the stream
@@ -834,7 +843,7 @@ impl AsyncRead for GrpcStream {
                 return Poll::Ready(Ok(()));
             }
 
-            match this.decoder.next_payload().map_err(|reason| {
+            match this.decoder.next_range().map_err(|reason| {
                 if this.unread.is_some() {
                     this.reject_mobile_downlink(reason.clone());
                 }
@@ -846,21 +855,14 @@ impl AsyncRead for GrpcStream {
                 // `AsyncRead` means EOF, so it must never reach the caller —
                 // ask for the next message instead.
                 Some(payload) if payload.is_empty() => {
+                    this.decoder.delivered();
                     if let Some(charge) = &mut this.read_charge {
                         charge.shrink_to(this.decoder.retained());
                     }
                     continue;
                 }
                 Some(payload) => {
-                    if let Some(charge) = &mut this.read_charge {
-                        let needed = this.decoder.retained() + payload.capacity();
-                        if !charge.try_grow(needed.saturating_sub(charge.bytes())) {
-                            return Poll::Ready(Err(this.fail_budget()));
-                        }
-                        charge.shrink_to(needed);
-                    }
                     this.pending_read = payload;
-                    this.pending_read_pos = 0;
                     continue;
                 }
                 None => {}
@@ -905,42 +907,34 @@ impl AsyncRead for GrpcStream {
                     // Move the chunk under the decoder's quota *before*
                     // returning h2 credit. Waiting for the whole Hunk first
                     // would deadlock on a Hunk larger than the opening window.
-                    if let Some(charge) = &mut this.read_charge {
-                        if !this.decoder.push_charged(&chunk, charge) {
-                            drop(downlink);
-                            return Poll::Ready(Err(this.fail_budget()));
+                    let direct = this
+                        .decoder
+                        .whole_hunk(&chunk)
+                        .filter(|payload| payload.len() <= output.remaining());
+                    if direct.is_none() {
+                        if let Some(charge) = &mut this.read_charge {
+                            if !this.decoder.push_charged(&chunk, charge) {
+                                drop(downlink);
+                                return Poll::Ready(Err(this.fail_budget()));
+                            }
+                        } else {
+                            this.decoder.push(&chunk);
                         }
-                    } else {
-                        this.decoder.push(&chunk);
                     }
                     recv.flow_control()
                         .release_capacity(chunk.len())
                         .map_err(|error| h2_io_error("could not release the window", &error))?;
                     drop(downlink);
-                    if let Some(unread) = &this.unread {
-                        let estimate = this
-                            .driver
-                            .mobile
-                            .as_ref()
-                            .expect("only mobile streams have an unread gate")
-                            .estimate
-                            .load(std::sync::atomic::Ordering::Relaxed);
-                        let (_, extra) =
-                            unread.consumed_with_estimate(chunk.len(), estimate as usize);
-                        if extra > 0 {
-                            // A reset may take the downlink lock during gate evaluation.
-                            let mut downlink =
-                                this.downlink.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Downlink::Reading(recv) = &mut *downlink {
-                                let _ = recv.flow_control().grant_capacity(extra);
-                            }
-                        }
-                    }
+                    this.update_credit(chunk.len());
                     this.downlink_carried_data = true;
+                    if let Some(payload) = direct {
+                        output.put_slice(payload);
+                        return Poll::Ready(Ok(()));
+                    }
                 }
                 Some(Err(error)) => {
                     drop(downlink);
-                    this.unread = None;
+                    this.end_reading();
                     if !this.the_reset_behind_a_trailers_only_response(&error) {
                         return Poll::Ready(Err(h2_io_error("downlink failed", &error)));
                     }
@@ -1057,6 +1051,11 @@ impl AsyncWrite for GrpcStream {
         } else {
             Bytes::from(encode_hunk(input))
         };
+        if this.unread.is_some() && this.demand.upload(input.len()) && this.downlink_carried_data {
+            // A short response can precede a large synchronous write. Give
+            // an echoing peer room even while the next read waits for us.
+            this.update_credit(0);
+        }
         this.pending_write = frame;
         this.pending_write_started = false;
         this.accepted = Some(input.len());

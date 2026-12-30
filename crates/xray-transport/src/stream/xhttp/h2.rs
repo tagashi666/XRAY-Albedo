@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{ready, Context, Poll, Waker};
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use futures_util::FutureExt;
 use h2::client::{self, ResponseFuture, SendRequest};
 use h2::{FlowControl, Ping, PingPong, Reason, RecvStream, SendStream};
@@ -1408,12 +1408,10 @@ impl H2PendingResponse {
                     // The connection gets back the credit of what is dropped
                     // here, and of what the stream withheld: the reader that
                     // would have returned it may never read again.
-                    let dropped: usize = guard.chunks.iter().map(Bytes::len).sum();
+                    let dropped = guard.discard();
                     if let Some(flow) = flow.as_mut() {
                         let _ = flow.release_capacity(dropped + withheld);
                     }
-                    guard.chunks.clear();
-                    guard.block = BytesMut::new();
                     guard.end = Some(ReceivedEnd::Failed(
                         "HTTP/2 response reset: its reader took nothing while the read gate was closed"
                             .to_owned(),
@@ -1472,9 +1470,10 @@ const RECEIVED_BLOCK_SIZE: usize = 16 * 1024;
 /// [`drain_response`].
 #[derive(Debug, Default)]
 struct ReceivedBody {
+    /// The first frame and sealed blocks. A burst of many tiny DATA
+    /// frames must not retain a separate queue entry per frame.
     chunks: VecDeque<Bytes>,
-    /// The rest of the block the last waiting frame was copied into; empty
-    /// whenever nothing waits, so an idle response holds no block.
+    /// Unsealed tail, readable immediately even before the block is full.
     block: BytesMut,
     end: Option<ReceivedEnd>,
     reader: Option<Waker>,
@@ -1484,30 +1483,59 @@ impl ReceivedBody {
     /// Queues a frame for the reader. One that has to wait behind others is
     /// copied out of h2's read buffer, end to end into shared blocks.
     fn push(&mut self, chunk: Bytes) {
-        if self.chunks.is_empty() {
+        if self.chunks.is_empty() && self.block.is_empty() {
             self.chunks.push_back(chunk);
             return;
         }
         let mut data = &chunk[..];
         while !data.is_empty() {
-            if self.block.capacity() == self.block.len() {
+            if self.block.capacity() == 0 {
                 self.block = BytesMut::with_capacity(RECEIVED_BLOCK_SIZE);
             }
             let take = (self.block.capacity() - self.block.len()).min(data.len());
             self.block.extend_from_slice(&data[..take]);
             data = &data[take..];
-            self.chunks.push_back(self.block.split().freeze());
+            if self.block.len() == self.block.capacity() {
+                self.chunks
+                    .push_back(std::mem::take(&mut self.block).freeze());
+            }
         }
     }
 
-    /// The next frame for the reader. With nothing left waiting, the block
-    /// goes too: the frames still in it keep it only as long as they live.
-    fn pop(&mut self) -> Option<Bytes> {
-        let chunk = self.chunks.pop_front();
-        if self.chunks.is_empty() {
-            self.block = BytesMut::new();
+    /// Drain one batch under a single lock. A partial read leaves the
+    /// remaining bytes visible to the reset handler, including the tail.
+    fn read_into(&mut self, output: &mut ReadBuf<'_>) -> usize {
+        let before = output.remaining();
+        while output.remaining() > 0 {
+            if let Some(chunk) = self.chunks.front_mut() {
+                let take = chunk.len().min(output.remaining());
+                output.put_slice(&chunk[..take]);
+                if take == chunk.len() {
+                    self.chunks.pop_front();
+                } else {
+                    chunk.advance(take);
+                }
+            } else if !self.block.is_empty() {
+                let take = self.block.len().min(output.remaining());
+                output.put_slice(&self.block[..take]);
+                if take == self.block.len() {
+                    self.block = BytesMut::new();
+                } else {
+                    self.block.advance(take);
+                }
+                break;
+            } else {
+                break;
+            }
         }
-        chunk
+        before - output.remaining()
+    }
+
+    fn discard(&mut self) -> usize {
+        let count = self.block.len() + self.chunks.iter().map(Bytes::len).sum::<usize>();
+        self.chunks = VecDeque::new();
+        self.block = BytesMut::new();
+        count
     }
 }
 
@@ -1685,30 +1713,13 @@ impl AsyncRead for H2ResponseBody {
             )));
         }
 
-        let mut copied = 0;
-        loop {
-            let Some(received) = this.received.as_ref() else {
-                this.eof = true;
-                break;
-            };
-            let mut guard = lock_received(received);
-            if let Some(chunk) = guard.pop() {
-                let take = chunk.len().min(output.remaining());
-                output.put_slice(&chunk[..take]);
-                copied += take;
-                // Keep the tail visible to the reset handler. It must drop
-                // this allocation and release its flow credit with the rest.
-                if take < chunk.len() {
-                    guard.chunks.push_front(chunk.slice(take..));
-                }
-                if output.remaining() == 0 {
-                    break;
-                }
-                continue;
-            }
-            if copied > 0 {
-                break;
-            }
+        let Some(received) = this.received.as_ref() else {
+            this.eof = true;
+            return Poll::Ready(Ok(()));
+        };
+        let mut guard = lock_received(received);
+        let copied = guard.read_into(output);
+        if copied == 0 {
             match guard.end.take() {
                 Some(ReceivedEnd::Trailers(trailers)) => {
                     drop(guard);
@@ -1735,35 +1746,34 @@ impl AsyncRead for H2ResponseBody {
             }
         }
 
-        if copied > 0 {
-            // The stream may withhold part of what was read, or get back
-            // what it withheld (see `read_gate::regulate`).
-            let (returned, grant) = match &this.unread {
-                Some(unread) => unread.consumed(copied),
-                None => (copied, 0),
-            };
-            let release = match this.flow.as_mut() {
-                Some(flow) => {
-                    let released = if returned > 0 {
-                        flow.release_capacity(returned)
-                    } else {
-                        Ok(())
-                    };
-                    if grant > 0 {
-                        let _ = flow.grant_capacity(grant);
-                    }
-                    released
+        drop(guard);
+        // The stream may withhold part of what was read, or get back
+        // what it withheld (see `read_gate::regulate`).
+        let (returned, grant) = match &this.unread {
+            Some(unread) => unread.consumed(copied),
+            None => (copied, 0),
+        };
+        let release = match this.flow.as_mut() {
+            Some(flow) => {
+                let released = if returned > 0 {
+                    flow.release_capacity(returned)
+                } else {
+                    Ok(())
+                };
+                if grant > 0 {
+                    let _ = flow.grant_capacity(grant);
                 }
-                None => Ok(()),
-            };
-            if let Err(source) = release {
-                return Poll::Ready(Err(
-                    this.fail(format!("HTTP/2 response flow control failed: {source}"))
-                ));
+                released
             }
-            if let Some(bdp) = &this.bdp {
-                bdp.record_data(copied);
-            }
+            None => Ok(()),
+        };
+        if let Err(source) = release {
+            return Poll::Ready(Err(
+                this.fail(format!("HTTP/2 response flow control failed: {source}"))
+            ));
+        }
+        if let Some(bdp) = &this.bdp {
+            bdp.record_data(copied);
         }
         Poll::Ready(Ok(()))
     }
@@ -1885,26 +1895,47 @@ mod tests {
             body.push(Bytes::copy_from_slice(frame));
         }
         // The first frame passes through; the next five (35 KiB) are copied
-        // end to end into three 16 KiB blocks, two of them split at a block's
-        // end.
-        let copied: Vec<Bytes> = body.chunks.iter().skip(1).cloned().collect();
-        assert_eq!(copied.len(), 7);
-        assert_eq!(
-            copied[1].as_ptr(),
-            copied[0].as_ptr().wrapping_add(7 * 1024),
-            "frames share a block"
-        );
-        let mut read = Vec::new();
-        while let Some(chunk) = body.pop() {
-            read.extend_from_slice(&chunk);
-        }
-        assert_eq!(read, frames.concat());
+        // end to end into two full 16 KiB blocks and an unsealed tail.
+        assert_eq!(body.chunks.len(), 3);
+        assert_eq!(body.chunks[1].len(), RECEIVED_BLOCK_SIZE);
+        assert_eq!(body.chunks[2].len(), RECEIVED_BLOCK_SIZE);
+        assert_eq!(body.block.len(), 3 * 1024);
+        let mut bytes = vec![0; 48 * 1024];
+        let mut output = ReadBuf::new(&mut bytes);
+        assert_eq!(body.read_into(&mut output), 42 * 1024);
+        assert_eq!(output.filled(), frames.concat());
         assert_eq!(body.block.capacity(), 0, "an idle body holds no block");
         // A frame larger than a block is split over blocks.
         body.push(Bytes::from_static(b"first"));
         body.push(Bytes::from(vec![9u8; 40 * 1024]));
-        assert_eq!(body.chunks.len(), 1 + 3);
+        assert_eq!(body.chunks.len(), 1 + 2);
+        assert_eq!(body.block.len(), 8 * 1024);
         assert!(body.chunks.iter().all(|c| c.len() <= RECEIVED_BLOCK_SIZE));
+    }
+
+    #[test]
+    fn tiny_data_frames_use_one_entry_per_block_and_refund_the_partial_tail() {
+        let mut body = ReceivedBody::default();
+        let count = 2 * RECEIVED_BLOCK_SIZE + 100;
+        for _ in 0..count {
+            body.push(Bytes::from_static(b"x"));
+        }
+        assert_eq!(body.chunks.len(), 3);
+        let mut bytes = vec![0; count - 30];
+        let mut output = ReadBuf::new(&mut bytes);
+        assert_eq!(body.read_into(&mut output), count - 30);
+        assert!(output.filled().iter().all(|&b| b == b'x'));
+        // A new frame must stay behind the partially consumed tail.
+        body.push(Bytes::from_static(b"yyy"));
+        let mut buf = [0; 31];
+        assert_eq!(body.read_into(&mut ReadBuf::new(&mut buf)), 31);
+        assert_eq!(&buf[..30], &[b'x'; 30]);
+        assert_eq!(buf[30], b'y');
+        body.push(Bytes::from(vec![0; RECEIVED_BLOCK_SIZE]));
+        assert_eq!(body.discard(), 2 + RECEIVED_BLOCK_SIZE);
+        assert_eq!(body.discard(), 0);
+        assert_eq!(body.block.capacity(), 0);
+        assert_eq!(body.chunks.capacity(), 0);
     }
 
     fn config(window: Option<u32>) -> XhttpConfig {

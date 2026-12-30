@@ -291,7 +291,17 @@ pub(crate) async fn h2_handshake(
     let budget = Budget::current();
     let mobile = Mobile::acquire(&budget)?;
     let (stream_limit, connection_window) = if mobile.is_some() {
-        super::mobile::windows(&budget)
+        let (stream, connection) = super::mobile::windows(&budget);
+        // Explicit windows keep the original four-stream connection
+        // window and update cadence. Only automatic BDP needs more room.
+        (
+            stream,
+            if config.initial_windows_size == 0 {
+                connection
+            } else {
+                stream * 4
+            },
+        )
     } else {
         (grpc_bdp_limit(memory_class()), CONNECTION_WINDOW_SIZE)
     };
@@ -300,9 +310,16 @@ pub(crate) async fn h2_handshake(
     if mobile.is_some() {
         // The socket gate already bounds all unread DATA across this Core.
         // Return connection credit on arrival, keeping stream credit tied
-        // to reads. Otherwise four full streams can exhaust the window before
-        // the gate closes and the stalled-reader watch can run.
-        builder.refund_on_arrival(connection_window / 2);
+        // to reads. Batch acknowledgements without forcing a full-rate
+        // stream to wait for half the connection window on each round trip.
+        builder.refund_on_arrival(
+            connection_window
+                / if config.initial_windows_size == 0 {
+                    8
+                } else {
+                    2
+                },
+        );
     }
     let initial = if mobile.is_some() && config.initial_windows_size == 0 {
         super::mobile::initial(&budget)
@@ -313,9 +330,8 @@ pub(crate) async fn h2_handshake(
         builder
             .initial_window_size(initial)
             .stream_window_update_threshold(8 << 10);
-        // A duplex call may write a batch after reading only a short reply.
-        // A small first credit increase prevents a responding peer from
-        // blocking on the reply while the caller is still writing the batch.
+        // The first grant is deferred until the call shows bulk demand.
+        // Quiet calls stay at their negotiated opening window.
         if let Some(mobile) = &mobile {
             mobile.estimate.store(128 << 10, Ordering::Relaxed);
         }

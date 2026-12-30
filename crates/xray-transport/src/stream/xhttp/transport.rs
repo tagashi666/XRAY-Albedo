@@ -61,14 +61,9 @@ const PACKET_RESPONSE_CAP_FALLBACK: usize = 1;
 const MAX_PACKET_RESPONSE_TASKS: usize = 256;
 const MAX_H1_IDLE_UPLOAD_STREAMS: usize = 256;
 const HTTP_MULTIPLEXED_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-// Quinn 0.11 exposes a blocking `open_bi` future but no public getter or
-// non-consuming probe for the peer's remaining outbound stream budget. Until
-// that capacity can be reserved without consuming an HTTP request stream, one
-// active request per pooled H3 connection is the only fail-safe policy: a
-// peer advertising MAX_STREAMS_BIDI=1 must not deadlock stream-up's persistent
-// downlink against its upload. The H3 engine itself remains concurrent; this
-// conservative transport-pool bound trades extra QUIC connections for
-// progress against low-limit peers.
+// Ordinary checkouts stay isolated. Under heavy mobile fanout a second
+// GET can use the real opener as a nonblocking capacity probe. Packet
+// uploads probe only other upload connections, never the download leg.
 const H3_REQUESTS_PER_CONNECTION: usize = 1;
 
 pub type XhttpDialFuture =
@@ -939,14 +934,13 @@ impl XhttpTransport {
                 (opening, vec![checkout.activity])
             }
             XhttpHttpVersion::Http3 => {
-                let checkout = client.h3_client(dial.http3()?, H3Leg::Download).await?;
                 let request = h3_request(&prepared.request, &self.endpoint, None)?;
-                let pending = checkout.client.start_fixed(request, Bytes::new()).await?;
+                let (pending, activity) = client.h3_pool.open_get(dial.http3()?, request).await?;
                 let opening: OpenReadFuture = Box::pin(async move {
                     let response = pending.open().await?;
                     Ok(h3_response_reader(response, auto_gzip))
                 });
-                (opening, vec![checkout.activity])
+                (opening, vec![activity])
             }
         };
         let (reader, opener) = spawn_deferred_reader(opening, failure, Arc::clone(client));
@@ -1353,13 +1347,6 @@ impl XhttpTransport {
     ) -> Result<(), XhttpTransportError> {
         let body = take_fixed_packet_body(&mut prepared.request, prepared.reservation.take())?;
         let auto_gzip = prepared.auto_gzip;
-        let checkout = match client.h3_client(dial, H3Leg::Upload).await {
-            Ok(checkout) => checkout,
-            Err(error) => {
-                let _ = uploaded.send(Err(StoredFailure::from_error(&error)));
-                return Err(error);
-            }
-        };
         let request = match h3_request(&prepared.request, &self.endpoint, Some(body.len())) {
             Ok(request) => request,
             Err(error) => {
@@ -1368,11 +1355,10 @@ impl XhttpTransport {
             }
         };
         drop(prepared);
-        let (mut upload, pending) =
-            match checkout.client.start_with_packet(request, Some(body)).await {
+        let (mut upload, pending, _activity) =
+            match client.h3_pool.open_packet(dial, request, body).await {
                 Ok(exchange) => exchange,
                 Err(error) => {
-                    let error = XhttpTransportError::Http3(error);
                     let _ = uploaded.send(Err(StoredFailure::from_error(&error)));
                     return Err(error);
                 }
@@ -3281,6 +3267,110 @@ struct H3Checkout {
 }
 
 impl H3Pool {
+    // Packet-up starts a new POST as soon as the previous body is sent.
+    // Reuse a warm connection while its status is pending, but only when
+    // the peer can open the real request stream immediately. A blocked
+    // open falls back before writing any HEADERS. Never retry a write.
+    async fn open_packet(
+        &self,
+        dial: XhttpH3Dial,
+        request: Request<()>,
+        body: Bytes,
+    ) -> Result<
+        (
+            super::h3::H3Upload,
+            super::h3::H3PendingResponse,
+            ConnectionActivityLease,
+        ),
+        XhttpTransportError,
+    > {
+        if self.budget.is_mobile() {
+            let busy = {
+                let state = self.state.lock().await;
+                state
+                    .connections
+                    .iter()
+                    .filter(|entry| {
+                        entry.lifecycle.pool_idle.as_ref().is_some_and(|idle| {
+                            matches!(
+                                idle.pool,
+                                IdlePool::H3 {
+                                    leg: H3Leg::Upload,
+                                    ..
+                                }
+                            )
+                        }) && entry.client.is_live()
+                    })
+                    .min_by_key(|entry| entry.lifecycle.active())
+                    .filter(|entry| entry.lifecycle.active() == 1)
+                    .map(|entry| H3Checkout {
+                        client: entry.client.clone(),
+                        activity: entry.lifecycle.checkout(),
+                    })
+            };
+            if let Some(checkout) = busy {
+                if let Some((upload, response)) = checkout
+                    .client
+                    .try_paired_packet(request.clone(), body.clone())
+                    .await?
+                {
+                    return Ok((upload, response, checkout.activity));
+                }
+            }
+        }
+        let checkout = self.client(dial, H3Leg::Upload).await?;
+        let (upload, response) = checkout
+            .client
+            .start_with_packet(request, Some(body))
+            .await?;
+        Ok((upload, response, checkout.activity))
+    }
+
+    async fn pair_candidate(&self) -> Option<H3Checkout> {
+        if !self.budget.is_mobile()
+            || H3Slots::for_core(&self.budget)
+                .downloads
+                .available_permits()
+                > mobile_connection_limit(&self.budget) / 4
+        {
+            return None;
+        }
+        let state = self.state.lock().await;
+        let entry = state.connections.iter().find(|entry| {
+            entry.lifecycle.active() == 1
+                && entry.lifecycle.pool_idle.as_ref().is_some_and(|idle| {
+                    matches!(
+                        idle.pool,
+                        IdlePool::H3 {
+                            leg: H3Leg::Download,
+                            ..
+                        }
+                    )
+                })
+                && entry.client.is_live()
+                && entry.client.can_pair()
+        })?;
+        Some(H3Checkout {
+            client: entry.client.clone(),
+            activity: entry.lifecycle.checkout(),
+        })
+    }
+
+    async fn open_get(
+        &self,
+        dial: XhttpH3Dial,
+        request: Request<()>,
+    ) -> Result<(super::h3::H3PendingResponse, ConnectionActivityLease), XhttpTransportError> {
+        if let Some(checkout) = self.pair_candidate().await {
+            if let Some(response) = checkout.client.try_paired_get(request.clone()).await? {
+                return Ok((response, checkout.activity));
+            }
+        }
+        let checkout = self.client(dial, H3Leg::Download).await?;
+        let response = checkout.client.start_fixed(request, Bytes::new()).await?;
+        Ok((response, checkout.activity))
+    }
+
     fn new(clock: XhttpClock, idle_timeout: Duration, budget: Budget) -> Self {
         Self {
             budget,
@@ -3331,10 +3421,14 @@ impl H3Pool {
                 let now = (self.clock)();
                 state.connections.retain(|entry| {
                     entry.client.is_live()
-                        && (entry.lifecycle.is_active() || entry.lifecycle.idle_for(now) < timeout)
+                        && (entry.lifecycle.is_active()
+                            || (entry.client.reusable_after_idle()
+                                && entry.lifecycle.idle_for(now) < timeout))
                 });
                 if let Some(entry) = state.connections.iter().find(|entry| {
                     !entry.lifecycle.is_active()
+                        // The last lease may have ended since retain().
+                        && entry.client.reusable_after_idle()
                         && entry
                             .lifecycle
                             .pool_idle

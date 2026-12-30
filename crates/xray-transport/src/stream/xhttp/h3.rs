@@ -4,6 +4,7 @@
 //! endpoint, optionally hopping its UDP carrier across configured ports.
 //! Connection-pool policy belongs above this layer.
 
+use std::cell::Cell;
 use std::fmt;
 use std::future::{poll_fn, Future};
 use std::io;
@@ -19,6 +20,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use futures_util::task::AtomicWaker;
 use h3::client;
 use h3::error::Code;
+use h3::quic::{self, ConnectionErrorIncoming, StreamErrorIncoming};
 use http::{HeaderMap, Method, Request, StatusCode};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Endpoint, EndpointConfig, TransportConfig, VarInt};
@@ -54,7 +56,7 @@ const XRAY_MAX_CONNECTION_RECEIVE_WINDOW: u64 = 15 * 1024 * 1024;
 const CONNECTION_FLOW_CONTROL_MULTIPLIER: f64 = 1.5;
 /// Datagrams an XHTTP H3 or DoQ endpoint reads per receive call.
 ///
-/// Every XHTTP H3 request owns a QUIC connection and its own endpoint, and
+/// Most XHTTP H3 requests own a QUIC connection and its own endpoint, and
 /// quinn sized each endpoint's receive buffer for 32 datagrams. With UDP GRO
 /// on Linux and Android a datagram holds up to 64 segments, so the buffer
 /// took 2.9 MiB, and when datagrams queue up the kernel writes up to 64 KiB
@@ -73,9 +75,114 @@ const CONSTRAINED_XHTTP_RECEIVE_BATCH: usize = 1;
 /// SETTINGS_MAX_FIELD_SECTION_SIZE when `MaxResponseHeaderBytes` is unset.
 const QUIC_GO_MAX_FIELD_SECTION_SIZE: u64 = 10 << 20;
 
-type H3SendRequest = client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+type H3SendRequest = client::SendRequest<XhttpOpener, Bytes>;
 type H3SendHalf = client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 type H3RecvHalf = client::RequestStream<h3_quinn::RecvStream, Bytes>;
+
+// Probe the actual request stream, never an extra stream. Only a Pending
+// *before* opening a bidi stream is retryable. Once opened, even a Pending
+// write of HEADERS must continue on the same connection.
+struct PairAttempt {
+    upload: bool,
+    driver: Arc<H3ConnectionDriver>,
+    unavailable: Cell<bool>,
+}
+
+impl Drop for PairAttempt {
+    fn drop(&mut self) {
+        self.driver.pair_opening.store(false, Ordering::Release);
+    }
+}
+
+tokio::task_local! { static PAIR: PairAttempt; }
+
+struct XhttpConnection(h3_quinn::Connection);
+
+#[derive(Clone)]
+pub(crate) struct XhttpOpener(h3_quinn::OpenStreams);
+
+impl quic::Connection<Bytes> for XhttpConnection {
+    type RecvStream = h3_quinn::RecvStream;
+    type OpenStreams = XhttpOpener;
+
+    fn opener(&self) -> Self::OpenStreams {
+        XhttpOpener(quic::Connection::<Bytes>::opener(&self.0))
+    }
+
+    fn poll_accept_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Self::RecvStream, ConnectionErrorIncoming>> {
+        quic::Connection::<Bytes>::poll_accept_recv(&mut self.0, cx)
+    }
+
+    fn poll_accept_bidi(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Self::BidiStream, ConnectionErrorIncoming>> {
+        quic::Connection::<Bytes>::poll_accept_bidi(&mut self.0, cx)
+    }
+}
+
+impl quic::OpenStreams<Bytes> for XhttpConnection {
+    type BidiStream = h3_quinn::BidiStream<Bytes>;
+    type SendStream = h3_quinn::SendStream<Bytes>;
+
+    fn poll_open_bidi(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Self::BidiStream, StreamErrorIncoming>> {
+        quic::OpenStreams::<Bytes>::poll_open_bidi(&mut self.0, cx)
+    }
+
+    fn poll_open_send(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Self::SendStream, StreamErrorIncoming>> {
+        quic::OpenStreams::<Bytes>::poll_open_send(&mut self.0, cx)
+    }
+
+    fn close(&mut self, code: Code, reason: &[u8]) {
+        quic::OpenStreams::<Bytes>::close(&mut self.0, code, reason);
+    }
+}
+
+impl quic::OpenStreams<Bytes> for XhttpOpener {
+    type BidiStream = h3_quinn::BidiStream<Bytes>;
+    type SendStream = h3_quinn::SendStream<Bytes>;
+
+    fn poll_open_bidi(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Self::BidiStream, StreamErrorIncoming>> {
+        let mut open = || quic::OpenStreams::<Bytes>::poll_open_bidi(&mut self.0, cx);
+        match PAIR.try_with(|pair| {
+            let result = if pair.upload {
+                // Both response bodies are drained by independent workers.
+                // Never share POSTs with a long-lived GET.
+                open()
+            } else {
+                pair.driver.poll_pair(&mut open)
+            };
+            pair.unavailable.set(result.is_pending());
+            result
+        }) {
+            Ok(result) => result,
+            Err(_) => open(),
+        }
+    }
+
+    fn poll_open_send(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Self::SendStream, StreamErrorIncoming>> {
+        quic::OpenStreams::<Bytes>::poll_open_send(&mut self.0, cx)
+    }
+
+    fn close(&mut self, code: Code, reason: &[u8]) {
+        quic::OpenStreams::<Bytes>::close(&mut self.0, code, reason);
+    }
+}
 
 /// QUIC versions understood by XHTTP configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -705,6 +812,8 @@ impl Drop for CarrierFollower {
 }
 
 struct H3ConnectionDriver {
+    live_gets: AtomicU64,
+    pair_opening: AtomicBool,
     endpoint: Endpoint,
     connection: quinn::Connection,
     send_window: XhttpSendWindow,
@@ -714,8 +823,62 @@ struct H3ConnectionDriver {
 }
 
 impl H3ConnectionDriver {
-    fn update_send_window(&self) {
-        self.send_window.update(&self.connection);
+    fn poll_pair<T>(
+        &self,
+        open: impl FnOnce() -> Poll<Result<T, StreamErrorIncoming>>,
+    ) -> Poll<Result<T, StreamErrorIncoming>> {
+        let window = &self.receive_window;
+        let mut tuning = lock_unpoisoned(&window.tuning);
+        if self.live_gets.load(Ordering::Acquire) != 1 || tuning.stream > 40 << 10 {
+            return Poll::Pending;
+        }
+        if tuning.pair.is_some() {
+            // A short second GET ended while the first stayed open. Its
+            // credit is still booked. Probe MAX_STREAMS again on each
+            // replacement, without ever growing either window.
+            return open();
+        }
+        let Some(mobile) = &window.mobile else {
+            return Poll::Pending;
+        };
+        let credit = lock_unpoisoned(mobile);
+        // Freeze both stream windows under the tuning lock. Leave an
+        // additional opening for control frames and connection updates.
+        // A quiet stream keeps its 8 KiB opening. Its sibling and the
+        // control reserve together cost another 16 KiB. A reader that
+        // already grew retains its larger window on both streams.
+        let stream = tuning.stream;
+        let connection = 2 * stream + MOBILE_INITIAL_CREDIT;
+        if connection > window.max_connection || credit.budget.under_pressure() {
+            return Poll::Pending;
+        }
+        // Debit only receive-growth capacity. Neither the startup credit
+        // for independent dials nor the POST pool may fund a paired GET.
+        let extra = connection.saturating_sub(tuning.connection) as u32;
+        let Some(space) = [
+            &credit.pool.downloads,
+            &credit.pool.bulk,
+            &credit.pool.surplus,
+        ]
+        .into_iter()
+        .find_map(|pool| Arc::clone(pool).try_acquire_many_owned(extra).ok()) else {
+            return Poll::Pending;
+        };
+        let Some(held) = credit.budget.try_reserve(Category::H3, extra as usize) else {
+            return Poll::Pending;
+        };
+        let result = open();
+        if matches!(&result, Poll::Ready(Ok(_))) {
+            tuning.pair = Some((held, space));
+            tuning.connection = connection;
+            tuning.stream = stream;
+            self.connection.set_receive_window(varint(connection));
+            self.connection.set_stream_receive_window(varint(stream));
+        }
+        result
+    }
+    fn update_send_window(&self, body_len: Option<u64>) {
+        self.send_window.update(&self.connection, body_len);
     }
 
     fn record_download(&self, bytes: usize) {
@@ -725,7 +888,9 @@ impl H3ConnectionDriver {
     }
 
     fn record_caught_up(&self) {
-        self.receive_window.on_caught_up();
+        if self.receive_window.mobile.is_none() {
+            self.receive_window.on_caught_up();
+        }
     }
 }
 
@@ -779,13 +944,12 @@ impl QuicSendWindow {
     }
 }
 
-// Each pool member gets startup credit in both directions. Keep half of
-// the category available for new handshakes, including a GET's paired POST.
-// The other half funds growth after actual progress. Windows are credit,
-// not measured resident bytes, and must stay booked until the driver drops.
+// Most long-lived connections carry a GET with only headers to send. Keep
+// their inbound opening, but fund substantial request bodies separately.
+// Windows must stay booked until the driver drops, even for an idle GET.
 const MOBILE_INITIAL_CREDIT: u64 = 8 * 1024;
+const MOBILE_INITIAL_SEND: u64 = 4 * 1024;
 
-// Half the category remains dedicated to handshake windows at all times.
 fn mobile_window_limit(budget: &Budget) -> u64 {
     (budget.limit(Category::H3) / 8) as u64
 }
@@ -794,10 +958,14 @@ pub(super) fn mobile_connection_limit(budget: &Budget) -> usize {
     budget.limit(Category::H3) / (4 * MOBILE_INITIAL_CREDIT as usize)
 }
 
-// One GET and up to four concurrent POSTs can be live for each of
-// eight active flows. Idle connections may still own their credit.
+// At full admission the 12 KiB opening per connection uses 3/8 of
+// the category. Of the remaining 5/8, protect an opening for 40 GETs
+// (16 paused alongside 24 downloading), a second grant for 24 readers
+// and independent space for 32 POSTs. Only then compete for surplus.
 struct GrowthPool {
+    quick: Arc<Semaphore>,
     downloads: Arc<Semaphore>,
+    bulk: Arc<Semaphore>,
     uploads: Arc<Semaphore>,
     surplus: Arc<Semaphore>,
 }
@@ -806,7 +974,9 @@ struct MobileCredit {
     budget: Budget,
     held: Reservation,
     pool: Arc<GrowthPool>,
+    quick: Option<OwnedSemaphorePermit>,
     download: Option<OwnedSemaphorePermit>,
+    bulk: Option<OwnedSemaphorePermit>,
     upload: Option<OwnedSemaphorePermit>,
     surplus: Option<OwnedSemaphorePermit>,
     send: u64,
@@ -815,15 +985,17 @@ struct MobileCredit {
 
 impl MobileCredit {
     fn new(budget: Budget, receive: u64) -> Result<Self, H3Error> {
-        let send = MOBILE_INITIAL_CREDIT;
+        let send = MOBILE_INITIAL_SEND;
         let held = budget
             .try_reserve(Category::H3, (send + receive) as usize)
             .ok_or(H3Error::BudgetExhausted)?;
         let pool = budget.shared(|| {
             let part = budget.limit(Category::H3) / 8;
             Arc::new(GrowthPool {
-                downloads: Arc::new(Semaphore::new(part * 2)),
-                uploads: Arc::new(Semaphore::new(part)),
+                quick: Arc::new(Semaphore::new(8)),
+                downloads: Arc::new(Semaphore::new(part * 5 / 4)),
+                bulk: Arc::new(Semaphore::new(part * 3 / 2)),
+                uploads: Arc::new(Semaphore::new(part * 5 / 4)),
                 surplus: Arc::new(Semaphore::new(part)),
             })
         });
@@ -831,12 +1003,28 @@ impl MobileCredit {
             budget,
             held,
             pool,
+            quick: None,
             download: None,
+            bulk: None,
             upload: None,
             surplus: None,
             send,
             receive,
         })
+    }
+
+    fn short_response_grant(&mut self, wanted: u64) -> u64 {
+        if self.download.is_some() {
+            return self.receive;
+        }
+        let Ok(slot) = self.pool.quick.clone().try_acquire_owned() else {
+            return self.receive;
+        };
+        let received = self.grant(false, wanted);
+        if self.download.is_some() {
+            self.quick = Some(slot);
+        }
+        received
     }
 
     fn grant(&mut self, send: bool, wanted: u64) -> u64 {
@@ -846,24 +1034,31 @@ impl MobileCredit {
             &mut self.receive
         };
         let ceiling = mobile_window_limit(&self.budget);
-        // The handshake credit is already booked separately. Reserving
-        // the entire upload pool for eight POSTs stranded the next wave
-        // at its 8 KiB handshake window until the earlier drivers retired.
-        let share = MOBILE_INITIAL_CREDIT + if send { ceiling / 32 } else { ceiling / 8 };
-        let (pool, held, maximum) = if *current >= share {
-            (&self.pool.surplus, &mut self.surplus, ceiling)
-        } else if send {
-            (&self.pool.uploads, &mut self.upload, share)
+        let first = MOBILE_INITIAL_CREDIT + ceiling / 32;
+        let bulk = first + ceiling / 16;
+        let post = MOBILE_INITIAL_SEND + ceiling * 5 / 128;
+        let (pool, held, maximum) = if send && *current < post {
+            (&self.pool.uploads, &mut self.upload, post)
+        } else if !send && *current < first {
+            (&self.pool.downloads, &mut self.download, first)
+        } else if !send && *current < bulk {
+            (&self.pool.bulk, &mut self.bulk, bulk)
         } else {
-            (&self.pool.downloads, &mut self.download, share)
+            (
+                &self.pool.surplus,
+                &mut self.surplus,
+                ceiling.min(*current * 2),
+            )
         };
-        // The first sample can use the basic share in a single step.
-        // Grow beyond it only as additional application progress arrives.
-        let target = wanted.min(maximum).min((*current * 2).max(share));
+        let target = wanted.min(maximum);
         if target <= *current || self.budget.under_pressure() {
             return wanted.min(*current);
         }
-        let delta = (target - *current) as u32;
+        // A final incomplete doubling still represents useful bandwidth.
+        let delta = (target - *current).min(pool.available_permits() as u64) as u32;
+        if delta == 0 {
+            return *current;
+        }
         let Ok(permit) = Arc::clone(pool).try_acquire_many_owned(delta) else {
             return *current;
         };
@@ -874,8 +1069,8 @@ impl MobileCredit {
             Some(extra) => extra.merge(permit),
             None => *held = Some(permit),
         }
-        *current = target;
-        target
+        *current += u64::from(delta);
+        *current
     }
 }
 
@@ -922,7 +1117,7 @@ impl XhttpSendWindow {
         mobile: Option<Arc<Mutex<MobileCredit>>>,
     ) -> Self {
         let initial = if mobile.is_some() {
-            MOBILE_INITIAL_CREDIT
+            MOBILE_INITIAL_SEND
         } else {
             XHTTP_MIN_SEND_WINDOW
         };
@@ -949,11 +1144,35 @@ impl XhttpSendWindow {
 
     /// Called after another sample of uploaded bytes, never from an idle
     /// timer: a quiet connection stops counting against the others' shares.
-    fn update(&self, connection: &quinn::Connection) {
-        let cwnd = connection.stats().path.cwnd;
+    fn update(&self, connection: &quinn::Connection, body_len: Option<u64>) {
         let target = if let Some(credit) = &self.mobile {
-            lock_unpoisoned(credit).grant(true, cwnd.saturating_mul(2).max(128 << 10))
+            // A small fixed POST never needs more than its entire body
+            // plus room for HEADERS. Do not retain a larger allocation
+            // behind a status response or while the connection is idle.
+            let current = self.window.load(Ordering::Relaxed);
+            let cap = body_len
+                .unwrap_or(u64::MAX)
+                .saturating_add(MOBILE_INITIAL_SEND);
+            if cap <= current {
+                return;
+            }
+            let wanted = if current < 128 << 10 {
+                128 << 10
+            } else {
+                connection.stats().path.cwnd.saturating_mul(2).max(current)
+            };
+            // Concurrent packet workers may be polling the same connection.
+            // Publish credit under its lock, so the smaller grant never wins
+            // a race with a later, larger grant.
+            let mut credit = lock_unpoisoned(credit);
+            let target = credit.grant(true, wanted.min(cap));
+            if target > self.window.load(Ordering::Relaxed) {
+                connection.set_send_window(target);
+                self.window.store(target, Ordering::Relaxed);
+            }
+            return;
         } else {
+            let cwnd = connection.stats().path.cwnd;
             let uploading = XHTTP_UPLOADS.mark(&self.period, std::time::Instant::now());
             xhttp_send_window(cwnd, uploading, self.class)
         };
@@ -1091,6 +1310,7 @@ struct XhttpReceiveWindow {
 }
 
 struct ReceiveTuning {
+    pair: Option<(Reservation, OwnedSemaphorePermit)>,
     /// The auto-tuned stream window.
     stream: u64,
     connection: u64,
@@ -1177,6 +1397,7 @@ impl XhttpReceiveWindow {
             caught_up: AtomicBool::new(false),
             period: AtomicU64::new(0),
             tuning: Mutex::new(ReceiveTuning {
+                pair: None,
                 stream: initial_stream,
                 connection: initial_connection,
                 share: u64::MAX,
@@ -1197,6 +1418,31 @@ impl XhttpReceiveWindow {
     /// stream window too quickly.
     fn on_read(&self, bytes: usize, connection: &quinn::Connection) {
         let bytes = bytes as u64;
+        if let Some(credit) = &self.mobile {
+            // A short probe followed by silence must not acquire permanent
+            // bulk credit. Sample actual payload (not HEADERS) in batches.
+            // On mobile the connection reservation already bounds this
+            // stream, so desktop share resampling and RTT checks per grant
+            // can be skipped while opening.
+            const SAMPLE: u64 = 4 * 1024;
+            if !self.tunes || self.unsampled.fetch_add(bytes, Ordering::Relaxed) + bytes <= SAMPLE {
+                return;
+            }
+            let mut tuning = lock_unpoisoned(&self.tuning);
+            let bytes = self.unsampled.swap(0, Ordering::Relaxed);
+            if bytes > 0 {
+                let old = tuning.connection;
+                let stream = tuning.stream;
+                self.tune_mobile(&mut tuning, bytes, credit, || connection.rtt());
+                if tuning.connection > old {
+                    connection.set_receive_window(varint(tuning.connection));
+                }
+                if tuning.stream > stream {
+                    connection.set_stream_receive_window(varint(tuning.stream));
+                }
+            }
+            return;
+        }
         let sample = self.unsampled.fetch_add(bytes, Ordering::Relaxed) + bytes
             >= XHTTP_RECEIVE_SAMPLE_BYTES;
         if !sample && !self.tunes {
@@ -1207,13 +1453,8 @@ impl XhttpReceiveWindow {
         // sample first.
         if sample && self.unsampled.swap(0, Ordering::Relaxed) >= XHTTP_RECEIVE_SAMPLE_BYTES {
             let now = std::time::Instant::now();
-            let share = if self.mobile.is_some() {
-                // A Core's reserved connection window already bounds this stream.
-                tuning.connection
-            } else {
-                let downloading = XHTTP_DOWNLOADS.mark(&self.period, now);
-                xhttp_stream_receive_share(downloading, self.max_stream, self.class)
-            };
+            let downloading = XHTTP_DOWNLOADS.mark(&self.period, now);
+            let share = xhttp_stream_receive_share(downloading, self.max_stream, self.class);
             tuning.resample(
                 share,
                 self.caught_up.swap(false, Ordering::Relaxed),
@@ -1235,6 +1476,45 @@ impl XhttpReceiveWindow {
         self.caught_up.store(true, Ordering::Relaxed);
     }
 
+    fn tune_mobile(
+        &self,
+        tuning: &mut ReceiveTuning,
+        bytes: u64,
+        credit: &Mutex<MobileCredit>,
+        rtt: impl FnOnce() -> Duration,
+    ) {
+        if tuning.pair.is_some() || tuning.stream >= self.max_stream.min(self.max_connection) {
+            return;
+        }
+        tuning.read += bytes;
+        let progress = tuning.read - tuning.epoch_offset;
+        if progress < tuning.stream / 2 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        // A long wait between the handshake and the first body byte says
+        // nothing about throughput. Give readers their two protected shares
+        // first. Require sustained progress for any surplus beyond those.
+        // Short probes (a 16–20 KiB response plus framing) that then
+        // remain open must not take all the credit before the downloads
+        // arrive. Only eight such probes can use a first share. The test
+        // and acquisition are serialized by the semaphore's try_acquire.
+        let opening = tuning.stream < 64 << 10;
+        if opening || now.duration_since(tuning.epoch_start) < rtt().saturating_mul(2) {
+            let wanted = self.max_stream.min(self.max_connection);
+            let mut credit = lock_unpoisoned(credit);
+            let granted = if tuning.read <= 24 * 1024 {
+                credit.short_response_grant(wanted)
+            } else {
+                credit.grant(false, wanted)
+            };
+            tuning.connection = tuning.connection.max(granted);
+            tuning.stream = tuning.stream.max(granted.min(self.max_stream));
+        }
+        tuning.epoch_start = now;
+        tuning.epoch_offset = tuning.read;
+    }
+
     fn tune(&self, tuning: &mut ReceiveTuning, bytes: u64, connection: &quinn::Connection) {
         if tuning.stream >= self.max_stream && tuning.connection >= self.max_connection {
             return;
@@ -1251,25 +1531,12 @@ impl XhttpReceiveWindow {
         }
         let now = std::time::Instant::now();
         let fraction = in_epoch as f64 / tuning.stream as f64;
-        let opening = self.mobile.is_some() && tuning.stream < 64 * 1024;
-        if (opening || now.duration_since(tuning.epoch_start) < rtt.mul_f64(4.0 * fraction))
+        if now.duration_since(tuning.epoch_start) < rtt.mul_f64(4.0 * fraction)
             && tuning.stream < self.max_stream
         {
-            let next = if opening && tuning.read >= MOBILE_INITIAL_CREDIT {
-                256 << 10
-            } else {
-                tuning.stream * 2
-            };
-            tuning.stream = next.min(self.max_stream);
+            tuning.stream = (tuning.stream * 2).min(self.max_stream);
             let wanted = ((tuning.stream as f64 * CONNECTION_FLOW_CONTROL_MULTIPLIER) as u64)
                 .min(self.max_connection);
-            let wanted = if let Some(credit) = &self.mobile {
-                let granted = lock_unpoisoned(credit).grant(false, wanted);
-                tuning.stream = tuning.stream.min(granted);
-                granted
-            } else {
-                wanted
-            };
             if wanted > tuning.connection {
                 tuning.connection = wanted;
                 connection.set_receive_window(varint(wanted));
@@ -1305,6 +1572,72 @@ impl Drop for H3ConnectionDriver {
 }
 
 impl H3Client {
+    pub(super) async fn try_paired_get(
+        &self,
+        request: Request<()>,
+    ) -> Result<Option<H3PendingResponse>, H3Error> {
+        if request.method() != Method::GET
+            || request.headers().contains_key(http::header::CONTENT_LENGTH)
+        {
+            return Ok(None);
+        }
+        self.probe(false, self.start_fixed(request, Bytes::new()))
+            .await
+    }
+
+    pub(super) async fn try_paired_packet(
+        &self,
+        request: Request<()>,
+        body: Bytes,
+    ) -> Result<Option<(H3Upload, H3PendingResponse)>, H3Error> {
+        self.probe(true, self.start_with_packet(request, Some(body)))
+            .await
+    }
+
+    async fn probe<T>(
+        &self,
+        upload: bool,
+        exchange: impl Future<Output = Result<T, H3Error>>,
+    ) -> Result<Option<T>, H3Error> {
+        // The original lease can disappear while HEADERS are being written.
+        if self.driver.pair_opening.swap(true, Ordering::AcqRel) {
+            return Ok(None);
+        }
+        tokio::pin!(exchange);
+        PAIR.scope(
+            PairAttempt {
+                upload,
+                driver: Arc::clone(&self.driver),
+                unavailable: Cell::new(false),
+            },
+            poll_fn(|cx| {
+                let result = exchange.as_mut().poll(cx);
+                if PAIR.with(|pair| pair.unavailable.get()) {
+                    Poll::Ready(Ok(None))
+                } else {
+                    result.map(|response| response.map(Some))
+                }
+            }),
+        )
+        .await
+    }
+
+    pub(super) fn can_pair(&self) -> bool {
+        let tuning = lock_unpoisoned(&self.driver.receive_window.tuning);
+        self.driver.live_gets.load(Ordering::Acquire) == 1
+            && !self.driver.pair_opening.load(Ordering::Acquire)
+            && tuning.stream <= 40 << 10
+    }
+
+    // A previous opening may still be unwinding after the caller cancelled.
+    // Never let a retired stream overlap the next pair. A paired endpoint
+    // has fixed windows and retires when both leases have ended.
+    pub(super) fn reusable_after_idle(&self) -> bool {
+        self.driver.live_gets.load(Ordering::Acquire) == 0
+            && lock_unpoisoned(&self.driver.receive_window.tuning)
+                .pair
+                .is_none()
+    }
     /// A handle that opens request streams on the connection, for callers
     /// that read every status themselves, such as XDRIVE's storages.
     pub(crate) fn request_sender(&self) -> H3SendRequest {
@@ -1361,7 +1694,9 @@ impl H3Client {
             && !request.headers().contains_key(http::header::CONTENT_LENGTH)
         {
             let (mut send, recv, shared) = self.start_exchange(request).await?;
+            self.driver.live_gets.fetch_add(1, Ordering::AcqRel);
             let download = Box::new(Download {
+                driver: Arc::clone(&self.driver),
                 recv,
                 data_done: false,
                 complete: false,
@@ -1430,7 +1765,14 @@ impl H3Client {
             .and_then(|value| value.parse::<u64>().ok());
         let (send, recv, shared) = self.start_exchange(request).await?;
         let upload_status = Arc::new(UploadWorkerStatus::new());
-        let (upload, upload_reader) = tokio::io::duplex(MAX_UPLOAD_DATA_BYTES);
+        // Packet-up already owns its complete body. Its handle only
+        // waits for shutdown, never writes through the duplex buffers.
+        let capacity = if packet.is_some() {
+            1
+        } else {
+            MAX_UPLOAD_DATA_BYTES
+        };
+        let (upload, upload_reader) = tokio::io::duplex(capacity);
         let (upload_finished, upload_completion) = oneshot::channel();
         let (response_headers, response_waiter) = oneshot::channel();
         let (response_body, body_waiter) = mpsc::channel(RESPONSE_QUEUE_DEPTH);
@@ -1514,11 +1856,15 @@ pub async fn connect_h3(config: H3ConnectConfig) -> Result<H3Client, H3Error> {
     // quinn's `finish` reports a stopped stream as success.
     let (mut h3_connection, send_request) = client::builder()
         .max_field_section_size(QUIC_GO_MAX_FIELD_SECTION_SIZE)
-        .build(h3_quinn::Connection::new(connection.clone()))
+        .build(XhttpConnection(h3_quinn::Connection::new(
+            connection.clone(),
+        )))
         .await
         .map_err(H3Error::Http3Connection)?;
     let task = tokio::spawn(async move { poll_fn(|cx| h3_connection.poll_close(cx)).await });
     let driver = Arc::new(H3ConnectionDriver {
+        live_gets: AtomicU64::new(0),
+        pair_opening: AtomicBool::new(false),
         endpoint,
         connection,
         send_window,
@@ -1757,7 +2103,7 @@ pub(crate) async fn connect_quic_transport_with_datagrams(
         let budget = Budget::current();
         if budget.is_mobile() {
             config.quic.apply_xhttp_limits(&budget);
-            initial_send = MOBILE_INITIAL_CREDIT;
+            initial_send = MOBILE_INITIAL_SEND;
         }
     }
     let diagnostics = config.quic.diagnostics()?;
@@ -2285,6 +2631,16 @@ async fn drive_upload(
             };
         }
 
+        // A DATA frame can exceed the opening send window. Grow before
+        // enqueueing it, otherwise the first complete frame waits for
+        // several ACKs before the normal post-write sampler can run.
+        if read >= MOBILE_INITIAL_SEND as usize
+            && shared.driver.send_window.mobile.is_some()
+            && shared.driver.send_window.window.load(Ordering::Relaxed)
+                < read as u64 + MOBILE_INITIAL_SEND
+        {
+            shared.driver.update_send_window(expected_content_length);
+        }
         let sent = tokio::select! {
             biased;
             () = cancelled(&mut cancellation) => Err(H3Error::Cancelled),
@@ -2301,7 +2657,7 @@ async fn drive_upload(
         since_window_sample += read;
         if since_window_sample >= shared.driver.send_window.sample_bytes() {
             since_window_sample = 0;
-            shared.driver.update_send_window();
+            shared.driver.update_send_window(expected_content_length);
         }
     };
 
@@ -2329,6 +2685,7 @@ enum ResponseSource {
 }
 
 struct Download {
+    driver: Arc<H3ConnectionDriver>,
     recv: H3RecvHalf,
     data_done: bool,
     complete: bool,
@@ -2340,6 +2697,7 @@ impl Drop for Download {
         if !self.complete {
             self.recv.stop_sending(Code::H3_REQUEST_CANCELLED);
         }
+        self.driver.live_gets.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -2963,6 +3321,58 @@ mod mobile_tests {
     use super::*;
 
     #[test]
+    fn mobile_h3_short_responses_do_not_starve_a_later_download_wave() {
+        for budget in [Budget::mobile(), Budget::low_memory()] {
+            let mut quic = H3QuicConfig::default();
+            quic.apply_xhttp_limits(&budget);
+            let make_reader = || {
+                let window = quic.receive_window(MemoryClass::Constrained);
+                let credit =
+                    Mutex::new(MobileCredit::new(budget.clone(), MOBILE_INITIAL_CREDIT).unwrap());
+                (window, credit)
+            };
+            let probe = |(window, credit): &(XhttpReceiveWindow, Mutex<MobileCredit>)| {
+                let mut tuning = lock_unpoisoned(&window.tuning);
+                // Include the proxy response prefix in the delivered bytes.
+                window.tune_mobile(&mut tuning, 16 * 1024 + 2, credit, || Duration::ZERO);
+                window.tune_mobile(&mut tuning, 4 * 1024, credit, || Duration::ZERO);
+                tuning.stream
+            };
+            let quiet: Vec<_> = (0..100).map(|_| make_reader()).collect();
+            let mut quick = 0;
+            for reader in &quiet {
+                quick += usize::from(probe(reader) > MOBILE_INITIAL_CREDIT);
+            }
+            assert_eq!(quick, 8);
+            let active: Vec<_> = (0..24).map(|_| make_reader()).collect();
+            for reader in &active {
+                assert_eq!(probe(reader), MOBILE_INITIAL_CREDIT);
+                let (window, credit) = reader;
+                let mut tuning = lock_unpoisoned(&window.tuning);
+                for _ in 0..2 {
+                    window.tune_mobile(&mut tuning, 32 * 1024, credit, || Duration::ZERO);
+                }
+                assert_eq!(
+                    tuning.stream,
+                    MOBILE_INITIAL_CREDIT + mobile_window_limit(&budget) * 3 / 32
+                );
+            }
+            let posts: Vec<_> = (0..32)
+                .map(|_| {
+                    let mut post =
+                        MobileCredit::new(budget.clone(), MOBILE_INITIAL_CREDIT).unwrap();
+                    assert!(post.grant(true, 128 << 10) >= 24 << 10);
+                    post
+                })
+                .collect();
+            assert!(budget.snapshot().used <= budget.limit(Category::H3));
+            drop((active, quiet, posts));
+            assert_eq!(budget.snapshot().used, 0);
+            assert!(probe(&make_reader()) > MOBILE_INITIAL_CREDIT);
+        }
+    }
+
+    #[test]
     fn mobile_h3_one_active_reader_can_exceed_the_old_fixed_share() {
         for budget in [Budget::mobile(), Budget::low_memory()] {
             let mut reader = MobileCredit::new(budget.clone(), MOBILE_INITIAL_CREDIT).unwrap();
@@ -2970,22 +3380,22 @@ mod mobile_tests {
                 reader.grant(false, 8 << 20);
             }
             assert_eq!(reader.receive, mobile_window_limit(&budget));
-            let mut siblings: Vec<_> = (0..32)
+            let mut siblings: Vec<_> = (0..39)
                 .map(|_| MobileCredit::new(budget.clone(), MOBILE_INITIAL_CREDIT).unwrap())
                 .collect();
             for (index, sibling) in siblings.iter_mut().enumerate() {
                 for _ in 0..10 {
-                    if index < 15 {
-                        sibling.grant(false, 8 << 20);
+                    sibling.grant(false, 8 << 20);
+                    if index < 32 {
+                        sibling.grant(true, 8 << 20);
                     }
-                    sibling.grant(true, 8 << 20);
                 }
-                if index < 15 {
-                    assert!(
-                        sibling.receive >= MOBILE_INITIAL_CREDIT + mobile_window_limit(&budget) / 8
-                    );
+                let part = mobile_window_limit(&budget);
+                let floor = if index < 23 { part * 3 / 32 } else { part / 32 };
+                assert!(sibling.receive >= MOBILE_INITIAL_CREDIT + floor);
+                if index < 32 {
+                    assert!(sibling.send >= MOBILE_INITIAL_SEND + part * 5 / 128);
                 }
-                assert!(sibling.send >= MOBILE_INITIAL_CREDIT + mobile_window_limit(&budget) / 32);
             }
             drop((reader, siblings));
             assert_eq!(budget.snapshot().used, 0);
@@ -3012,13 +3422,16 @@ mod mobile_tests {
                     })
                     .collect();
                 let initial = budget.snapshot().used;
-                assert_eq!(initial, 40 * 2 * MOBILE_INITIAL_CREDIT as usize);
+                assert_eq!(
+                    initial,
+                    40 * (MOBILE_INITIAL_CREDIT + MOBILE_INITIAL_SEND) as usize
+                );
                 budget.set_pressure(true);
                 assert_eq!(clients[0].grant(false, 1 << 20), MOBILE_INITIAL_CREDIT);
                 budget.set_pressure(false);
                 assert_eq!(
                     clients[0].grant(false, 1 << 20),
-                    MOBILE_INITIAL_CREDIT + mobile_window_limit(&budget) / 8
+                    MOBILE_INITIAL_CREDIT + mobile_window_limit(&budget) / 32
                 );
                 for client in &mut clients {
                     for _ in 0..10 {

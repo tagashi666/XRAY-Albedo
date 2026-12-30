@@ -2305,6 +2305,187 @@ async fn mobile_h3_packet_upload_and_stalled_download_are_independent() {
 }
 
 #[tokio::test]
+async fn mobile_packet_posts_probe_peer_capacity_before_sending_headers() {
+    use xray_transport::mobile_budget::Budget;
+    for (limit, expected) in [(1, 3), (2, 2)] {
+        let budget = Budget::mobile();
+        let (tls, addr, server) = server_with_transport_options(None, Some(limit), None).await;
+        let dials = Arc::new(AtomicUsize::new(0));
+        let dial = h3_network_dial(tls, addr, dials.clone());
+        let transport = budget
+            .sync_scope(|| xhttp_h3_transport(XhttpModeSelection::PacketUp, unlimited_xmux(), 4));
+        timeout(DEADLINE, async {
+            let mut flow = transport.open_stream_with_h3_dial(dial).await.unwrap();
+            let (get, mut download) = server.accept().await;
+            assert_eq!(get.method(), Method::GET);
+            assert!(drain_request(&mut download).await.unwrap().is_empty());
+            download
+                .send_response(response(StatusCode::OK))
+                .await
+                .unwrap();
+            let mut waiting = Vec::new();
+            for payload in [b"abcd", b"efgh"] {
+                flow.write_all(payload).await.unwrap();
+                let (post, mut upload) = server.accept().await;
+                assert_eq!(post.method(), Method::POST);
+                assert_eq!(
+                    drain_request(&mut upload).await.unwrap(),
+                    payload.as_slice()
+                );
+                waiting.push(upload);
+            }
+            assert_eq!(dials.load(Ordering::Acquire), expected);
+            for mut post in waiting.into_iter().rev() {
+                post.send_response(response(StatusCode::OK)).await.unwrap();
+                post.finish().await.unwrap();
+            }
+            flow.shutdown().await.unwrap();
+            download.finish().await.unwrap();
+            assert_eq!(flow.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+        })
+        .await
+        .expect("a POST blocked on the previous response");
+    }
+}
+
+#[tokio::test]
+async fn mobile_h3_busy_gets_share_only_real_peer_capacity_without_stalling_a_sibling() {
+    use xray_transport::mobile_budget::Budget;
+    for peer_limit in [1, 2, 3] {
+        let budget = Budget::low_memory();
+        let (tls, addr, server) = server_with_transport_options(None, Some(peer_limit), None).await;
+        let dials = Arc::new(AtomicUsize::new(0));
+        let dial = h3_network_dial(tls, addr, dials.clone());
+        let transport = budget.sync_scope(|| {
+            xhttp_h3_transport(XhttpModeSelection::PacketUp, unlimited_xmux(), 4096)
+        });
+        // LowMemory admits 128 GET connections and begins pairing when
+        // 40 slots remain. Keep the oldest reader stalled after growing.
+        let mut held = Vec::new();
+        let mut replies = Vec::new();
+        let mut first = None;
+        for i in 0..88 {
+            let mut reader = transport
+                .open_stream_with_h3_dial(dial.clone())
+                .await
+                .unwrap();
+            let (get, mut response_stream) = server.accept().await;
+            assert_eq!(get.method(), Method::GET);
+            assert!(drain_request(&mut response_stream)
+                .await
+                .unwrap()
+                .is_empty());
+            response_stream
+                .send_response(response(StatusCode::OK))
+                .await
+                .unwrap();
+            if i == 0 {
+                first = Some(tokio::spawn(async move {
+                    response_stream
+                        .send_data(Bytes::from(vec![7; 512 << 10]))
+                        .await
+                        .unwrap();
+                    response_stream.finish().await.unwrap();
+                }));
+                let mut prefix = [0; 6 << 10];
+                timeout(DEADLINE, reader.read_exact(&mut prefix))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(prefix.iter().all(|&b| b == 7));
+            } else {
+                replies.push(response_stream);
+            }
+            held.push(reader);
+        }
+        assert_eq!(dials.load(Ordering::Acquire), 88);
+        let before = budget.snapshot().used;
+        let mut sibling = timeout(DEADLINE, transport.open_stream_with_h3_dial(dial.clone()))
+            .await
+            .expect("opening another GET waited for the paused reader")
+            .unwrap();
+        assert_eq!(
+            dials.load(Ordering::Acquire),
+            if peer_limit == 1 { 89 } else { 88 }
+        );
+        let booked = budget.snapshot().used;
+        if peer_limit == 1 {
+            assert_eq!(
+                booked - before,
+                12 << 10,
+                "a failed pairing must return its reservation"
+            );
+        }
+        let (get, mut reply) = server.accept().await;
+        assert_eq!(get.method(), Method::GET);
+        assert!(drain_request(&mut reply).await.unwrap().is_empty());
+        reply.send_response(response(StatusCode::OK)).await.unwrap();
+        let sending = tokio::spawn(async move {
+            reply
+                .send_data(Bytes::from(vec![9; 512 << 10]))
+                .await
+                .unwrap();
+            reply.finish().await.unwrap();
+        });
+        let mut bytes = Vec::new();
+        timeout(DEADLINE, sibling.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, vec![9; 512 << 10]);
+        sending.await.unwrap();
+        if peer_limit >= 2 {
+            assert_eq!(
+                budget.snapshot().used,
+                booked,
+                "paired windows must not regrow"
+            );
+        }
+        drop(sibling);
+        if peer_limit == 3 {
+            // There is room for a third stream ID even if the credit
+            // update retiring the previous GET is still in flight.
+            let mut next = timeout(DEADLINE, transport.open_stream_with_h3_dial(dial))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(dials.load(Ordering::Acquire), 88);
+            assert_eq!(budget.snapshot().used, booked);
+            let (get, mut reply) = server.accept().await;
+            assert_eq!(get.method(), Method::GET);
+            assert!(drain_request(&mut reply).await.unwrap().is_empty());
+            reply.send_response(response(StatusCode::OK)).await.unwrap();
+            reply
+                .send_data(Bytes::from_static(b"second"))
+                .await
+                .unwrap();
+            reply.finish().await.unwrap();
+            let mut bytes = Vec::new();
+            timeout(DEADLINE, next.read_to_end(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(bytes, b"second");
+        }
+        let mut tail = Vec::new();
+        timeout(DEADLINE, held[0].read_to_end(&mut tail))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tail, vec![7; (512 - 6) << 10]);
+        first.unwrap().await.unwrap();
+        drop((held, replies, transport));
+        timeout(DEADLINE, async {
+            while budget.snapshot().used != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("paired credit leaked");
+    }
+}
+
+#[tokio::test]
 async fn mobile_h3_paired_requests_progress_and_idle_pool_expires_without_a_new_request() {
     check_peer_stream_limit_one(true).await;
 }
