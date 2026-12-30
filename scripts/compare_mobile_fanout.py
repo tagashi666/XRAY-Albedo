@@ -95,6 +95,7 @@ class Scene:
 
     async def chat(self, when):
         await asyncio.sleep(when - time.monotonic())
+        opened = time.monotonic()
         writer = None
         try:
             async with asyncio.timeout(3):
@@ -105,7 +106,7 @@ class Scene:
                 if await reader.readexactly(20480) != token * 2560:
                     self.errors.append("bad chat response")
                     return False
-                return True
+                return (time.monotonic() - opened) * 1000
         except (OSError, asyncio.IncompleteReadError):
             return False
         finally:
@@ -116,7 +117,8 @@ class Scene:
         start = time.monotonic()
         data, *chats = await asyncio.gather(self.wave(seconds, down, up),
             *(self.chat(start + i / 5) for i in range(5 * seconds)))
-        data.update(chat=sum(chats), requested_chat=len(chats))
+        latencies = sorted(round(ms, 2) for ms in chats if ms is not False)
+        data.update(chat=len(latencies), requested_chat=len(chats), chat_ms=latencies)
         return data
 
     async def stream(self, index, kind, paced):
@@ -186,7 +188,7 @@ class Scene:
                 if counts:
                     row[label] = dict(mbps=round(8 * sum(counts) / elapsed / 1e6, 2),
                                       active=sum(n > 0 for n in counts), total=len(counts),
-                                      verified_bytes=sum(counts))
+                                      verified_bytes=sum(counts), bytes_per_stream=counts)
             return row
         finally:
             for task in jobs.values():
@@ -270,15 +272,17 @@ if __name__ == "__main__":
     parser.add_argument("--exchange", type=int, default=16384, choices=(8, 1024, 16384, 20480))
     parser.add_argument("--seconds", type=int, default=8, choices=range(1, 61))
     parser.add_argument("--disable-parrot", action="store_true")
+    parser.add_argument("--relay-mtu", type=int, choices=(1500, 65536), default=65536,
+                        help="loopback MTU in the private namespace, independent of the TUN MTU")
     args = parser.parse_args()
     args.engine = args.engine.resolve(strict=True)
     args.go = args.go.resolve(strict=True)
     tun.isolate()
-    subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+    subprocess.run(["ip", "link", "set", "lo", "mtu", str(args.relay_mtu), "up"], check=True)
     os.environ.update(GOMAXPROCS="2", TOKIO_WORKER_THREADS="2")
     row = asyncio.run(run(args))
     row.update(exchange=args.exchange, scene=args.scene, mode=args.mode, profile=args.profile, engine=args.engine.name,
-               disable_parrot=args.disable_parrot, server=args.go.name,
+               disable_parrot=args.disable_parrot, server=args.go.name, relay_mtu=args.relay_mtu,
                sha256=hashlib.sha256(args.engine.read_bytes()).hexdigest(),
                server_sha256=hashlib.sha256(args.go.read_bytes()).hexdigest())
     print(json.dumps(row), flush=True)
