@@ -127,6 +127,9 @@ impl HysteriaClient {
 
 impl HysteriaTcpStream {
     fn account(&mut self, bytes: usize, upload: bool) {
+        if bytes == 0 || !self._connection.mobile {
+            return;
+        }
         let traffic = if upload {
             &mut self.uploaded
         } else {
@@ -134,9 +137,17 @@ impl HysteriaTcpStream {
         };
         let before = *traffic;
         *traffic = before.saturating_add(bytes);
-        const SAMPLE: usize = 64 * 1024;
+        // Once a transfer can have reached its full grant, keep checking
+        // for changes in pressure or fan-out, but at the desktop cadence.
+        let sample = if before < QUIC_SEND_WINDOW_SAMPLE_BYTES {
+            64 * 1024
+        } else {
+            QUIC_SEND_WINDOW_SAMPLE_BYTES
+        };
         if (before < super::mobile::BULK_THRESHOLD && *traffic >= super::mobile::BULK_THRESHOLD)
-            || before / SAMPLE != *traffic / SAMPLE
+            || (before < super::mobile::FANOUT_THRESHOLD
+                && *traffic >= super::mobile::FANOUT_THRESHOLD)
+            || before / sample != *traffic / sample
         {
             let download = (!upload).then_some((&mut self.recv, &mut self.receive_grant));
             self._connection.bulk(*traffic, download);

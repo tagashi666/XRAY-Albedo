@@ -38,6 +38,8 @@ enum Mode {
     Hold,
     /// Keep a full downlink window on every stream until the peer reads.
     StalledDownloads,
+    /// Send a bulk response and keep draining uploads on the same connection.
+    Duplex,
 }
 
 struct Mock {
@@ -170,6 +172,17 @@ impl Mock {
                             let _ = send.write_all(&vec![0x5a; 256 * 1024]).await;
                             let _ = send.finish();
                             let _ = send.stopped().await;
+                        }
+                    });
+                }
+            }
+            if matches!(mode, Mode::Duplex) {
+                while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                    tokio::spawn(async move {
+                        if send.write_all(&[0; 3]).await.is_ok() {
+                            let _ = send.write_all(&vec![0x5a; 512 * 1024]).await;
+                            let _ = send.finish();
+                            let _ = tokio::io::copy(&mut recv, &mut tokio::io::sink()).await;
                         }
                     });
                 }
@@ -495,6 +508,50 @@ async fn mobile_hy2_progress_expands_then_reuses_credit_on_a_live_client() {
         client.close();
         assert_eq!(budget.snapshot().used, 0);
     }
+}
+
+#[tokio::test]
+async fn mobile_hy2_eight_warm_downloads_leave_an_independent_upload_window() {
+    use xray_transport::mobile_budget::{Budget, Category};
+    let budget = Budget::mobile();
+    let (server, tls) = Mock::start(Mode::Duplex);
+    let mut config = server.config();
+    config.quic.chrome_parrot = true;
+    let client = budget
+        .scope(HysteriaClient::connect(config, &tls))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(30), async {
+        let mut streams = Vec::new();
+        for _ in 0..8 {
+            streams.push(client.open_tcp(&target()).await.unwrap());
+        }
+        let mut block = vec![0; 64 * 1024];
+        // Progress in lockstep so all eight stream grants overlap and the
+        // connection reaches its high-water mark before any reader sees FIN.
+        for _ in 0..8 {
+            for stream in &mut streams {
+                stream.read_exact(&mut block).await.unwrap();
+                assert!(block.iter().all(|&b| b == 0x5a));
+            }
+        }
+        for stream in &mut streams {
+            assert_eq!(stream.read(&mut block).await.unwrap(), 0);
+        }
+        let warmed = budget.snapshot().used;
+        assert!(warmed >= 2 * 1024 * 1024);
+        for _ in 0..8 {
+            for stream in &mut streams {
+                stream.write_all(&block).await.unwrap();
+            }
+        }
+        assert!(budget.snapshot().used >= warmed + 1024 * 1024);
+        assert!(budget.snapshot().peak <= budget.limit(Category::Hy2));
+    })
+    .await
+    .unwrap();
+    client.close();
+    assert_eq!(budget.snapshot().used, 0);
 }
 
 #[tokio::test]

@@ -195,7 +195,7 @@ struct RebindRequest {
 pub(super) struct Shared {
     connection: Mutex<Option<Connection>>,
     send_window: QuicSendWindow,
-    mobile: bool,
+    pub(super) mobile: bool,
     windows: Arc<Mutex<Option<super::mobile::Windows>>>,
     endpoint: Mutex<Option<Endpoint>>,
     // Last h3 SendRequest drop closes its connection. Retain it after auth.
