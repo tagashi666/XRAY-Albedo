@@ -104,11 +104,20 @@ impl DownloadDelivery {
     }
 
     #[cfg(test)]
+    pub(super) fn test_channel() -> (Self, tokio::sync::oneshot::Receiver<usize>) {
+        let (accepted, receiver) = tokio::sync::oneshot::channel();
+        (
+            Self {
+                accepted,
+                _serial: None,
+            },
+            receiver,
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn test() -> Self {
-        Self {
-            accepted: tokio::sync::oneshot::channel().0,
-            _serial: None,
-        }
+        Self::test_channel().0
     }
 }
 

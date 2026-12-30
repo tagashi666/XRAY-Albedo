@@ -12861,16 +12861,24 @@ mod tests {
         h.flow_budget_state.tcp_writers = Some(Vec::new());
         h.iface.poll(Instant::now(), &mut h.device, &mut h.sockets);
         assert!(h.sockets.next_active_handle(&mut 0).is_none());
-        let data = |generation| StackEvent::RemoteData {
-            generation,
-            handle: h.handle,
-            data: Bytes::from_static(b"first"),
-            delivery: DownloadDelivery::test(),
-        };
         let mut udp = HashMap::new();
-        for generation in [0, TcpCloseHarness::GENERATION, TcpCloseHarness::GENERATION] {
+        // A real bridge can only enqueue a second chunk after its first
+        // read filled the advertised limit and the actor granted another.
+        h.tcp_flows.get_mut(&h.handle).unwrap().remote_read_limit = TCP_DOWNLOAD_MIN_GRANT as u32;
+        for (generation, size) in [
+            (0, 5),
+            (TcpCloseHarness::GENERATION, TCP_DOWNLOAD_MIN_GRANT),
+            (TcpCloseHarness::GENERATION, 5),
+        ] {
+            let (delivery, mut grant) = DownloadDelivery::test_channel();
+            let event = StackEvent::RemoteData {
+                generation,
+                handle: h.handle,
+                data: Bytes::from(vec![1; size]),
+                delivery,
+            };
             assert!(try_apply_stack_event(
-                data(generation),
+                event,
                 &mut h.tcp_flows,
                 &mut h.flow_budget_state,
                 &mut udp,
@@ -12882,6 +12890,9 @@ mod tests {
                 h.flow_budget_state.tcp_writers.as_ref().unwrap().len(),
                 expected
             );
+            if size == TCP_DOWNLOAD_MIN_GRANT {
+                assert!(grant.try_recv().unwrap() >= 5);
+            }
         }
         assert_eq!(
             write_remote_data_to_sockets(
@@ -12889,7 +12900,7 @@ mod tests {
                 &mut h.tcp_flows,
                 &mut h.flow_budget_state
             ),
-            10
+            TCP_DOWNLOAD_MIN_GRANT + 5
         );
         assert!(h.flow_budget_state.tcp_writers.as_ref().unwrap().is_empty());
         assert_eq!(h.sockets.next_active_handle(&mut 0), Some(h.handle));
