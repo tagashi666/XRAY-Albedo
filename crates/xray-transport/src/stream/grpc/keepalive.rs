@@ -100,6 +100,8 @@ pub(super) struct WatchedIo {
     /// Dropped once the estimate stops, or absent when `initialWindowsSize`
     /// pinned the windows.
     data: Option<DataArrivals>,
+    /// The mobile read gate already parses DATA frame boundaries.
+    mobile_bdp: Option<Arc<BdpSampler>>,
     gate: Option<(Arc<ConnectionStreams>, FrameCounter, MobileRead)>,
 }
 
@@ -116,10 +118,16 @@ impl WatchedIo {
         streams: Option<Arc<ConnectionStreams>>,
     ) -> (Self, Option<Arc<LastRead>>) {
         let last_read = keepalive.map(|_| Arc::new(LastRead::new()));
+        let (data, mobile_bdp) = if streams.is_some() {
+            (None, bdp)
+        } else {
+            (bdp.map(DataArrivals::new), None)
+        };
         let watched = Self {
             io,
             last_read: last_read.clone(),
-            data: bdp.map(DataArrivals::new),
+            data,
+            mobile_bdp,
             gate: streams.map(|streams| {
                 let reader =
                     MobileRead::new(Budget::current(), Arc::clone(&streams), Category::Grpc);
@@ -176,7 +184,11 @@ impl AsyncRead for WatchedIo {
         let received = matches!(polled, Poll::Ready(Ok(()))) && output.filled().len() > before;
         if let Some((streams, counter, mobile)) = &mut this.gate {
             let data = if received {
-                counter.observe(streams, &output.filled()[before..])
+                counter.observe_with(streams, &output.filled()[before..], |len| {
+                    if let Some(sampler) = &this.mobile_bdp {
+                        sampler.record_data(len);
+                    }
+                })
             } else {
                 0
             };

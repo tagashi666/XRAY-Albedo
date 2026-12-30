@@ -782,8 +782,8 @@ impl MobileRead {
     ) -> Poll<usize> {
         const FRAME: usize = CHROMIUM_READ_FRAME_SIZE as usize;
         let batch = available.min(FRAME);
-        if self.prepaid > 0 || batch == 0 {
-            return Poll::Ready(batch.min(self.prepaid));
+        if batch <= self.prepaid {
+            return Poll::Ready(batch);
         }
         let (_, charge) = self.streams.charged.get().expect("metered connection");
         // On the common path reserve a batch plus the largest possible tail.
@@ -794,10 +794,16 @@ impl MobileRead {
             if charge
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .try_grow(wanted)
+                .try_grow(wanted - self.prepaid)
             {
                 self.prepaid = wanted;
                 return Poll::Ready(batch);
+            }
+            // A TLS record often ends a few bytes before the end of
+            // DATA. Normally the same read can finish it and start the
+            // next frame. Under pressure the prepaid tail is sufficient.
+            if self.prepaid > 0 {
+                return Poll::Ready(self.prepaid);
             }
             if counter.control_span() != 0 {
                 return Poll::Ready(batch.min(counter.control_span()));
@@ -1570,19 +1576,16 @@ fn lock_received(received: &Mutex<ReceivedBody>) -> MutexGuard<'_, ReceivedBody>
 /// reader takes at once is passed through. Flow control is unchanged: credit returns
 /// to the peer only as the reader consumes bytes.
 async fn drain_response(mut recv: RecvStream, received: Arc<Mutex<ReceivedBody>>) {
-    let end = loop {
-        let Some(first) = recv.data().await else {
-            break match recv.trailers().await {
-                Ok(trailers) => ReceivedEnd::Trailers(trailers),
-                Err(source) => {
-                    ReceivedEnd::Failed(format!("HTTP/2 response trailers failed: {source}"))
-                }
-            };
-        };
-        let mut next = Some(first);
-        let mut failure = None;
+    // Keep the real task waker installed throughout a burst. Probing with
+    // a no-op waker and then awaiting DATA repeats the h2 queue lookup
+    // and waker registration at the end of every available batch.
+    let data = poll_fn(|cx| {
+        let mut next = ready!(recv.poll_data(cx));
         let mut guard = lock_received(&received);
-        while let Some(data) = next.take() {
+        let result = loop {
+            let Some(data) = next else {
+                break Poll::Ready(Ok(()));
+            };
             match data {
                 Ok(chunk) if chunk.is_empty() => {}
                 // A response its gate reset keeps nothing more, and gives
@@ -1591,23 +1594,29 @@ async fn drain_response(mut recv: RecvStream, received: Arc<Mutex<ReceivedBody>>
                     let _ = recv.flow_control().release_capacity(chunk.len());
                 }
                 Ok(chunk) => guard.push(chunk),
-                Err(source) => {
-                    failure = Some(format!("HTTP/2 response DATA failed: {source}"));
-                    break;
-                }
+                Err(source) => break Poll::Ready(Err(source)),
             }
-            // Take frames that are already buffered without yielding, so the
-            // reader is woken once per burst. A Pending result here leaves a
-            // no-op waker that the next real poll replaces before it waits.
-            next = recv.data().now_or_never().flatten();
-        }
-        if let Some(reader) = guard.reader.take() {
+            next = match recv.poll_data(cx) {
+                Poll::Ready(data) => data,
+                Poll::Pending => break Poll::Pending,
+            };
+        };
+        let reader = guard.reader.take();
+        drop(guard);
+        if let Some(reader) = reader {
             reader.wake();
         }
-        drop(guard);
-        if let Some(failure) = failure {
-            break ReceivedEnd::Failed(failure);
-        }
+        result
+    })
+    .await;
+    let end = match data {
+        Ok(()) => match recv.trailers().await {
+            Ok(trailers) => ReceivedEnd::Trailers(trailers),
+            Err(source) => {
+                ReceivedEnd::Failed(format!("HTTP/2 response trailers failed: {source}"))
+            }
+        },
+        Err(source) => ReceivedEnd::Failed(format!("HTTP/2 response DATA failed: {source}")),
     };
     let mut guard = lock_received(&received);
     // A gate reset can race the peer's FIN. Never turn discarded DATA into
@@ -1808,6 +1817,42 @@ fn state_io_error() -> io::Error {
 mod tests {
     use super::*;
     use crate::stream::XhttpConfigInput;
+
+    #[tokio::test]
+    async fn mobile_partial_data_can_share_a_read_but_keeps_its_tail_under_pressure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for pressure in [false, true] {
+            let budget = Budget::low_memory();
+            let limit = budget.limit(Category::H2);
+            let streams = ConnectionStreams::new(ReadGate::new(limit));
+            let unread = streams.register(1);
+            let (socket, mut peer) = tokio::io::duplex(128);
+            let (mut client, _) = WatchedIo::new(
+                Box::new(socket),
+                false,
+                Some(streams),
+                Some(budget.clone()),
+                None,
+            );
+            let frame = [0, 0, 4, 0, 0, 0, 0, 0, 1, 9, 8, 7, 6];
+            peer.write_all(&frame).await.unwrap();
+            peer.write_all(&frame).await.unwrap();
+            client.read_exact(&mut [0; 10]).await.unwrap();
+            assert_eq!(budget.snapshot().used, 4);
+            let held = pressure.then(|| budget.try_reserve(Category::H2, limit - 4).unwrap());
+            let mut bytes = [0; 64];
+            let n = client.read(&mut bytes).await.unwrap();
+            assert_eq!(n, if pressure { 3 } else { 16 });
+            assert_eq!(&bytes[..3], &frame[10..]);
+            if !pressure {
+                assert_eq!(&bytes[3..n], &frame);
+            }
+            drop(held);
+            assert_eq!(budget.snapshot().used, if pressure { 4 } else { 8 });
+            drop(unread);
+            assert_eq!(budget.snapshot().used, 0);
+        }
+    }
 
     #[tokio::test]
     async fn mobile_h2_control_frames_progress_at_the_cap_and_data_waits() {

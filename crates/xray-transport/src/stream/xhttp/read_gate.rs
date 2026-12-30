@@ -889,10 +889,47 @@ impl StreamState {
             self.recent_from = now;
         }
         self.recent = (this + bytes, before);
+    }
+
+    fn account_growth(&mut self, gate: &ReadGate, bytes: usize, now: Instant) {
         if now.saturating_duration_since(self.growth_from) > GROW_WITHIN {
             self.restart_growth(now);
         }
         self.taken_since_growth += bytes;
+        // A closed gate means memory was limiting progress. Do not earn
+        // further credit for bytes read during that interval.
+        let closures = gate.closures();
+        if closures != self.closures || gate.is_closed() {
+            self.closures = closures;
+            self.ran_dry = false;
+            self.restart_growth(now);
+        }
+    }
+
+    fn grow_toward(
+        &mut self,
+        connection: &ConnectionStreams,
+        estimate: usize,
+        now: Instant,
+    ) -> Option<usize> {
+        // A first short response can precede a large, synchronous write.
+        // Further BDP growth requires consuming a full window.
+        let target = if self.taken_since_growth >= self.effective() {
+            estimate
+        } else {
+            estimate.min(128 << 10)
+        };
+        if target <= self.window
+            || self.taken_since_growth == 0
+            || self.was_reset
+            || connection.under_pressure()
+        {
+            return None;
+        }
+        let grant = connection.gate.grant(target - self.window);
+        self.window += grant;
+        self.restart_growth(now);
+        Some(grant)
     }
 
     /// Counts what the reader takes towards the next growth from now on.
@@ -1140,6 +1177,9 @@ impl ConnectionStreams {
     }
 
     pub(crate) fn refund_read(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
         if let Some((_, charge)) = self.charged.get() {
             let mut held = lock(charge);
             let remaining = held.bytes().checked_sub(bytes).expect("reserved DATA");
@@ -1322,25 +1362,25 @@ impl ConnectionStreams {
     /// DATA arrived for stream `id`: `bytes` count until its reader takes
     /// them. Nothing counts for a stream without a reader.
     fn received(&self, id: u32, bytes: usize) -> usize {
-        let mut streams = lock(&self.streams);
-        if !streams.contains_key(&id) {
-            // Avoid serializing normal traffic behind unrelated requests.
-            drop(streams);
-            let _registration = self.registration_guard();
-            streams = lock(&self.streams);
-        }
-        let Some(stream) = streams.get(&id) else {
-            return 0;
-        };
-        {
+        let record = || {
+            let streams = lock(&self.streams);
+            let stream = streams.get(&id)?;
             let mut state = lock(stream);
             if state.was_reset {
-                return 0;
+                return Some(false);
             }
             state.unread += bytes;
             self.add(bytes);
+            Some(true)
+        };
+        // A miss might race a registration. Retry only after it finishes,
+        // leaving ordinary traffic with a single lookup.
+        if !record().unwrap_or_else(|| {
+            let _registration = self.registration_guard();
+            record().unwrap_or(false)
+        }) {
+            return 0;
         }
-        drop(streams);
         if self.gate.is_closed() {
             self.gate.ensure_watch();
         }
@@ -1488,6 +1528,18 @@ impl StreamUnread {
             let taken = state.unread.min(bytes);
             state.unread -= taken;
             state.last_progress = now;
+            state.account_growth(&self.connection.gate, bytes, now);
+            if max == 0 && estimate != 0 {
+                // gRPC and fixed windows have no XHTTP standing-queue
+                // policy. They always return the bytes taken, with just
+                // the optional per-call grant on top.
+                let extra = state
+                    .grow_toward(&self.connection, estimate, now)
+                    .unwrap_or(0);
+                drop(state);
+                self.connection.release(taken);
+                return (bytes, extra);
+            }
             state.least = state.least.min(state.unread);
             state.taken += bytes;
             state.took(bytes, now);
@@ -1534,15 +1586,6 @@ impl StreamUnread {
             let (mut back, mut grant) = (0, 0);
             let effective = state.effective();
             let growth = room.saturating_sub(effective) / 2;
-            // Memory, not the window, is what holds a stream back while the
-            // gate closes: nothing grows then, and what was taken meanwhile
-            // does not count.
-            let closures = self.connection.gate.closures();
-            if closures != state.closures || self.connection.gate.is_closed() {
-                state.closures = closures;
-                state.ran_dry = false;
-                state.restart_growth(now);
-            }
             let mobile_xhttp = self.connection.gate.growth.as_ref().filter(|_| max > 0);
             let estimate = if let Some(pool) = mobile_xhttp {
                 // Only readers that consume more than a short response
@@ -1571,27 +1614,14 @@ impl StreamUnread {
             } else {
                 estimate
             };
-            // A first short response can precede a large, synchronous
-            // write. Further BDP growth requires consuming a full window.
-            let target = if state.taken_since_growth >= effective {
-                estimate
-            } else {
-                estimate.min(128 << 10)
-            };
-            if target > state.window
-                && state.taken_since_growth != 0
-                && !state.was_reset
-                && !self.connection.under_pressure()
-            {
-                grant = self.connection.gate.grant(target - state.window);
-                state.window += grant;
-                if mobile_xhttp.is_some() {
+            if let Some(extra) = state.grow_toward(&self.connection, estimate, now) {
+                grant = extra;
+                if mobile_xhttp.is_some() && grant != 0 {
                     self.connection
                         .gate
                         .load
                         .fetch_add(grant, Ordering::Relaxed);
                 }
-                state.restart_growth(now);
             } else if state.ran_dry
                 && state.taken_since_growth >= effective
                 && now.saturating_duration_since(state.growth_from) <= GROW_WITHIN
@@ -1754,8 +1784,21 @@ impl FrameCounter {
     }
 
     /// Bytes the connection just read. Returns only registered DATA.
-    pub(crate) fn observe(&mut self, connection: &ConnectionStreams, mut bytes: &[u8]) -> usize {
+    pub(crate) fn observe(&mut self, connection: &ConnectionStreams, bytes: &[u8]) -> usize {
+        self.observe_with(connection, bytes, |_| {})
+    }
+
+    /// gRPC samples a frame when its header arrives, including padding.
+    /// Its mobile path already parses these same headers for accounting.
+    pub(crate) fn observe_with(
+        &mut self,
+        connection: &ConnectionStreams,
+        mut bytes: &[u8],
+        mut on_data: impl FnMut(usize),
+    ) -> usize {
         let mut charged = 0;
+        let mut last_id = 0;
+        let mut pending = 0;
         while !bytes.is_empty() {
             if self.payload_left > 0 {
                 if self.pad_next {
@@ -1768,7 +1811,15 @@ impl FrameCounter {
                 let take = self.payload_left.min(bytes.len());
                 if let Some(id) = self.data_of {
                     let data = take.min(self.payload_left.saturating_sub(self.pad_left));
-                    charged += connection.received(id, data);
+                    // This slice cannot be handed to h2 until the entire
+                    // read is counted. Consecutive DATA frames for the
+                    // same call need only one lookup and one pair of locks.
+                    if id != last_id && pending != 0 {
+                        charged += connection.received(last_id, pending);
+                        pending = 0;
+                    }
+                    last_id = id;
+                    pending += data;
                 }
                 self.payload_left -= take;
                 bytes = &bytes[take..];
@@ -1788,8 +1839,14 @@ impl FrameCounter {
             self.payload_left = length;
             self.pad_left = 0;
             let data = h[3] == DATA_FRAME && length > 0;
+            if h[3] == DATA_FRAME {
+                on_data(length);
+            }
             self.data_of = data.then_some(id);
             self.pad_next = data && h[4] & PADDED != 0;
+        }
+        if pending != 0 {
+            charged += connection.received(last_id, pending);
         }
         charged
     }
@@ -1810,6 +1867,38 @@ mod tests {
         out.extend_from_slice(&id.to_be_bytes());
         out.extend_from_slice(payload);
         out
+    }
+
+    #[test]
+    fn arrival_samples_count_wire_frames_while_unread_counts_only_registered_data() {
+        let gate = ReadGate::new(1 << 20);
+        let conn = ConnectionStreams::new(gate.clone());
+        let first = conn.register(1);
+        let second = conn.register(3);
+        let wire = [
+            frame(DATA_FRAME, PADDED, 1, &[2, 1, 2, 0, 0]),
+            frame(6, 0, 0, &[0; 8]),
+            frame(DATA_FRAME, 0, 1, &[3; 5]),
+            frame(DATA_FRAME, 0, 3, &[]),
+            frame(DATA_FRAME, 0, 3, &[4; 17]),
+            frame(DATA_FRAME, 0, 5, &[5; 7]),
+        ]
+        .concat();
+        for part in 1..=wire.len() {
+            let mut counter = FrameCounter::default();
+            let mut samples = Vec::new();
+            let mut counted = 0;
+            for block in wire.chunks(part) {
+                counted += counter.observe_with(&conn, block, |len| samples.push(len));
+            }
+            assert_eq!(samples, [5, 5, 0, 17, 7]);
+            assert_eq!(counted, 24);
+            assert_eq!(gate.unread(), 24);
+            first.consumed(7);
+            assert_eq!(gate.unread(), 17);
+            second.consumed(17);
+            assert_eq!(gate.unread(), 0);
+        }
     }
 
     #[test]

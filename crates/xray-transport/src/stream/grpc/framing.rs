@@ -289,16 +289,40 @@ impl HunkDecoder {
     /// protobuf modes interpret a single field identically. Any tail, other
     /// fields, compression, or split prefix goes through the full decoder.
     pub(super) fn whole_hunk<'a>(&self, chunk: &'a [u8]) -> Option<&'a [u8]> {
-        if self.buffered_len() != 0 || chunk.len() < 8 || chunk[0] != 0 || chunk[5] != 0x0a {
+        if self.buffered_len() != 0 {
+            return None;
+        }
+        let range = Self::canonical_range(chunk)?;
+        (range.end == chunk.len()).then(|| &chunk[range])
+    }
+
+    /// Recognize a single field only when both the complete gRPC body
+    /// and its exact protobuf length are present. A coalesced HTTP/2 DATA
+    /// frame or a message split across many frames can use the same path.
+    fn canonical_range(chunk: &[u8]) -> Option<std::ops::Range<usize>> {
+        if chunk.len() < 8 || chunk[0] != 0 || chunk[5] != 0x0a {
             return None;
         }
         let size = u32::from_be_bytes(chunk[1..5].try_into().ok()?) as usize;
-        if size > MAX_RECEIVE_MESSAGE_SIZE || size != chunk.len() - GRPC_HEADER_LEN {
+        if !(3..=MAX_RECEIVE_MESSAGE_SIZE).contains(&size) || size > chunk.len() - GRPC_HEADER_LEN {
             return None;
         }
-        let (length, width) = read_varint(&chunk[6..]).ok()?;
-        let payload = &chunk[6 + width..];
-        (length == payload.len() as u64 && !payload.is_empty()).then_some(payload)
+        let end = GRPC_HEADER_LEN + size;
+        let (length, width) = read_varint(&chunk[6..end]).ok()?;
+        let start = 6 + width;
+        (start < end && length == (end - start) as u64).then_some(start..end)
+    }
+
+    pub(super) fn next_canonical(&mut self) -> Option<std::ops::Range<usize>> {
+        // After a large message, compact its tail and refund the spent
+        // allocation before even a small part of the next message waits.
+        if self.consumed != 0 && self.buffer.capacity() > MAX_RETAINED_DECODER_CAPACITY {
+            return None;
+        }
+        let range = Self::canonical_range(&self.buffer[self.consumed..])?;
+        let start = self.consumed + range.start;
+        self.consumed += range.end;
+        Some(start..self.consumed)
     }
 
     /// Keep a partially delivered message in the input allocation. The
@@ -306,6 +330,9 @@ impl HunkDecoder {
     /// frame containing many Hunks, advance a cursor instead of shifting
     /// the entire tail on every read.
     pub(super) fn next_range(&mut self) -> Result<Option<std::ops::Range<usize>>, String> {
+        if let Some(range) = self.next_canonical() {
+            return Ok(Some(range));
+        }
         let Some((bytes, length)) = self.parse_message()? else {
             self.compact();
             return Ok(None);
@@ -598,6 +625,40 @@ fn read_varint(bytes: &[u8]) -> Result<(u64, usize), String> {
 #[cfg(test)]
 mod memory_tests {
     use super::*;
+
+    #[test]
+    fn adjacent_single_field_hunks_keep_their_payloads_in_place_and_stop_before_errors() {
+        let first = encode_hunk(&[1; 1024]);
+        let second = encode_hunk(&[2; 300]);
+        let invalid = [0, 0, 0, 0, 3, 10, 4, 3];
+        for mode in [HunkMode::Single, HunkMode::Multi] {
+            let mut decoder = HunkDecoder::new(mode);
+            decoder.push(&first);
+            decoder.push(&second);
+            decoder.push(&invalid);
+            let a = decoder.next_range().unwrap().unwrap();
+            let b = decoder.next_canonical().unwrap();
+            assert_eq!(decoder.slice(a), &[1; 1024]);
+            assert_eq!(decoder.slice(b), &[2; 300]);
+            assert_eq!(decoder.buffer[..first.len()], first);
+            assert!(decoder.next_canonical().is_none());
+            assert_eq!(decoder.buffered_len(), invalid.len());
+            assert!(decoder.next_range().is_err());
+        }
+    }
+
+    #[test]
+    fn a_small_adjacent_hunk_cannot_keep_a_spent_large_message_alive() {
+        let mut decoder = HunkDecoder::new(HunkMode::Single);
+        decoder.push(&encode_hunk(&vec![1; 128 << 10]));
+        decoder.push(&encode_hunk(b"next"));
+        assert_eq!(decoder.next_range().unwrap().unwrap().len(), 128 << 10);
+        assert!(decoder.next_canonical().is_none());
+        decoder.delivered();
+        assert!(decoder.retained() <= MAX_RETAINED_DECODER_CAPACITY);
+        let range = decoder.next_canonical().unwrap();
+        assert_eq!(decoder.slice(range), b"next");
+    }
 
     #[test]
     fn whole_hunk_requires_one_complete_message_and_no_buffered_prefix() {

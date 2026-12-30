@@ -320,19 +320,32 @@ impl GrpcStream {
     }
 
     fn deliver(&mut self, output: &mut ReadBuf<'_>) -> bool {
-        let take = self.pending_read.len().min(output.remaining());
-        if take == 0 {
+        if self.pending_read.is_empty() || output.remaining() == 0 {
             return false;
         }
-
-        let start = self.pending_read.start;
-        output.put_slice(self.decoder.slice(start..start + take));
-        self.pending_read.start += take;
-        if self.pending_read.is_empty() {
-            self.decoder.delivered();
-            if let Some(charge) = &mut self.read_charge {
-                charge.shrink_to(self.decoder.retained());
+        loop {
+            let take = self.pending_read.len().min(output.remaining());
+            let start = self.pending_read.start;
+            output.put_slice(self.decoder.slice(start..start + take));
+            self.pending_read.start += take;
+            if !self.pending_read.is_empty() {
+                return true;
             }
+            // A burst of small Hunks is one byte stream. Drain adjacent
+            // complete fields without an extra relay iteration per field.
+            // A malformed or partial tail stays for the next poll, so an
+            // error cannot hide a valid prefix already copied to the caller.
+            if output.remaining() == 0 {
+                break;
+            }
+            let Some(next) = self.decoder.next_canonical() else {
+                break;
+            };
+            self.pending_read = next;
+        }
+        self.decoder.delivered();
+        if let Some(charge) = &mut self.read_charge {
+            charge.shrink_to(self.decoder.retained());
         }
         true
     }
