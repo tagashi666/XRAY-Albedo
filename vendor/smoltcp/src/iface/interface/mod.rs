@@ -622,6 +622,10 @@ impl Interface {
         let mut res = sockets
             .items()
             .filter_map(|item| {
+                #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+                if item.tcp_idle && sockets.tun_tcp_cache() {
+                    return None;
+                }
                 let socket_poll_at = item.socket.poll_at(&mut self.inner);
                 match item.meta.poll_at(
                     socket_poll_at,
@@ -741,7 +745,13 @@ impl Interface {
         }
 
         let mut result = PollResult::None;
+        #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+        let cache = sockets.tun_tcp_cache();
         for (index, item) in sockets.items_mut_from(self.egress_cursor.unwrap_or(0)) {
+            #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+            if cache && item.tcp_idle {
+                continue;
+            }
             if !item
                 .meta
                 .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
@@ -813,6 +823,13 @@ impl Interface {
                             Ok(())
                         });
                         if status.is_err() || !emitted {
+                            #[cfg(feature = "alloc")]
+                            if cache
+                                && status.is_ok()
+                                && socket.state() == crate::socket::tcp::State::Established
+                            {
+                                item.tcp_idle = socket.poll_at(&mut self.inner) == PollAt::Ingress;
+                            }
                             break;
                         }
                     }

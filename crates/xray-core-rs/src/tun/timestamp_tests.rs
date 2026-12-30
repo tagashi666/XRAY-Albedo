@@ -32,6 +32,7 @@ fn check_negotiation(client: IpAddress, server: IpAddress, mtu: usize, offered: 
     let mut iface = Interface::new(config, &mut device, now);
     iface.set_any_ip(true);
     let mut sockets = SocketSet::new(Vec::new());
+    sockets.enable_tun_tcp_cache();
     let mut listeners = HashMap::new();
     let endpoint = IpEndpoint::new(server, 443);
     add_tcp_listener(&mut sockets, &mut listeners, endpoint, mtu);
@@ -154,4 +155,98 @@ fn tun_tcp_timestamps_follow_ipv6_syn_and_fit_mtu() {
             offered,
         );
     }
+}
+
+#[test]
+fn tun_tcp_cached_port_rechecks_tuples_and_wakes_idle_sockets() {
+    let mut device = PacketDevice::new(1500);
+    let now = Instant::from_millis(100);
+    let mut iface = Interface::new(InterfaceConfig::new(HardwareAddress::Ip), &mut device, now);
+    iface.set_any_ip(true);
+    let mut sockets = SocketSet::new(Vec::new());
+    sockets.enable_tun_tcp_cache();
+    let mut listeners = HashMap::new();
+    let client = IpAddress::Ipv4(Ipv4Addr::new(10, 0, 0, 2));
+    let mut connect = |sockets: &mut SocketSet<'static>, last: u8| {
+        let server = IpAddress::Ipv4(Ipv4Addr::new(203, 0, 113, last));
+        let target = IpEndpoint::new(server, 443);
+        add_tcp_listener(sockets, &mut listeners, target, 1500);
+        let handle = listeners[&target].handle;
+        let mut segment = TcpRepr {
+            src_port: 48001,
+            dst_port: 443,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(500),
+            ack_number: None,
+            window_len: u16::MAX,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload: &[],
+        };
+        device.push_inbound(encode(client, server, &segment));
+        iface.poll(now, &mut device, sockets);
+        let reply = device.pop_outbound().expect("SYN-ACK");
+        let syn_ack = decode(&reply, server, client);
+        assert_eq!(syn_ack.control, TcpControl::Syn);
+        segment.control = TcpControl::None;
+        segment.ack_number = Some(syn_ack.seq_number + 1);
+        segment.seq_number += 1;
+        device.push_inbound(encode(client, server, &segment));
+        iface.poll(now, &mut device, sockets);
+        assert_eq!(
+            sockets.get::<tcp::Socket>(handle).state(),
+            tcp::State::Established
+        );
+        (handle, server, segment)
+    };
+    // Same local port and different destinations are legal. Reuse a
+    // previously cached slot for an unrelated connection as well.
+    let first = connect(&mut sockets, 10);
+    let old = connect(&mut sockets, 11);
+    sockets.remove(old.0);
+    let second = connect(&mut sockets, 12);
+    assert_eq!(old.0, second.0);
+    // Prime the hint with a third connection, then recycle its slot as
+    // a listener for the first endpoint. A duplicate SYN must never open
+    // a second bridge for the first connection.
+    let spare = connect(&mut sockets, 13);
+    assert_eq!(iface.poll_at(now, &sockets), None);
+    sockets.remove(spare.0);
+    let target = IpEndpoint::new(first.1, 443);
+    add_tcp_listener(&mut sockets, &mut listeners, target, 1500);
+    assert_eq!(listeners[&target].handle, spare.0);
+    let repeated = TcpRepr {
+        control: TcpControl::Syn,
+        seq_number: TcpSeqNumber(500),
+        ack_number: None,
+        ..first.2
+    };
+    device.push_inbound(encode(client, first.1, &repeated));
+    iface.poll(now, &mut device, &mut sockets);
+    assert!(sockets.get::<tcp::Socket>(spare.0).is_listening());
+    while device.pop_outbound().is_some() {}
+    for (i, (handle, server, mut packet)) in [first, second].into_iter().enumerate() {
+        let body = [i as u8; 42];
+        packet.payload = &body;
+        device.push_inbound(encode(client, server, &packet));
+        iface.poll(now, &mut device, &mut sockets);
+        let socket = sockets.get_mut::<tcp::Socket>(handle);
+        let mut read = [0; 42];
+        assert_eq!(socket.recv_slice(&mut read), Ok(42));
+        assert_eq!(read, body);
+        grow_tcp_send_buffer(socket);
+        assert_eq!(socket.send_slice(&read), Ok(42));
+        iface.poll(now, &mut device, &mut sockets);
+        let sent = device.pop_outbound().expect("download on a woken socket");
+        assert_eq!(decode(&sent, server, client).payload, body);
+    }
+    // Outstanding sends must retain their retransmission timer.
+    let due = iface
+        .poll_at(now, &sockets)
+        .expect("pending retransmission");
+    iface.poll(due, &mut device, &mut sockets);
+    assert!(device.pop_outbound().is_some());
 }

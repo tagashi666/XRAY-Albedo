@@ -2976,7 +2976,7 @@
 -name = "smoltcp"
 +name = "xray-smoltcp"
 -version = "0.14.0"
-+version = "0.14.3"
++version = "0.14.4"
  authors = ["whitequark <whitequark@whitequark.org>"]
  build = "build.rs"
 +exclude = [
@@ -3041,7 +3041,7 @@
  
  [[package]]
 +name = "xray-smoltcp"
-+version = "0.14.3"
++version = "0.14.4"
 +dependencies = [
 + "bitflags 1.1.0",
 + "byteorder",
@@ -3078,11 +3078,11 @@
 +The library is still named `smoltcp`:
 +
 +```toml
-+smoltcp = { package = "xray-smoltcp", version = "0.14.3" }
++smoltcp = { package = "xray-smoltcp", path = "vendor/smoltcp", version = "0.14.4" }
 +```
 +
 +The patch number of a version is smoltcp's patch release times 100 plus the
-+fork's release: `0.14.3` is smoltcp 0.14.0, fork release 3.
++fork's release: `0.14.4` is smoltcp 0.14.0, fork release 4.
 +`XRAY-PATCH.md` in this package describes every change, and `XRAY-PATCH.diff`
 +is the whole difference from the crates.io archive of smoltcp 0.14.0.
 +
@@ -3209,3 +3209,152 @@
 -            pointer: 40,
 +            pointer: 6,
              header: Ipv6Repr {
+--- a/src/iface/socket_set.rs
++++ b/src/iface/socket_set.rs
+@@ -24,0 +25,2 @@
++    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++    pub(crate) tcp_idle: bool,
+@@ -45,0 +48,2 @@
++    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++    tcp_hints: Option<alloc::boxed::Box<[u16; 512]>>,
+@@ -55 +59,75 @@
+-        SocketSet { sockets }
++        SocketSet {
++            sockets,
++            #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++            tcp_hints: None,
++        }
++    }
++
++    /// Optimize an IP-only TUN with fixed addresses, one socket per TCP
++    /// tuple. An exact match takes precedence over a listening socket.
++    /// All changes to sockets must go through this set. Only sockets with
++    /// no scheduled timer can sleep until ingress or mutable access.
++    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++    pub fn enable_tun_tcp_cache(&mut self) {
++        self.tcp_hints = Some(alloc::boxed::Box::new([u16::MAX; 512]));
++        for item in self.items_mut() {
++            item.tcp_idle = false;
++        }
++    }
++
++    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++    pub(crate) fn tun_tcp_cache(&self) -> bool {
++        self.tcp_hints.is_some()
++    }
++
++    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++    pub(crate) fn matching_tcp(
++        &mut self,
++        port: u16,
++        mut accepts: impl FnMut(&crate::socket::tcp::Socket<'a>) -> bool,
++    ) -> Option<&mut crate::socket::tcp::Socket<'a>> {
++        use crate::socket::tcp::Socket as Tcp;
++        let slot = port as usize % 512;
++        // A hint carries no authority: collisions, stale handles and reused
++        // ports must all pass the normal address, port and state checks.
++        let hit = self.tcp_hints.as_ref().and_then(|hints| {
++            let hint = hints[slot];
++            if hint == u16::MAX {
++                return None;
++            }
++            let index = hint as usize;
++            let item = self.sockets.get(index)?.inner.as_ref()?;
++            let tcp = Tcp::downcast(&item.socket)?;
++            (!tcp.is_listening() && accepts(tcp)).then_some(index)
++        });
++        let index = match hit {
++            Some(i) => i,
++            None => {
++                // A just-created listener can occupy a lower, recycled
++                // slot. A retransmitted SYN still belongs to the socket
++                // with the exact tuple. Keep ordinary ordering off TUN.
++                let mut listener = None;
++                let cache = self.tcp_hints.is_some();
++                let i = self
++                    .sockets
++                    .iter()
++                    .enumerate()
++                    .find_map(|(index, entry)| {
++                        let tcp = Tcp::downcast(&entry.inner.as_ref()?.socket)?;
++                        if !accepts(tcp) {
++                            return None;
++                        }
++                        if cache && tcp.is_listening() {
++                            listener.get_or_insert(index);
++                            return None;
++                        }
++                        Some(index)
++                    })
++                    .or(listener)?;
++                if let Some(hints) = &mut self.tcp_hints {
++                    hints[slot] = u16::try_from(i).unwrap_or(u16::MAX);
++                }
++                i
++            }
++        };
++        Some(self.get_mut(SocketHandle(index)))
+@@ -69 +147,6 @@
+-                inner: Some(Item { meta, socket }),
++                inner: Some(Item {
++                    meta,
++                    socket,
++                    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++                    tcp_idle: false,
++                }),
+@@ -114,2 +197,8 @@
+-            Some(item) => T::downcast_mut(&mut item.socket)
+-                .expect("handle refers to a socket of a wrong type"),
++            Some(item) => {
++                #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++                {
++                    item.tcp_idle = false;
++                }
++                T::downcast_mut(&mut item.socket)
++                    .expect("handle refers to a socket of a wrong type")
++            }
+@@ -139 +228,7 @@
+-        self.items_mut().map(|i| (i.meta.handle, &mut i.socket))
++        self.items_mut().map(|i| {
++            #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++            {
++                i.tcp_idle = false;
++            }
++            (i.meta.handle, &mut i.socket)
++        })
+--- a/src/iface/interface/mod.rs
++++ b/src/iface/interface/mod.rs
+@@ -624,0 +625,4 @@
++                #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++                if item.tcp_idle && sockets.tun_tcp_cache() {
++                    return None;
++                }
+@@ -743,0 +748,2 @@
++        #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++        let cache = sockets.tun_tcp_cache();
+@@ -744,0 +751,4 @@
++            #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++            if cache && item.tcp_idle {
++                continue;
++            }
+@@ -815,0 +826,7 @@
++                            #[cfg(feature = "alloc")]
++                            if cache
++                                && status.is_ok()
++                                && socket.state() == crate::socket::tcp::State::Established
++                            {
++                                item.tcp_idle = socket.poll_at(&mut self.inner) == PollAt::Ingress;
++                            }
+--- a/src/iface/interface/tcp.rs
++++ b/src/iface/interface/tcp.rs
+@@ -31,0 +32,10 @@
++        #[cfg(feature = "alloc")]
++        if let Some(socket) = sockets.matching_tcp(tcp_repr.src_port, |socket| {
++            socket.accepts(self, &ip_repr, &tcp_repr)
++        }) {
++            return socket
++                .process(self, &ip_repr, &tcp_repr)
++                .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
++        }
++
++        #[cfg(not(feature = "alloc"))]

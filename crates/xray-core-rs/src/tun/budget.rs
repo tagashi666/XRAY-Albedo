@@ -358,6 +358,32 @@ mod tests {
     use xray_tun::TunConfig;
 
     #[test]
+    fn busy_uploads_leave_space_for_new_sockets_and_downloads() {
+        for budget in [Budget::mobile(), Budget::low_memory()] {
+            let mut state = FlowBudgetState::new(MOBILE_FLOW_BUDGET_POLICY);
+            state.mobile = budget.clone();
+            let bulk = budget.limit(Category::TunTcp) / 4;
+            let limit = MOBILE_TCP_BRIDGE_FLOW_MAX_BYTES;
+            assert_eq!(state.available_upload_bytes(limit, 0), limit);
+            let backlog = state.reserve_pending_upload(bulk, None).unwrap();
+            assert_eq!(state.available_upload_bytes(limit, 0), 8192);
+            assert_eq!(state.available_upload_bytes(limit, 8191), 1);
+            assert_eq!(state.available_upload_bytes(limit, 8192), 0);
+            assert_eq!(state.available_upload_bytes(400, 40), 360);
+            let charged = budget.try_reserve(Category::TunTcp, bulk).unwrap();
+            let sockets: Vec<_> = (0..256)
+                .map(|_| SocketCredit::new(&budget, 1500).unwrap())
+                .collect();
+            let download = budget
+                .try_reserve(Category::TunTcp, TCP_DOWNLOAD_CHUNK_SIZE)
+                .unwrap();
+            drop((download, sockets, charged, backlog));
+            assert_eq!(state.available_upload_bytes(limit, 0), limit);
+            assert_eq!(budget.snapshot().used, 0);
+        }
+    }
+
+    #[test]
     fn new_sockets_leave_room_for_a_download_even_at_large_mtu() {
         let mobile = Budget::low_memory();
         let mtu = 32_000;

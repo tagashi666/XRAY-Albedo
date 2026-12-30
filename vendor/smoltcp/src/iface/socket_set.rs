@@ -22,6 +22,8 @@ impl<'a> SocketStorage<'a> {
 pub(crate) struct Item<'a> {
     pub(crate) meta: Meta,
     pub(crate) socket: Socket<'a>,
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    pub(crate) tcp_idle: bool,
 }
 
 /// A handle, identifying a socket in an Interface.
@@ -43,6 +45,8 @@ impl fmt::Display for SocketHandle {
 #[derive(Debug)]
 pub struct SocketSet<'a> {
     sockets: ManagedSlice<'a, SocketStorage<'a>>,
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    tcp_hints: Option<alloc::boxed::Box<[u16; 512]>>,
 }
 
 impl<'a> SocketSet<'a> {
@@ -52,7 +56,81 @@ impl<'a> SocketSet<'a> {
         SocketsT: Into<ManagedSlice<'a, SocketStorage<'a>>>,
     {
         let sockets = sockets.into();
-        SocketSet { sockets }
+        SocketSet {
+            sockets,
+            #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+            tcp_hints: None,
+        }
+    }
+
+    /// Optimize an IP-only TUN with fixed addresses, one socket per TCP
+    /// tuple. An exact match takes precedence over a listening socket.
+    /// All changes to sockets must go through this set. Only sockets with
+    /// no scheduled timer can sleep until ingress or mutable access.
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    pub fn enable_tun_tcp_cache(&mut self) {
+        self.tcp_hints = Some(alloc::boxed::Box::new([u16::MAX; 512]));
+        for item in self.items_mut() {
+            item.tcp_idle = false;
+        }
+    }
+
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    pub(crate) fn tun_tcp_cache(&self) -> bool {
+        self.tcp_hints.is_some()
+    }
+
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    pub(crate) fn matching_tcp(
+        &mut self,
+        port: u16,
+        mut accepts: impl FnMut(&crate::socket::tcp::Socket<'a>) -> bool,
+    ) -> Option<&mut crate::socket::tcp::Socket<'a>> {
+        use crate::socket::tcp::Socket as Tcp;
+        let slot = port as usize % 512;
+        // A hint carries no authority: collisions, stale handles and reused
+        // ports must all pass the normal address, port and state checks.
+        let hit = self.tcp_hints.as_ref().and_then(|hints| {
+            let hint = hints[slot];
+            if hint == u16::MAX {
+                return None;
+            }
+            let index = hint as usize;
+            let item = self.sockets.get(index)?.inner.as_ref()?;
+            let tcp = Tcp::downcast(&item.socket)?;
+            (!tcp.is_listening() && accepts(tcp)).then_some(index)
+        });
+        let index = match hit {
+            Some(i) => i,
+            None => {
+                // A just-created listener can occupy a lower, recycled
+                // slot. A retransmitted SYN still belongs to the socket
+                // with the exact tuple. Keep ordinary ordering off TUN.
+                let mut listener = None;
+                let cache = self.tcp_hints.is_some();
+                let i = self
+                    .sockets
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, entry)| {
+                        let tcp = Tcp::downcast(&entry.inner.as_ref()?.socket)?;
+                        if !accepts(tcp) {
+                            return None;
+                        }
+                        if cache && tcp.is_listening() {
+                            listener.get_or_insert(index);
+                            return None;
+                        }
+                        Some(index)
+                    })
+                    .or(listener)?;
+                if let Some(hints) = &mut self.tcp_hints {
+                    hints[slot] = u16::try_from(i).unwrap_or(u16::MAX);
+                }
+                i
+            }
+        };
+        Some(self.get_mut(SocketHandle(index)))
     }
 
     /// Add a socket to the set, and return its handle.
@@ -66,7 +144,12 @@ impl<'a> SocketSet<'a> {
             let mut meta = Meta::default();
             meta.handle = handle;
             *slot = SocketStorage {
-                inner: Some(Item { meta, socket }),
+                inner: Some(Item {
+                    meta,
+                    socket,
+                    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+                    tcp_idle: false,
+                }),
             };
             handle
         }
@@ -111,8 +194,14 @@ impl<'a> SocketSet<'a> {
     /// or the socket has the wrong type.
     pub fn get_mut<T: AnySocket<'a>>(&mut self, handle: SocketHandle) -> &mut T {
         match self.sockets[handle.0].inner.as_mut() {
-            Some(item) => T::downcast_mut(&mut item.socket)
-                .expect("handle refers to a socket of a wrong type"),
+            Some(item) => {
+                #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+                {
+                    item.tcp_idle = false;
+                }
+                T::downcast_mut(&mut item.socket)
+                    .expect("handle refers to a socket of a wrong type")
+            }
             None => panic!("handle does not refer to a valid socket"),
         }
     }
@@ -136,7 +225,13 @@ impl<'a> SocketSet<'a> {
 
     /// Get a mutable iterator to the inner sockets.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (SocketHandle, &mut Socket<'a>)> {
-        self.items_mut().map(|i| (i.meta.handle, &mut i.socket))
+        self.items_mut().map(|i| {
+            #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+            {
+                i.tcp_idle = false;
+            }
+            (i.meta.handle, &mut i.socket)
+        })
     }
 
     /// Iterate every socket in this set.

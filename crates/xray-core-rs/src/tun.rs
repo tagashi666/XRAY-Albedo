@@ -1097,11 +1097,33 @@ impl FlowBudgetState {
         self.policy.tcp_remote.hard_total_bytes
     }
 
-    fn available_upload_bytes(&self) -> usize {
-        self.policy
+    fn available_upload_bytes(&self, flow_limit: usize, queued: usize) -> usize {
+        let hard = self
+            .policy
             .tcp_remote
             .hard_total_bytes
-            .saturating_sub(self.pending_tcp_buffer_bytes())
+            .saturating_sub(self.pending_tcp_buffer_bytes());
+        // Uploads and downloads share TunTcp with live socket buffers.
+        // 48 slow writers could otherwise queue 48 * 256 KiB and consume
+        // the entire category, starving even a new handshake or a DNS reply.
+        // Keep at most a quarter for ordinary upload backlog. A writer can
+        // still submit its first small request at that mark, so a group
+        // of blocked writers cannot stop unrelated sockets from advancing.
+        let limit = if self.mobile.is_mobile() {
+            let bulk = self.mobile.limit(Category::TunTcp) / 4;
+            let pending = self.pending_upload_bytes();
+            let share = if pending >= bulk / 2 {
+                flow_limit.min(64 << 10)
+            } else {
+                flow_limit
+            };
+            let room = bulk.saturating_sub(pending);
+            let opening = (8usize << 10).saturating_sub(queued);
+            share.saturating_sub(queued).min(room.max(opening))
+        } else {
+            flow_limit.saturating_sub(queued)
+        };
+        hard.min(limit)
     }
 
     fn refresh_tcp_pressure_state(&mut self) {
@@ -1324,6 +1346,7 @@ pub(crate) async fn serve_tun_endpoint(
     iface.set_round_robin_egress(true);
     iface.set_tcp_egress_burst(8);
     let mut sockets = SocketSet::new(Vec::new());
+    sockets.enable_tun_tcp_cache();
     let mut tcp_listeners = HashMap::new();
     let mut tcp_flows = HashMap::new();
     let mut bridge_tasks = JoinSet::new();
@@ -2114,9 +2137,11 @@ impl TcpFlow {
     }
 
     /// Bytes this flow may still read from smoltcp toward its outbound.
-    fn upload_room(&self) -> usize {
-        self.upload_max_bytes
-            .saturating_sub(self.upload_pending.load(Ordering::SeqCst))
+    fn upload_room(&self, state: &FlowBudgetState) -> usize {
+        state.available_upload_bytes(
+            self.upload_max_bytes,
+            self.upload_pending.load(Ordering::SeqCst),
+        )
     }
 
     fn upload_queue_full(&self) -> bool {
@@ -3813,6 +3838,11 @@ fn read_socket_data_to_remote(
         let Some(to_remote) = flow.to_remote.as_ref() else {
             continue;
         };
+        // Inspect idle sockets without invalidating their cached poll state.
+        let current = sockets.get::<tcp::Socket>(*handle);
+        if current.state() == tcp::State::Established && !current.can_recv() {
+            continue;
+        }
         let socket = sockets.get_mut::<tcp::Socket>(*handle);
         // A parked socket no longer takes part in TCP polling. Drain it
         // through the same channel and byte reservations as a live socket.
@@ -3844,10 +3874,7 @@ fn read_socket_data_to_remote(
                     break;
                 }
             }
-            let mut max_read = flow_budget_state
-                .available_upload_bytes()
-                .min(rx_buffer_size)
-                .min(flow.upload_room());
+            let mut max_read = flow.upload_room(flow_budget_state).min(rx_buffer_size);
             if max_read == 0 {
                 flow_budget_state
                     .tcp_upload
@@ -3855,10 +3882,7 @@ fn read_socket_data_to_remote(
                     .store(true, Ordering::SeqCst);
                 // Release can race with arming the wakeup. Check again after
                 // registration so already-freed capacity cannot be missed.
-                max_read = flow_budget_state
-                    .available_upload_bytes()
-                    .min(rx_buffer_size)
-                    .min(flow.upload_room());
+                max_read = flow.upload_room(flow_budget_state).min(rx_buffer_size);
             }
             if max_read == 0 {
                 tun.record_tcp_stack_to_remote_backpressure();
@@ -3954,7 +3978,7 @@ fn cleanup_closed_tcp_flows(
     let closed = flows
         .iter()
         .filter_map(|(&handle, flow)| {
-            let socket = sockets.get_mut::<tcp::Socket>(handle);
+            let socket = sockets.get::<tcp::Socket>(handle);
             // smoltcp clears the tuple after emitting the abort's RST. While
             // packet credit is exhausted it still owns an unsent reset.
             // A flow socket returning to LISTEN was reset during handshake.
@@ -3970,7 +3994,7 @@ fn cleanup_closed_tcp_flows(
                     // Egress sent the final ACK. Release both buffers now
                     // unless backpressure left bytes in the receive ring.
                     let mut finished = std::mem::replace(
-                        socket,
+                        sockets.get_mut::<tcp::Socket>(handle),
                         tcp::Socket::new(
                             tcp::SocketBuffer::new(Vec::new()),
                             tcp::SocketBuffer::new(Vec::new()),

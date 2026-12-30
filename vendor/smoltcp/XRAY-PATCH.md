@@ -52,7 +52,7 @@ Upstream's licenses are unchanged.
 
 ## Package
 
-The copy is the package `xray-smoltcp` 0.14.3: smoltcp 0.14.0, fork release 3
+The copy is the package `xray-smoltcp` 0.14.4: smoltcp 0.14.0, fork release 4
 (`docs/vendored-forks.md`). The library is still named `smoltcp`.
 `XRAY-PATCH.diff` carries that in three more files: the manifest, the root
 entry of `Cargo.lock`, and a notice above upstream's README. The manifest
@@ -311,3 +311,14 @@ of the field containing the unrecognized value. The base header carries
 this field at byte 6. With a Hop-by-Hop header, the field is at byte 40.
 The ICMPv6 quote keeps the Hop-by-Hop header so the pointer identifies
 the same byte in the original packet and in the reply.
+
+## Local TUN polling
+
+Albedo uses the local 0.14.4 fork in this tree. On a fixed-address TUN with
+unique TCP tuples, `SocketSet::enable_tun_tcp_cache` enables a 1 KiB table of
+candidate slots indexed by the peer port. Every hint is validated against the
+packet and the current socket. A miss checks exact tuples before using the
+first matching listener, including when a lower slot was recycled. An
+established socket may skip subsequent idle polls only after a successful
+dispatch with no output and no scheduled event. A matched packet or user
+mutation wakes it. Other users, including WireGuard, leave this disabled.

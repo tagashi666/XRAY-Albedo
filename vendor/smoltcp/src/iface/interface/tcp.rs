@@ -29,6 +29,16 @@ impl InterfaceInner {
             &self.caps.checksum
         ));
 
+        #[cfg(feature = "alloc")]
+        if let Some(socket) = sockets.matching_tcp(tcp_repr.src_port, |socket| {
+            socket.accepts(self, &ip_repr, &tcp_repr)
+        }) {
+            return socket
+                .process(self, &ip_repr, &tcp_repr)
+                .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
+        }
+
+        #[cfg(not(feature = "alloc"))]
         for tcp_socket in sockets
             .items_mut()
             .filter_map(|i| Socket::downcast_mut(&mut i.socket))
