@@ -502,6 +502,60 @@ mod tests {
     }
 
     #[test]
+    fn a_burst_preserves_boundaries_and_retains_credit_until_its_last_slice() {
+        let mobile = Budget::mobile();
+        let mut device = PacketDevice::new(1500);
+        device.budget = Some(mobile.clone());
+        for id in 0..10u8 {
+            let len = if id == 3 { 52 } else { 1450 };
+            device
+                .transmit(Instant::now())
+                .unwrap()
+                .consume(len, |packet| packet.fill(id));
+        }
+        assert!(device.push_outbound(Bytes::from_static(b"udp")));
+        assert!(device.burst.is_none());
+        let mut out = std::iter::from_fn(|| device.pop_outbound()).collect::<Vec<_>>();
+        assert_eq!(out.len(), 11);
+        assert_eq!(out.pop().unwrap(), &b"udp"[..]);
+        for (i, packet) in out.iter().enumerate() {
+            assert_eq!(packet.len(), if i == 3 { 52 } else { 1450 });
+            assert!(packet.iter().all(|&b| b == i as u8));
+        }
+        let pinned = out[3].clone();
+        assert_eq!(mobile.snapshot().used, 9 * 1450 + 52);
+        drop(out);
+        assert_eq!(mobile.snapshot().used, 7 * 1450 + 52);
+        drop(pinned);
+        assert_eq!(mobile.snapshot().used, 0);
+    }
+
+    #[test]
+    fn a_single_mtu_of_credit_is_enough_to_send_and_retry_when_the_burst_cannot_fit() {
+        let mobile = Budget::low_memory();
+        let mut device = PacketDevice::new(1500);
+        device.budget = Some(mobile.clone());
+        let rest = mobile
+            .try_reserve(
+                Category::TunPacket,
+                mobile.limit(Category::TunPacket) - 1500,
+            )
+            .unwrap();
+        device
+            .transmit(Instant::now())
+            .unwrap()
+            .consume(1500, |packet| packet.fill(7));
+        assert!(device.burst.is_none());
+        assert!(device.transmit(Instant::now()).is_none());
+        let first = device.pop_outbound().unwrap();
+        assert_eq!(first, vec![7; 1500]);
+        drop(first);
+        assert!(device.transmit(Instant::now()).is_some());
+        drop(rest);
+        assert_eq!(mobile.snapshot().used, 0);
+    }
+
+    #[test]
     fn mobile_ack_ingress_keeps_working_with_exhausted_egress_credit() {
         let mobile = Budget::low_memory();
         let mut device = PacketDevice::new(1500);

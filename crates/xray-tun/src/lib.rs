@@ -713,6 +713,65 @@ impl TunEndpoint {
         }
     }
 
+    /// Move a ready prefix of an already accounted stack burst. A zero
+    /// result leaves the front packet for the normal single-packet path,
+    /// including oversize handling or contention with a second producer.
+    /// No await or caller code runs between acquiring permits and sending.
+    pub fn try_transfer_outbound_batch(
+        &self,
+        packets: &mut VecDeque<Bytes>,
+    ) -> Result<usize, TunError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(TunError::QueueClosed);
+        }
+        let slots = self.outbound_tx.capacity().min(packets.len()).min(64);
+        if slots < 2 {
+            return Ok(0);
+        }
+        let limit = self.queue_byte_limit(self.outbound_queue_depth);
+        let available = limit.saturating_sub(self.outbound_queued_bytes.load(Ordering::Acquire));
+        let mut bytes = 0;
+        let mut count = 0;
+        for packet in packets.iter().take(slots) {
+            if packet.len() > self.config.mtu || packet.len() > available - bytes {
+                break;
+            }
+            count += 1;
+            bytes += packet.len();
+        }
+        if count < 2 {
+            return Ok(0);
+        }
+        let permits = match self.outbound_tx.try_reserve_many(count) {
+            Ok(permits) => permits,
+            Err(mpsc::error::TrySendError::Full(())) => return Ok(0),
+            Err(mpsc::error::TrySendError::Closed(())) => return Err(TunError::QueueClosed),
+        };
+        if self
+            .outbound_queued_bytes
+            .fetch_add(bytes, Ordering::AcqRel)
+            > limit - bytes
+        {
+            self.outbound_queued_bytes
+                .fetch_sub(bytes, Ordering::AcqRel);
+            return Ok(0);
+        }
+        if self.closed.load(Ordering::Acquire) {
+            self.outbound_queued_bytes
+                .fetch_sub(bytes, Ordering::AcqRel);
+            return Err(TunError::QueueClosed);
+        }
+        // The entire prefix was accepted. Publish it before waking a
+        // consumer. Closing the receiver waits for outstanding permits.
+        self.outbound_packets
+            .fetch_add(count as u64, Ordering::Relaxed);
+        self.record_queue_occupancy(Direction::Outbound);
+        for (permit, packet) in permits.zip(packets.drain(..count)) {
+            permit.send(packet);
+        }
+        Ok(count)
+    }
+
     pub async fn poll_outbound(&self) -> Result<Bytes, TunError> {
         self.poll_packet(Direction::Outbound).await
     }
@@ -759,25 +818,17 @@ impl TunEndpoint {
             }
 
             tokio::select! {
-                packet = rx.recv() => match packet {
-                    Some(packet) => {
-                        packets.push(self.dequeued(Direction::Outbound, packet));
-                        break;
+                count = rx.recv_many(packets, max_packets) => {
+                    if count == 0 {
+                        return Err(TunError::QueueClosed);
                     }
-                    None => return Err(TunError::QueueClosed),
-                },
+                    let bytes = packets.iter().map(Bytes::len).sum();
+                    self.outbound_queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+                    return Ok(());
+                }
                 () = closed => {}
             }
         }
-
-        while packets.len() < max_packets {
-            match rx.try_recv() {
-                Ok(packet) => packets.push(self.dequeued(Direction::Outbound, packet)),
-                Err(_) => break,
-            }
-        }
-
-        Ok(())
     }
 
     pub async fn stats(&self) -> TunStats {
@@ -1348,15 +1399,7 @@ impl TunEndpoint {
         }
 
         let (queued_bytes, depth) = self.queued_bytes(direction);
-        // Always room for one full packet, however shallow the queue.
-        let byte_limit = depth
-            .saturating_mul(QUEUE_BYTES_PER_SLOT)
-            .min(
-                self.budget
-                    .get()
-                    .map_or(usize::MAX, |b| b.direction_limit()),
-            )
-            .max(self.config.mtu);
+        let byte_limit = self.queue_byte_limit(depth);
         if queued_bytes.fetch_add(len, Ordering::AcqRel) + len > byte_limit {
             queued_bytes.fetch_sub(len, Ordering::AcqRel);
             return Err(Refused::Full(packet));
@@ -1417,6 +1460,18 @@ impl TunEndpoint {
             Direction::Inbound => &self.inbound_rx,
             Direction::Outbound => &self.outbound_rx,
         }
+    }
+
+    fn queue_byte_limit(&self, depth: usize) -> usize {
+        // Always room for one full packet, however shallow the queue.
+        depth
+            .saturating_mul(QUEUE_BYTES_PER_SLOT)
+            .min(
+                self.budget
+                    .get()
+                    .map_or(usize::MAX, |b| b.direction_limit()),
+            )
+            .max(self.config.mtu)
     }
 
     fn queued_bytes(&self, direction: Direction) -> (&AtomicUsize, usize) {
@@ -1534,6 +1589,72 @@ pub fn version() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn accounted_batch_respects_both_limits_and_drains_before_close() {
+        let tun = TunEndpoint::new(TunConfig {
+            mtu: 4096,
+            queue_depth: 4,
+        });
+        let mut packets = [2500, 3400, 200, 300, 400, 500]
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| Bytes::from(vec![i as u8; n]))
+            .collect::<VecDeque<_>>();
+        assert_eq!(tun.try_transfer_outbound_batch(&mut packets), Ok(2));
+        assert_eq!(tun.try_transfer_outbound_batch(&mut packets), Ok(0));
+        assert_eq!(tun.stats().await.outbound_queued_bytes, 5900);
+        assert_eq!(tun.poll_outbound().await.unwrap()[0], 0);
+        assert_eq!(tun.try_transfer_outbound_batch(&mut packets), Ok(3));
+        assert_eq!(tun.stats().await.outbound_queued_bytes, 4300);
+        assert_eq!(tun.stats().await.outbound_queue_max_packets, 4);
+        tun.close();
+        assert_eq!(
+            tun.try_transfer_outbound_batch(&mut packets),
+            Err(TunError::QueueClosed)
+        );
+        assert_eq!(packets[0][0], 5);
+        let mut out = vec![Bytes::new()];
+        tun.poll_outbound_batch_into(2, &mut out).await.unwrap();
+        assert_eq!(out.iter().map(|p| p[0]).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(tun.stats().await.outbound_queued_bytes, 700);
+        tun.poll_outbound_batch_into(8, &mut out).await.unwrap();
+        assert_eq!(out.iter().map(|p| p[0]).collect::<Vec<_>>(), [3, 4]);
+        assert_eq!(
+            tun.poll_outbound_batch_into(8, &mut out).await,
+            Err(TunError::QueueClosed)
+        );
+        let stats = tun.stats().await;
+        assert_eq!(
+            (
+                stats.outbound_packets,
+                stats.outbound_queued_bytes,
+                stats.dropped_packets
+            ),
+            (5, 0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_burst_crosses_an_mpsc_block_without_eating_an_oversize_tail() {
+        let tun = TunEndpoint::new(TunConfig {
+            mtu: 1500,
+            queue_depth: 128,
+        });
+        let mut packets = (0..70u8)
+            .map(|id| Bytes::from(vec![id]))
+            .collect::<VecDeque<_>>();
+        packets.push_back(Bytes::from(vec![0; 1501]));
+        packets.push_back(Bytes::new());
+        assert_eq!(tun.try_transfer_outbound_batch(&mut packets), Ok(64));
+        assert_eq!(tun.try_transfer_outbound_batch(&mut packets), Ok(6));
+        assert_eq!(tun.try_transfer_outbound_batch(&mut packets), Ok(0));
+        assert_eq!(packets.len(), 2);
+        assert_eq!(tun.stats().await.outbound_packets, 70);
+        let batch = tun.poll_outbound_batch(128).await.unwrap();
+        assert!(batch.iter().map(|p| p[0]).eq(0..70));
+        assert_eq!(tun.stats().await.outbound_queued_bytes, 0);
+    }
 
     #[tokio::test]
     async fn burst_wakes_a_blocked_producer_even_for_an_empty_packet() {

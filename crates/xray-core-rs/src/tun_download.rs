@@ -94,7 +94,7 @@ pub(super) struct DownloadDelivery {
     accepted: tokio::sync::oneshot::Sender<usize>,
     // Cancellation of the sending future must not unlock another DNS writer
     // while its previous chunk is still in the event or pending-data queue.
-    _serial: Arc<tokio::sync::OwnedMutexGuard<()>>,
+    _serial: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
 }
 
 impl DownloadDelivery {
@@ -107,11 +107,7 @@ impl DownloadDelivery {
     pub(super) fn test() -> Self {
         Self {
             accepted: tokio::sync::oneshot::channel().0,
-            _serial: Arc::new(
-                Arc::new(tokio::sync::Mutex::new(()))
-                    .try_lock_owned()
-                    .unwrap(),
-            ),
+            _serial: None,
         }
     }
 }
@@ -139,21 +135,22 @@ pub(super) async fn send_remote_data(
     } else {
         data
     };
-    send_remote_data_granted(stack_tx, serial, handle, generation, data)
+    let guard = Arc::new(serial.clone().lock_owned().await);
+    send_remote_data_granted(stack_tx, Some(guard), handle, generation, data)
         .await
         .map(|_| ())
 }
 
 /// [`send_remote_data`], returning how many bytes the stack lets the flow
-/// read next.
+/// read next. Ordinary relays are the sole writer and already wait
+/// for their last delivery. Only concurrent DNS writers need a mutex.
 pub(super) async fn send_remote_data_granted(
     stack_tx: &mpsc::Sender<StackEvent>,
-    serial: &Arc<tokio::sync::Mutex<()>>,
+    serial: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
     handle: SocketHandle,
     generation: u64,
     mut data: Bytes,
 ) -> Result<usize, ()> {
-    let serial = Arc::new(serial.clone().lock_owned().await);
     let split_frame = data.len() > TCP_DOWNLOAD_CHUNK_SIZE;
     let mut grant = TCP_DOWNLOAD_CHUNK_SIZE;
     while !data.is_empty() {

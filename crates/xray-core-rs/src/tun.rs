@@ -1790,7 +1790,16 @@ enum TunOutboundFlush {
 }
 
 async fn flush_tun_outbound(tun: &TunEndpoint, device: &mut PacketDevice) -> TunOutboundFlush {
-    while let Some(packet) = device.pop_outbound() {
+    device.finish_burst();
+    while !device.outbound.is_empty() {
+        if device.outbound.len() > 1 {
+            match tun.try_transfer_outbound_batch(&mut device.outbound) {
+                Ok(0) => {}
+                Ok(_) => continue,
+                Err(_) => return TunOutboundFlush::QueueClosed,
+            }
+        }
+        let packet = device.outbound.pop_front().expect("nonempty queue");
         match tun.try_transfer_outbound(packet) {
             Ok(None) | Err(TunError::PacketTooLarge { .. }) => {}
             Ok(Some(packet)) => {
@@ -4820,7 +4829,6 @@ async fn bridge_preopened_dns_tcp_flow(
 struct TcpBridgeRuntime {
     tun: Arc<TunEndpoint>,
     stack_tx: mpsc::Sender<StackEvent>,
-    download_serial: Arc<tokio::sync::Mutex<()>>,
     upload_policy: TcpUploadBatchPolicy,
     /// Policy values are whole seconds. Store both half-close bounds
     /// in the space of one Duration on every relay.
@@ -5361,7 +5369,6 @@ async fn open_tcp_bridge(
     let runtime = TcpBridgeRuntime {
         tun: context.tun,
         stack_tx: context.stack_tx,
-        download_serial: context.tcp_download_serial,
         upload_policy,
         downlink_only_secs: context.inbound_policy.downlink_only.as_secs(),
         uplink_only_secs: context.inbound_policy.uplink_only.as_secs(),
@@ -5629,7 +5636,7 @@ where
                         async {
                             send_remote_data_granted(
                                 &runtime.stack_tx,
-                                &runtime.download_serial,
+                                None,
                                 handle,
                                 generation,
                                 data,
@@ -8472,9 +8479,50 @@ fn ipv6_transport_checksum(
     ])
 }
 
+const TX_BURST_PACKETS: usize = 8;
+const TX_BURST_MAX_MTU: usize = 2048;
+
+// One backing allocation and one memory reservation for a run of TCP
+// segments. No waiting to fill the batch: publish the tail every stack turn.
+// The last outstanding slice owns the charge, including during fd retries.
+#[derive(Debug)]
+struct PacketBurst {
+    data: Vec<u8>,
+    ends: [usize; TX_BURST_PACKETS],
+    count: usize,
+    slot: xray_transport::mobile_budget::Reservation,
+}
+
+impl PacketBurst {
+    fn append<R>(&mut self, len: usize, emit: impl FnOnce(&mut [u8]) -> R) -> R {
+        let start = self.data.len();
+        let end = start + len;
+        debug_assert!(end <= self.slot.bytes());
+        self.data.resize(end, 0);
+        let result = emit(&mut self.data[start..]);
+        self.ends[self.count] = end;
+        self.count += 1;
+        result
+    }
+
+    fn publish(mut self, packets: &mut VecDeque<Bytes>) {
+        // A short final burst or a control packet must not keep an
+        // otherwise empty page alive while the host stops reading.
+        let data = Bytes::from(self.data.into_boxed_slice());
+        self.slot.shrink_to(data.len());
+        let mut bytes = charged_bytes(data, self.slot);
+        let mut start = 0;
+        for &end in &self.ends[..self.count] {
+            packets.push_back(bytes.split_to(end - start));
+            start = end;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PacketDevice {
     budget: Option<Budget>,
+    burst: Option<PacketBurst>,
     blocked: bool,
     missed_replies: usize,
     mtu: usize,
@@ -8488,6 +8536,7 @@ impl PacketDevice {
     pub(crate) fn new(mtu: usize) -> Self {
         Self {
             budget: None,
+            burst: None,
             blocked: false,
             missed_replies: 0,
             mtu,
@@ -8501,7 +8550,14 @@ impl PacketDevice {
         self.inbound.push_back(packet);
     }
 
+    fn finish_burst(&mut self) {
+        if let Some(burst) = self.burst.take() {
+            burst.publish(&mut self.outbound);
+        }
+    }
+
     pub(crate) fn push_outbound(&mut self, packet: Bytes) -> bool {
+        self.finish_burst();
         let packet = if let Some(budget) = &self.budget {
             let Some(slot) = budget.try_reserve(Category::TunPacket, packet.len()) else {
                 return false;
@@ -8515,6 +8571,9 @@ impl PacketDevice {
     }
 
     fn reserve_packet(&mut self) -> Option<Option<xray_transport::mobile_budget::Reservation>> {
+        if self.burst.is_some() {
+            return Some(None); // already covered for up to one more MTU
+        }
         let Some(budget) = &self.budget else {
             return Some(None);
         };
@@ -8531,10 +8590,12 @@ impl PacketDevice {
     }
 
     fn has_pending_outbound(&self) -> bool {
-        !self.outbound.is_empty()
+        self.burst.is_some() || !self.outbound.is_empty()
     }
 
+    #[cfg(test)]
     pub(crate) fn pop_outbound(&mut self) -> Option<Bytes> {
+        self.finish_burst();
         self.outbound.pop_front()
     }
 }
@@ -8557,10 +8618,7 @@ impl Device for PacketDevice {
             PacketRxToken { packet },
             PacketTxToken {
                 slot: None,
-                inline_budget: self.budget.as_ref(),
-                missed_replies: &mut self.missed_replies,
-                mtu: self.mtu,
-                outbound: &mut self.outbound,
+                device: self,
             },
         ))
     }
@@ -8568,10 +8626,7 @@ impl Device for PacketDevice {
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
         Some(PacketTxToken {
             slot: self.reserve_packet()?,
-            inline_budget: None,
-            missed_replies: &mut self.missed_replies,
-            mtu: self.mtu,
-            outbound: &mut self.outbound,
+            device: self,
         })
     }
 
@@ -8616,11 +8671,8 @@ impl RxToken for PacketRxToken {
 
 #[derive(Debug)]
 pub(crate) struct PacketTxToken<'a> {
-    inline_budget: Option<&'a Budget>,
-    missed_replies: &'a mut usize,
+    device: &'a mut PacketDevice,
     slot: Option<xray_transport::mobile_budget::Reservation>,
-    mtu: usize,
-    outbound: &'a mut VecDeque<Bytes>,
 }
 
 impl TxToken for PacketTxToken<'_> {
@@ -8628,21 +8680,48 @@ impl TxToken for PacketTxToken<'_> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut packet = vec![0; len.min(self.mtu)];
+        let dev = self.device;
+        let len = len.min(dev.mtu);
+        let mut slot = self.slot;
+        // A full-size data segment normally starts a run of several more.
+        // Control-only and jumbo traffic retain the single-packet path.
+        if len >= 1024 && dev.mtu <= TX_BURST_MAX_MTU && dev.burst.is_none() {
+            if let Some(mut paid) = slot.take() {
+                if paid.try_grow(dev.mtu * (TX_BURST_PACKETS - 1)) {
+                    dev.burst = Some(PacketBurst {
+                        data: Vec::with_capacity(paid.bytes()),
+                        count: 0,
+                        ends: [0; TX_BURST_PACKETS],
+                        slot: paid,
+                    });
+                } else {
+                    slot = Some(paid);
+                }
+            }
+        }
+        if let Some(burst) = dev.burst.as_mut() {
+            let result = burst.append(len, f);
+            if burst.count == TX_BURST_PACKETS {
+                dev.finish_burst();
+            }
+            return result;
+        }
+        let mut packet = vec![0; len];
         let result = f(&mut packet);
         let packet = Bytes::from(packet);
-        let slot = if let Some(budget) = self.inline_budget {
-            let Some(slot) = budget.try_reserve(Category::TunPacket, packet.len()) else {
-                // Ingress can only generate an immediate control response.
-                // Egress uses pre-reserved tokens and retains unsent data.
-                *self.missed_replies += 1;
+        let slot = if let Some(slot) = slot {
+            Some(slot)
+        } else if let Some(budget) = &dev.budget {
+            // Inline replies from ingress use only the space they need.
+            let Some(slot) = budget.try_reserve(Category::TunPacket, len) else {
+                dev.missed_replies += 1;
                 return result;
             };
             Some(slot)
         } else {
-            self.slot
+            None
         };
-        self.outbound.push_back(if let Some(mut slot) = slot {
+        dev.outbound.push_back(if let Some(mut slot) = slot {
             slot.shrink_to(packet.len());
             charged_bytes(packet, slot)
         } else {
