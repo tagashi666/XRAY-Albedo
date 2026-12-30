@@ -224,7 +224,7 @@ impl Budget {
             // share the unused part, charged only as DATA arrives.
             Category::H2 => (9, 4),
             Category::H3 => (11, 5),
-            Category::Hy2 => (13, 5),
+            Category::Hy2 => (16, 5),
             Category::KcpRx => (5, 3),
             Category::Hy2Udp | Category::TunPacket | Category::GrpcTx => (2, 1),
             // 6 MiB of shared DATA credit, one legal 4 MiB Hunk and

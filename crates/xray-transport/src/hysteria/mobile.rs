@@ -18,7 +18,15 @@ const OPENING: usize = 4 * KIB;
 const MOBILE_OPENING: usize = 6 * KIB;
 const ADMISSION_SPARE: usize = 512 * KIB;
 pub(super) const DATAGRAM_QUEUE: usize = 8 * KIB;
-const CONNECTION: usize = 8 * KIB + 2 * DATAGRAM_QUEUE + 2 * START;
+// Incoming datagrams can arrive before an application opens UDP. Quinn
+// queues outgoing datagrams only after the first local send. Cover that
+// queue separately before enabling the first UDP session on Mobile.
+const CONNECTION: usize = 8 * KIB + DATAGRAM_QUEUE + 2 * START;
+const FANOUT_DOWNLOAD: usize = 9 * 1024 * KIB + 512 * KIB;
+
+fn opening_cost(budget: &Budget) -> usize {
+    CONNECTION + usize::from(budget.is_low_memory()) * DATAGRAM_QUEUE
+}
 pub(super) const BULK_THRESHOLD: usize = OPENING;
 // In a fan-out, a small request/response on each of 150 nodes should not
 // buy a lifetime bulk window on all of them. Recheck after four complete
@@ -37,8 +45,8 @@ fn opening(budget: &Budget) -> usize {
 // MAX_DATA cannot be revoked when a download ends. Without independent
 // ceilings a warmed-up ChromeParrot session (15 MiB maximum) spends the
 // entire Core allowance on receive credit and future uploads stay at START.
-// Mobile allows 7 MiB for downloads and 2 MiB for uploads within 13 MiB.
-// At 40 nodes, 324 stream openings need at most 40 * 40 + (324 - 40)
+// Mobile allows 9.5 MiB for downloads and 2 MiB for uploads within 16 MiB.
+// At 40 nodes, 324 stream openings need at most 40 * 32 + (324 - 40)
 // * 7.5 KiB. Larger graphs reduce the download allowance before touching
 // the upload or handshake reserves. LowMemory retains its 5 MiB ceiling.
 struct Growth {
@@ -57,7 +65,7 @@ impl Growth {
         if budget.is_low_memory() {
             Self::with_limits(1200 * KIB, 800 * KIB)
         } else {
-            Self::with_limits(7 << 20, 2 << 20)
+            Self::with_limits(FANOUT_DOWNLOAD, 2 << 20)
         }
     }
 
@@ -110,6 +118,7 @@ pub(crate) fn mobile_send_window() -> u64 {
 pub(super) struct Windows {
     budget: Budget,
     charge: Reservation,
+    datagram_send: Option<Reservation>,
     growth: Arc<Growth>,
     download_permit: Option<OwnedSemaphorePermit>,
     upload_permit: Option<OwnedSemaphorePermit>,
@@ -132,7 +141,7 @@ impl Windows {
             return Ok(None);
         }
         let charge = budget
-            .try_reserve(Category::Hy2, CONNECTION)
+            .try_reserve(Category::Hy2, opening_cost(&budget))
             .ok_or(HysteriaError::SessionLimit)?;
         let populated = config.populated();
         Ok(Some(Self {
@@ -141,6 +150,7 @@ impl Windows {
             upload_permit: None,
             budget,
             charge,
+            datagram_send: None,
             receive: populated
                 .initial_connection_receive_window
                 .min(START as u64) as usize,
@@ -151,6 +161,35 @@ impl Windows {
             max_stream: populated.initial_stream_receive_window,
             max_conn: populated.initial_connection_receive_window,
         }))
+    }
+
+    pub(super) fn enable_udp(&mut self) -> Result<(), HysteriaError> {
+        if !self.budget.is_low_memory() && self.datagram_send.is_none() {
+            // Do not shrink the receive or send queues. Leave room for
+            // reassembly, even if a large graph uses UDP on every node.
+            let mut queue = self.budget.try_reserve(Category::Hy2Udp, 0).unwrap();
+            if !queue.try_grow_preserving(DATAGRAM_QUEUE, 512 * KIB) {
+                queue = self
+                    .budget
+                    .try_reserve(Category::Hy2, DATAGRAM_QUEUE)
+                    .ok_or(HysteriaError::SessionLimit)?;
+            }
+            self.datagram_send = Some(queue);
+        }
+        Ok(())
+    }
+
+    // On a slow shared uplink a bulk stream can refill Quinn's local
+    // send queue immediately after each ACK. Allow one short request to
+    // use part of its precharged opening window before the next ACK.
+    // Restoring the cap cannot release any outstanding data early.
+    pub(super) fn control_room(&self) -> Option<(u64, u64)> {
+        (self.live_send < self.send).then(|| {
+            (
+                (self.live_send + KIB).min(self.send) as u64,
+                self.live_send as u64,
+            )
+        })
     }
 
     // MAX_DATA already sent cannot be taken back. Keep the high-water
@@ -241,7 +280,7 @@ impl Windows {
         if upload || self.budget.is_low_memory() {
             return ADMISSION_SPARE;
         }
-        // A 150-node graph already owns almost 6 MiB before the first
+        // A 150-node graph already owns almost 5 MiB before the first
         // transfer. Protect the rest of the upload pool even when the
         // download pool would allow more. Count only *charged* uploads:
         // a racing request can hold a permit and still fail its charge.
@@ -282,7 +321,7 @@ impl Windows {
             // Count all paid grants, including windows that survive EOF.
             // The category can bind before the pool on a large graph.
             let usable = limit - available + free.min(available);
-            usable / active.clamp(nodes.min(16), nodes)
+            usable / active.clamp(nodes.min(24), nodes)
         } else {
             limit / nodes
         };
@@ -515,10 +554,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn udp_send_queue_is_paid_once_and_survives_session_churn() {
+        for budget in [Budget::mobile(), Budget::low_memory()] {
+            budget.sync_scope(|| {
+                let mut node = Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap();
+                let idle = budget.snapshot().used;
+                assert_eq!(idle, opening_cost(&budget));
+                for _ in 0..10 {
+                    node.enable_udp().unwrap();
+                    assert_eq!(budget.snapshot().used, CONNECTION + DATAGRAM_QUEUE);
+                }
+                assert_eq!(node.control_room(), None);
+                node.live_send = START / 2;
+                assert_eq!(node.control_room(), Some((5120, 4096)));
+            });
+            assert_eq!(budget.snapshot().used, 0);
+        }
+    }
+
+    #[test]
+    fn datagram_admission_leaves_reassembly_space_or_falls_back_to_hy2() {
+        let budget = Budget::mobile();
+        budget.sync_scope(|| {
+            let mut node = Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap();
+            let _full = budget
+                .try_reserve(Category::Hy2Udp, budget.limit(Category::Hy2Udp) - 512 * KIB)
+                .unwrap();
+            node.enable_udp().unwrap();
+            let usage = budget.snapshot().by_category;
+            assert_eq!(usage[Category::Hy2 as usize], CONNECTION + DATAGRAM_QUEUE);
+            assert_eq!(
+                usage[Category::Hy2Udp as usize],
+                budget.limit(Category::Hy2Udp) - 512 * KIB
+            );
+        });
+    }
+
+    #[test]
     fn mobile_fanout_keeps_upload_capacity_and_new_probes_on_150_nodes() {
         let budget = Budget::mobile();
         assert_eq!(budget.snapshot().limit, 24 << 20);
-        assert_eq!(budget.limit(Category::Hy2), 13 << 20);
+        assert_eq!(budget.limit(Category::Hy2), 16 << 20);
         assert_eq!(Budget::low_memory().limit(Category::Hy2), 5 << 20);
         budget.sync_scope(|| {
             let mut nodes: Vec<_> = (0..150)
@@ -553,7 +629,7 @@ mod tests {
             assert_eq!(budget.snapshot().used, 0);
             let node = Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap();
             assert_eq!(*node.growth.paid_upload.lock().unwrap(), 0);
-            assert_eq!(node.allowance(false), 7 << 20);
+            assert_eq!(node.allowance(false), FANOUT_DOWNLOAD);
         });
     }
 
@@ -712,7 +788,7 @@ mod tests {
     fn dedicated_connection_keeps_every_opening_and_a_replacement_after_bulk() {
         for (budget, streams, limit) in [
             (Budget::mobile(), 128, 6 << 20),
-            (Budget::mobile(), 129, 7 << 20),
+            (Budget::mobile(), 129, FANOUT_DOWNLOAD),
             (Budget::low_memory(), 64, 1200 * KIB),
         ] {
             configure_single_outbound(&budget, streams);
@@ -842,11 +918,14 @@ mod tests {
                     let mut nodes: Vec<_> = (0..40)
                         .map(|_| Windows::acquire(&quic).unwrap().unwrap())
                         .collect();
-                    assert_eq!(budget.snapshot().used, CONNECTION * 40);
+                    assert_eq!(budget.snapshot().used, opening_cost(&budget) * 40);
                     nodes.truncate(1);
-                    assert_eq!(budget.snapshot().used, CONNECTION);
+                    assert_eq!(budget.snapshot().used, opening_cost(&budget));
                     let _all = budget
-                        .try_reserve(Category::Hy2, budget.limit(Category::Hy2) - CONNECTION)
+                        .try_reserve(
+                            Category::Hy2,
+                            budget.limit(Category::Hy2) - opening_cost(&budget),
+                        )
                         .unwrap();
                     assert!(matches!(
                         Windows::acquire(&quic),

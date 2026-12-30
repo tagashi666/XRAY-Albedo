@@ -361,6 +361,7 @@ impl HysteriaClient {
         if !self.shared.udp_enabled || self.shared.connection()?.max_datagram_size().is_none() {
             return Err(HysteriaError::UdpUnsupported);
         }
+        self.shared.enable_udp()?;
         let (id, receiver, activity) = self.shared.udp.register()?;
         Ok(HysteriaUdpSession {
             shared: Arc::clone(&self.shared),

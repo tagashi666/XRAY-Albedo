@@ -2,6 +2,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
 use quinn::{RecvStream, SendStream, VarInt};
@@ -42,6 +43,7 @@ pub struct HysteriaTcpStream {
     restricted_upload: bool,
     uploaded: usize,
     downloaded: usize,
+    first_download: Option<Instant>,
     receive_grant: usize,
     _connection: Arc<Shared>,
     _slot: OwnedSemaphorePermit,
@@ -78,9 +80,17 @@ impl HysteriaClient {
                 padding: padding.as_bytes(),
             })
             .map_err(|_| HysteriaError::Target)?;
-            send.write_all(&request)
-                .await
-                .map_err(|_| HysteriaError::Stream)?;
+            let mut remaining = request.as_slice();
+            while !remaining.is_empty() {
+                let count =
+                    std::future::poll_fn(|cx| poll_send(send, &self.shared, cx, remaining, true))
+                        .await
+                        .map_err(|_| HysteriaError::Stream)?;
+                if count == 0 {
+                    return Err(HysteriaError::Stream);
+                }
+                remaining = &remaining[count..];
+            }
             let mut received = Vec::new();
             let consumed = loop {
                 match decode_tcp_response(&received) {
@@ -116,6 +126,7 @@ impl HysteriaClient {
                 restricted_upload: false,
                 uploaded: 0,
                 downloaded: 0,
+                first_download: None,
                 receive_grant: 0,
                 _connection: Arc::clone(&self.shared),
                 _lease: self.lease.clone(),
@@ -125,6 +136,36 @@ impl HysteriaClient {
         .await
         .map_err(|_| HysteriaError::Timeout)?
     }
+}
+
+fn poll_send(
+    send: &mut SendStream,
+    shared: &Shared,
+    cx: &mut Context<'_>,
+    input: &[u8],
+    opening: bool,
+) -> Poll<io::Result<usize>> {
+    let mut write = || AsyncWrite::poll_write(Pin::new(&mut *send), cx, input);
+    let result = write();
+    if result.is_pending() && shared.mobile && opening && input.len() <= 1024 {
+        return shared.with_control_room(write).unwrap_or(Poll::Pending);
+    }
+    result
+}
+
+// Two short replies minutes apart do not indicate a bulk transfer. Time
+// only the first sample and its threshold crossing, never each DATA read.
+fn download_sample(before: usize, n: usize, start: &mut Option<Instant>) -> usize {
+    if before == 0 {
+        *start = Some(Instant::now());
+    } else if before < super::mobile::DOWNLOAD_SAMPLE
+        && before + n >= super::mobile::DOWNLOAD_SAMPLE
+        && start.is_some_and(|at| at.elapsed() > Duration::from_secs(2))
+    {
+        *start = Some(Instant::now());
+        return 0;
+    }
+    before
 }
 
 impl HysteriaTcpStream {
@@ -137,7 +178,12 @@ impl HysteriaTcpStream {
         } else {
             &mut self.downloaded
         };
-        let before = *traffic;
+        let before =
+            if !upload && self.receive_grant == 0 && *traffic < super::mobile::DOWNLOAD_SAMPLE {
+                download_sample(*traffic, bytes, &mut self.first_download)
+            } else {
+                *traffic
+            };
         *traffic = before.saturating_add(bytes);
         if upload
             && before < super::mobile::FANOUT_THRESHOLD
@@ -213,7 +259,13 @@ impl AsyncWrite for HysteriaTcpStream {
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let result = redact_io(AsyncWrite::poll_write(Pin::new(&mut this.send), cx, input));
+        let result = redact_io(poll_send(
+            &mut this.send,
+            &this._connection,
+            cx,
+            input,
+            this.uploaded < 4096,
+        ));
         if let Poll::Ready(Ok(written)) = result {
             this.account(written, true);
             this.bytes_since_window_sample += written;
@@ -273,5 +325,17 @@ fn redact_io<T>(result: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
             Poll::Ready(Err(io::Error::new(error.kind(), "Hysteria stream failed")))
         }
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spaced_small_responses_do_not_promote_idle_readers() {
+        let mut start = Some(Instant::now() - Duration::from_secs(5));
+        assert_eq!(download_sample(16 * 1024, 8 * 1024, &mut start), 0);
+        assert_eq!(download_sample(16 * 1024, 8 * 1024, &mut start), 16 * 1024);
     }
 }

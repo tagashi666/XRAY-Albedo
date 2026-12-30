@@ -219,6 +219,29 @@ pub(super) struct Shared {
 }
 
 impl Shared {
+    pub(super) fn enable_udp(&self) -> Result<(), HysteriaError> {
+        if self.mobile {
+            let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+            windows
+                .as_mut()
+                .ok_or(HysteriaError::Closed)?
+                .enable_udp()?;
+        }
+        Ok(())
+    }
+
+    // Called only for a blocked handshake or small initial application
+    // message. Never hold the window lock across an await.
+    pub(super) fn with_control_room<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
+        let windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let (temporary, restore) = windows.as_ref()?.control_room()?;
+        let connection = self.connection().ok()?;
+        connection.set_send_window(temporary);
+        let result = write();
+        connection.set_send_window(restore);
+        Some(result)
+    }
+
     fn tcp_count(&self) -> usize {
         self.limits
             .max_tcp_streams
