@@ -786,6 +786,10 @@ struct FlowBudgetState {
     /// Set by the latest remote write pass when a closed remote's FIN waits
     /// for the client's handshake ACK.
     tcp_fin_waits_for_handshake: bool,
+    // Flow indices are owned by the TUN actor. A scheduled writer stays
+    // listed through partial sends, deferred grants and remote shutdown.
+    tcp_writers: Option<Vec<SocketHandle>>,
+    closing_count: Option<usize>,
     /// Only bridges still uploading after a server FIN. If both FINs
     /// arrived with an unread tail, keep the original receive ring here
     /// beyond smoltcp's TIME-WAIT expiry, until upload has room again.
@@ -994,6 +998,8 @@ impl FlowBudgetState {
             udp_idle_sweep: (TokioInstant::now(), 0),
             udp_queued_bytes: Arc::new(AtomicUsize::new(0)),
             tcp_fin_waits_for_handshake: false,
+            tcp_writers: None,
+            closing_count: None,
             tcp_half_closed: HashMap::new(),
         }
     }
@@ -1368,6 +1374,7 @@ pub(crate) async fn serve_tun_endpoint(
     let dns_udp_task_permits = Arc::new(Semaphore::new(dns_udp_task_limit(udp_task_limit)));
     let mut flow_budget_state = FlowBudgetState::new(runtime_policy.flows);
     flow_budget_state.mobile = outbound_router.factory().mobile_budget().clone();
+    flow_budget_state.tcp_writers = Some(Vec::new());
     device.budget = flow_budget_state
         .mobile
         .is_mobile()
@@ -1426,7 +1433,7 @@ pub(crate) async fn serve_tun_endpoint(
     record_flow_budget_stats(tun.as_ref(), &mut flow_budget_state, &tcp_flows, 0);
     budget::record_occupancy(
         &runtime_context,
-        &flow_budget_state,
+        &mut flow_budget_state,
         &tcp_flows,
         &tcp_listeners,
     );
@@ -1701,7 +1708,7 @@ pub(crate) async fn serve_tun_endpoint(
         if tcp_stack_driven || housekeeping_due || activity {
             budget::record_occupancy(
                 &runtime_context,
-                &flow_budget_state,
+                &mut flow_budget_state,
                 &tcp_flows,
                 &tcp_listeners,
             );
@@ -2138,6 +2145,23 @@ struct TcpFlow {
 }
 
 impl TcpFlow {
+    fn needs_write(&self) -> bool {
+        !self.pending_remote.is_empty()
+            || self.pending_remote_delivery.is_some()
+            || self.remote_closed
+            || self.remote_aborted
+    }
+
+    // Only the transition from no work to work adds a handle. This is
+    // called after generation checks and before modifying the flow.
+    fn schedule_write(&self, handle: SocketHandle, state: &mut FlowBudgetState) {
+        if !self.needs_write() {
+            if let Some(ready) = state.tcp_writers.as_mut() {
+                ready.push(handle);
+            }
+        }
+    }
+
     fn ready_to_reset(&self, socket: &tcp::Socket<'_>) -> bool {
         self.remote_aborted
             && (!self.remote_closed
@@ -2968,6 +2992,7 @@ fn open_ready_tcp_flows(
             continue;
         };
         let handle = listener.handle;
+        flow_budget_state.closing_count = None;
         let generation = context.tcp_flow_generation.fetch_add(1, Ordering::Relaxed);
         let admitted = match ready {
             ReadyTcpFlow::Bridge(destination) => {
@@ -2980,7 +3005,7 @@ fn open_ready_tcp_flows(
                                 endpoint,
                                 "TUN DNS TCP flow limit reached",
                             );
-                            insert_aborted_tcp_flow(handle, generation, flows);
+                            insert_aborted_tcp_flow(handle, generation, flows, flow_budget_state);
                             continue;
                         }
                     }
@@ -2998,7 +3023,7 @@ fn open_ready_tcp_flows(
                         endpoint,
                         "TUN TCP pending-open limit reached",
                     );
-                    insert_aborted_tcp_flow(handle, generation, flows);
+                    insert_aborted_tcp_flow(handle, generation, flows, flow_budget_state);
                     continue;
                 };
                 AdmittedTcpFlow::Bridge {
@@ -3018,7 +3043,7 @@ fn open_ready_tcp_flows(
                             endpoint,
                             "TUN fake DNS TCP flow limit reached",
                         );
-                        insert_aborted_tcp_flow(handle, generation, flows);
+                        insert_aborted_tcp_flow(handle, generation, flows, flow_budget_state);
                         continue;
                     }
                 };
@@ -3026,7 +3051,7 @@ fn open_ready_tcp_flows(
             }
             ReadyTcpFlow::Reject(reason) => {
                 record_tcp_endpoint_rejection(context, endpoint, reason);
-                insert_aborted_tcp_flow(handle, generation, flows);
+                insert_aborted_tcp_flow(handle, generation, flows, flow_budget_state);
                 continue;
             }
             ReadyTcpFlow::Closed => {
@@ -3207,7 +3232,11 @@ fn insert_aborted_tcp_flow(
     handle: SocketHandle,
     generation: u64,
     flows: &mut HashMap<SocketHandle, TcpFlow>,
+    state: &mut FlowBudgetState,
 ) {
+    if let Some(ready) = &mut state.tcp_writers {
+        ready.push(handle);
+    }
     let (to_remote, from_stack) = mpsc::channel(1);
     drop(from_stack);
     flows.insert(
@@ -3453,6 +3482,7 @@ fn try_apply_stack_event(
                 });
             }
             flow.has_deferred_remote_data = false;
+            flow.schedule_write(handle, flow_budget_state);
             let pending_before = flow.pending_remote_bytes;
             let held_before = pending_before.saturating_add(flow.remote_granted_bytes as usize);
             // A grant is for one read, however much the read found: what it
@@ -3480,6 +3510,8 @@ fn try_apply_stack_event(
                 .get_mut(&handle)
                 .filter(|flow| flow.generation == generation)
             {
+                flow.schedule_write(handle, flow_budget_state);
+                flow_budget_state.closing_count = None;
                 flow.remote_closed = true;
                 release_remote_grant(flow, flow_budget_state);
                 flow_budget_state.tcp_half_closed.insert(handle, None);
@@ -3490,6 +3522,8 @@ fn try_apply_stack_event(
                 .get_mut(&handle)
                 .filter(|flow| flow.generation == generation)
             {
+                flow.schedule_write(handle, flow_budget_state);
+                flow_budget_state.closing_count = None;
                 flow.remote_closed = true;
                 flow.remote_aborted = true;
                 flow_budget_state.tcp_half_closed.remove(&handle);
@@ -3502,6 +3536,8 @@ fn try_apply_stack_event(
                 .get_mut(&handle)
                 .filter(|flow| flow.generation == generation)
             {
+                flow.schedule_write(handle, flow_budget_state);
+                flow_budget_state.closing_count = None;
                 flow.remote_closed = true;
                 flow_budget_state.tcp_half_closed.remove(&handle);
                 release_remote_grant(flow, flow_budget_state);
@@ -3513,6 +3549,8 @@ fn try_apply_stack_event(
                 .filter(|flow| flow.generation == generation)
             {
                 // A host abort also overrides any earlier remote half-close.
+                flow.schedule_write(handle, flow_budget_state);
+                flow_budget_state.closing_count = None;
                 flow.remote_closed = false;
                 flow.remote_aborted = true;
                 flow_budget_state.tcp_half_closed.remove(&handle);
@@ -3663,92 +3701,106 @@ fn write_remote_data_to_sockets(
     flows: &mut HashMap<SocketHandle, TcpFlow>,
     flow_budget_state: &mut FlowBudgetState,
 ) -> usize {
-    let mut written_bytes = 0usize;
     flow_budget_state.tcp_fin_waits_for_handshake = false;
+    let Some(mut pending) = flow_budget_state.tcp_writers.take() else {
+        // Unindexed socket sets can be populated directly by their owner.
+        return flows
+            .iter_mut()
+            .filter(|(_, flow)| flow.needs_write())
+            .map(|(handle, flow)| write_remote_flow(sockets, handle, flow, flow_budget_state))
+            .sum();
+    };
+    let mut written_bytes = 0;
+    pending.retain(|handle| {
+        let Some(flow) = flows.get_mut(handle) else {
+            return false;
+        };
+        written_bytes += write_remote_flow(sockets, handle, flow, flow_budget_state);
+        flow.needs_write()
+    });
+    flow_budget_state.tcp_writers = Some(pending);
+    written_bytes
+}
 
-    for (handle, flow) in flows {
-        if flow.pending_remote.is_empty()
-            && flow.pending_remote_delivery.is_none()
-            && !flow.remote_closed
-            && !flow.remote_aborted
+fn write_remote_flow(
+    sockets: &mut SocketSet<'static>,
+    handle: &SocketHandle,
+    flow: &mut TcpFlow,
+    flow_budget_state: &mut FlowBudgetState,
+) -> usize {
+    let mut written_bytes = 0usize;
+    let socket = sockets.get_mut::<tcp::Socket>(*handle);
+    if flow.ready_to_reset(socket) {
+        socket.abort();
+        return written_bytes;
+    }
+    if !flow.pending_remote.is_empty() {
+        flow.send_buffer_idle_since = None;
+        if !flow_budget_state
+            .socket_credits
+            .grow_send(*handle, socket, flow.pending_remote_bytes)
         {
-            continue;
-        }
-        let socket = sockets.get_mut::<tcp::Socket>(*handle);
-        if flow.ready_to_reset(socket) {
-            socket.abort();
-            continue;
-        }
-        if !flow.pending_remote.is_empty() {
-            flow.send_buffer_idle_since = None;
-            if !flow_budget_state.socket_credits.grow_send(
-                *handle,
-                socket,
-                flow.pending_remote_bytes,
-            ) {
-                grow_tcp_send_buffer(socket);
-            }
-        }
-        while socket.can_send() {
-            let Some(front) = flow.pending_remote.front_mut() else {
-                break;
-            };
-            let written = match socket.send_slice(front) {
-                Ok(written) => written,
-                Err(_) => {
-                    socket.abort();
-                    break;
-                }
-            };
-            if written == 0 {
-                break;
-            }
-            written_bytes = written_bytes.saturating_add(written);
-            let pending_before = flow.pending_remote_bytes;
-            let whole = written == front.len();
-            if whole {
-                flow.pending_remote_bytes = flow.pending_remote_bytes.saturating_sub(front.len());
-                flow_budget_state.record_pending_remote_dequeue(pending_before, front.len());
-                flow.pending_remote.pop_front();
-            } else {
-                *front = front.slice(written..);
-                flow.pending_remote_bytes = flow.pending_remote_bytes.saturating_sub(written);
-                flow_budget_state.record_pending_remote_dequeue(pending_before, written);
-            }
-            flow_budget_state.tcp_remote.record_download_held(
-                pending_before.saturating_add(flow.remote_granted_bytes as usize),
-                flow.pending_remote_bytes
-                    .saturating_add(flow.remote_granted_bytes as usize),
-            );
-            if !whole {
-                break;
-            }
-        }
-        acknowledge_remote_data(flow, flow_budget_state);
-        if flow.remote_closed
-            && !flow.remote_aborted
-            && flow.pending_remote.is_empty()
-            && !flow.has_deferred_remote_data
-        {
-            if socket.may_send() {
-                if flow_budget_state.tcp_half_closed.contains_key(handle) {
-                    // With crossed FINs, a LAST-ACK socket can close with
-                    // bytes still in its ring. Drain them in CLOSE-WAIT.
-                    if socket.state() == tcp::State::CloseWait && socket.can_recv() {
-                        continue;
-                    }
-                    // ACK a tail arriving with FIN before TIME-WAIT cleanup
-                    // can take the receive ring out of the polling set.
-                    socket.set_ack_delay(None);
-                }
-                socket.close();
-            } else if socket.state() == tcp::State::SynReceived {
-                // smoltcp cannot send FIN while its SYN is unacknowledged.
-                flow_budget_state.tcp_fin_waits_for_handshake = true;
-            }
+            grow_tcp_send_buffer(socket);
         }
     }
-
+    while socket.can_send() {
+        let Some(front) = flow.pending_remote.front_mut() else {
+            break;
+        };
+        let written = match socket.send_slice(front) {
+            Ok(written) => written,
+            Err(_) => {
+                socket.abort();
+                break;
+            }
+        };
+        if written == 0 {
+            break;
+        }
+        written_bytes = written_bytes.saturating_add(written);
+        let pending_before = flow.pending_remote_bytes;
+        let whole = written == front.len();
+        if whole {
+            flow.pending_remote_bytes = flow.pending_remote_bytes.saturating_sub(front.len());
+            flow_budget_state.record_pending_remote_dequeue(pending_before, front.len());
+            flow.pending_remote.pop_front();
+        } else {
+            *front = front.slice(written..);
+            flow.pending_remote_bytes = flow.pending_remote_bytes.saturating_sub(written);
+            flow_budget_state.record_pending_remote_dequeue(pending_before, written);
+        }
+        flow_budget_state.tcp_remote.record_download_held(
+            pending_before.saturating_add(flow.remote_granted_bytes as usize),
+            flow.pending_remote_bytes
+                .saturating_add(flow.remote_granted_bytes as usize),
+        );
+        if !whole {
+            break;
+        }
+    }
+    acknowledge_remote_data(flow, flow_budget_state);
+    if flow.remote_closed
+        && !flow.remote_aborted
+        && flow.pending_remote.is_empty()
+        && !flow.has_deferred_remote_data
+    {
+        if socket.may_send() {
+            if flow_budget_state.tcp_half_closed.contains_key(handle) {
+                // With crossed FINs, a LAST-ACK socket can close with
+                // bytes still in its ring. Drain them in CLOSE-WAIT.
+                if socket.state() == tcp::State::CloseWait && socket.can_recv() {
+                    return written_bytes;
+                }
+                // ACK a tail arriving with FIN before TIME-WAIT cleanup
+                // can take the receive ring out of the polling set.
+                socket.set_ack_delay(None);
+            }
+            socket.close();
+        } else if socket.state() == tcp::State::SynReceived {
+            // smoltcp cannot send FIN while its SYN is unacknowledged.
+            flow_budget_state.tcp_fin_waits_for_handshake = true;
+        }
+    }
     written_bytes
 }
 
@@ -3830,7 +3882,12 @@ fn read_socket_data_to_remote(
         .tcp_upload
         .capacity_waiting
         .store(false, Ordering::SeqCst);
-    for (handle, flow) in flows {
+    let mut offset = 0;
+    while let Some(handle) = sockets.next_active_handle(&mut offset) {
+        let Some(flow) = flows.get_mut(&handle) else {
+            continue;
+        };
+        let handle = &handle;
         if flow.remote_aborted {
             // Ingress may just have acknowledged the final bytes of a failed
             // download. A closed upload channel must not discard that tail,
@@ -3973,6 +4030,7 @@ fn read_socket_data_to_remote(
             )
         {
             flow.to_remote = None;
+            flow_budget_state.closing_count = None;
         } else if let Some(socket) = parked {
             flow_budget_state
                 .tcp_half_closed
@@ -3986,47 +4044,50 @@ fn cleanup_closed_tcp_flows(
     flows: &mut HashMap<SocketHandle, TcpFlow>,
     flow_budget_state: &mut FlowBudgetState,
 ) {
-    let closed = flows
-        .iter()
-        .filter_map(|(&handle, flow)| {
-            let socket = sockets.get::<tcp::Socket>(handle);
-            // smoltcp clears the tuple after emitting the abort's RST. While
-            // packet credit is exhausted it still owns an unsent reset.
-            // A flow socket returning to LISTEN was reset during handshake.
-            if (socket.is_open() && !socket.is_listening())
-                || (socket.state() == tcp::State::Closed && socket.remote_endpoint().is_some())
+    // The cursor is an offset, not a borrowed iterator. Removal never
+    // shifts smoltcp slots, so a close needs no temporary list or second pass.
+    let before = flows.len();
+    let mut offset = 0;
+    while let Some(handle) = sockets.next_active_handle(&mut offset) {
+        let socket = sockets.get::<tcp::Socket>(handle);
+        // smoltcp clears the tuple after emitting the abort's RST. While
+        // packet credit is exhausted it still owns an unsent reset.
+        // A flow socket returning to LISTEN was reset during handshake.
+        if (socket.is_open() && !socket.is_listening())
+            || (socket.state() == tcp::State::Closed && socket.remote_endpoint().is_some())
+        {
+            continue;
+        }
+        if let Some(parked) = flow_budget_state.tcp_half_closed.get_mut(&handle) {
+            let Some(flow) = flows.get(&handle) else {
+                continue;
+            };
+            // Both FINs can be on the wire while the writer still
+            // flushes data. Its terminal event releases the flow.
+            if socket.state() == tcp::State::TimeWait {
+                // Egress sent the final ACK. Release both buffers now
+                // unless backpressure left bytes in the receive ring.
+                let mut finished = std::mem::replace(
+                    sockets.get_mut::<tcp::Socket>(handle),
+                    tcp::Socket::new(
+                        tcp::SocketBuffer::new(Vec::new()),
+                        tcp::SocketBuffer::new(Vec::new()),
+                    ),
+                );
+                if finished.can_recv() {
+                    finished.shrink_send_buffer(Vec::new());
+                    *parked = Some(Box::new(finished));
+                }
+            }
+            if (parked.is_some() || flow.to_remote.is_none())
+                && !flow.task.as_ref().is_some_and(AbortHandle::is_finished)
             {
-                return None;
+                continue;
             }
-            if let Some(parked) = flow_budget_state.tcp_half_closed.get_mut(&handle) {
-                // Both FINs can be on the wire while the writer still
-                // flushes data. Its terminal event releases the flow.
-                if socket.state() == tcp::State::TimeWait {
-                    // Egress sent the final ACK. Release both buffers now
-                    // unless backpressure left bytes in the receive ring.
-                    let mut finished = std::mem::replace(
-                        sockets.get_mut::<tcp::Socket>(handle),
-                        tcp::Socket::new(
-                            tcp::SocketBuffer::new(Vec::new()),
-                            tcp::SocketBuffer::new(Vec::new()),
-                        ),
-                    );
-                    if finished.can_recv() {
-                        finished.shrink_send_buffer(Vec::new());
-                        *parked = Some(Box::new(finished));
-                    }
-                }
-                if (parked.is_some() || flow.to_remote.is_none())
-                    && !flow.task.as_ref().is_some_and(AbortHandle::is_finished)
-                {
-                    return None;
-                }
-            }
-            Some(handle)
-        })
-        .collect::<Vec<_>>();
-
-    for handle in closed {
+        }
+        if !flows.contains_key(&handle) {
+            continue;
+        }
         flow_budget_state.socket_credits.remove(handle);
         flow_budget_state.tcp_half_closed.remove(&handle);
         if let Some(mut flow) = flows.remove(&handle) {
@@ -4037,6 +4098,14 @@ fn cleanup_closed_tcp_flows(
             flow_budget_state.record_pending_remote_remove_flow(flow.pending_remote_bytes);
         }
         sockets.remove(handle);
+    }
+    if before != flows.len() {
+        flow_budget_state.closing_count = None;
+        // A handle can only be reused after this entire sweep returns.
+        // Prune once, including when a whole batch of flows closed.
+        if let Some(ready) = &mut flow_budget_state.tcp_writers {
+            ready.retain(|handle| flows.contains_key(handle));
+        }
     }
 }
 
@@ -4099,7 +4168,7 @@ fn abort_stalled_closed_tcp_flows(
     waits.retain(|handle, _| flows.contains_key(handle));
     let mut aborted = false;
     for (handle, flow) in flows {
-        let socket = sockets.get_mut::<tcp::Socket>(*handle);
+        let socket = sockets.get::<tcp::Socket>(*handle);
         let state = socket.state();
         if (state != tcp::State::FinWait2 && !(flow.remote_closed && socket.is_open()))
             || flow
@@ -4129,7 +4198,7 @@ fn abort_stalled_closed_tcp_flows(
             };
         }
         if now >= wait.deadline() {
-            socket.abort();
+            sockets.get_mut::<tcp::Socket>(*handle).abort();
             waits.remove(handle);
             aborted = true;
         }
@@ -7742,7 +7811,7 @@ fn release_idle_tcp_send_buffers(
 ) -> Option<TokioInstant> {
     let mut next_release: Option<TokioInstant> = None;
     for (handle, flow) in flows {
-        let socket = sockets.get_mut::<tcp::Socket>(*handle);
+        let socket = sockets.get::<tcp::Socket>(*handle);
         if socket.send_capacity() == 0 {
             flow.send_buffer_idle_since = None;
             continue;
@@ -7761,7 +7830,9 @@ fn release_idle_tcp_send_buffers(
             continue;
         }
         // The send queue is empty, so smoltcp takes the empty buffer.
-        socket.shrink_send_buffer(Vec::new());
+        sockets
+            .get_mut::<tcp::Socket>(*handle)
+            .shrink_send_buffer(Vec::new());
         flow.send_buffer_idle_since = None;
     }
     next_release
@@ -12781,6 +12852,61 @@ mod tests {
             );
             sent_reset && self.tcp_flows.is_empty()
         }
+    }
+
+    #[test]
+    fn indexed_writer_wakes_an_idle_socket_and_deduplicates_completion() {
+        let mut h = TcpCloseHarness::established();
+        h.sockets.enable_tun_tcp_cache();
+        h.flow_budget_state.tcp_writers = Some(Vec::new());
+        h.iface.poll(Instant::now(), &mut h.device, &mut h.sockets);
+        assert!(h.sockets.next_active_handle(&mut 0).is_none());
+        let data = |generation| StackEvent::RemoteData {
+            generation,
+            handle: h.handle,
+            data: Bytes::from_static(b"first"),
+            delivery: DownloadDelivery::test(),
+        };
+        let mut udp = HashMap::new();
+        for generation in [0, TcpCloseHarness::GENERATION, TcpCloseHarness::GENERATION] {
+            assert!(try_apply_stack_event(
+                data(generation),
+                &mut h.tcp_flows,
+                &mut h.flow_budget_state,
+                &mut udp,
+                &mut h.device
+            )
+            .is_ok());
+            let expected = usize::from(generation != 0);
+            assert_eq!(
+                h.flow_budget_state.tcp_writers.as_ref().unwrap().len(),
+                expected
+            );
+        }
+        assert_eq!(
+            write_remote_data_to_sockets(
+                &mut h.sockets,
+                &mut h.tcp_flows,
+                &mut h.flow_budget_state
+            ),
+            10
+        );
+        assert!(h.flow_budget_state.tcp_writers.as_ref().unwrap().is_empty());
+        assert_eq!(h.sockets.next_active_handle(&mut 0), Some(h.handle));
+        assert!(try_apply_stack_event(
+            StackEvent::RemoteAborted {
+                handle: h.handle,
+                generation: TcpCloseHarness::GENERATION
+            },
+            &mut h.tcp_flows,
+            &mut h.flow_budget_state,
+            &mut udp,
+            &mut h.device
+        )
+        .is_ok());
+        write_remote_data_to_sockets(&mut h.sockets, &mut h.tcp_flows, &mut h.flow_budget_state);
+        assert!(h.resets_and_forgets_the_flow());
+        assert!(h.flow_budget_state.tcp_writers.unwrap().is_empty());
     }
 
     #[test]

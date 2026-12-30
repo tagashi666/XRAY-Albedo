@@ -322,3 +322,10 @@ first matching listener, including when a lower slot was recycled. An
 established socket may skip subsequent idle polls only after a successful
 dispatch with no output and no scheduled event. A matched packet or user
 mutation wakes it. Other users, including WireGuard, leave this disabled.
+
+The local TUN cache maintains a bitmap of runnable slots in the socket set.
+Ingress and mutable access mark slots active, as does insertion into a
+vacant position. Only established sockets with no pending timer, no
+egress and no buffered input may leave the active set. Polling, timer
+selection and the host bridge use the same index. Round-robin egress
+retains its resume position across a full device queue.

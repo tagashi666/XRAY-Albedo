@@ -214,6 +214,7 @@ fn tun_tcp_cached_port_rechecks_tuples_and_wakes_idle_sockets() {
     // a second bridge for the first connection.
     let spare = connect(&mut sockets, 13);
     assert_eq!(iface.poll_at(now, &sockets), None);
+    assert!(sockets.next_active_handle(&mut 0).is_none());
     sockets.remove(spare.0);
     let target = IpEndpoint::new(first.1, 443);
     add_tcp_listener(&mut sockets, &mut listeners, target, 1500);
@@ -233,6 +234,13 @@ fn tun_tcp_cached_port_rechecks_tuples_and_wakes_idle_sockets() {
         packet.payload = &body;
         device.push_inbound(encode(client, server, &packet));
         iface.poll(now, &mut device, &mut sockets);
+        // A blocked writer may have no further incoming packets.
+        // Even after the delayed ACK, unread data keeps the slot ready.
+        let mut cursor = 0;
+        assert!(
+            std::iter::from_fn(|| sockets.next_active_handle(&mut cursor))
+                .any(|active| active == handle)
+        );
         let socket = sockets.get_mut::<tcp::Socket>(handle);
         let mut read = [0; 42];
         assert_eq!(socket.recv_slice(&mut read), Ok(42));
@@ -249,4 +257,33 @@ fn tun_tcp_cached_port_rechecks_tuples_and_wakes_idle_sockets() {
         .expect("pending retransmission");
     iface.poll(due, &mut device, &mut sockets);
     assert!(device.pop_outbound().is_some());
+}
+
+#[test]
+fn tun_ready_index_crosses_empty_words_and_reuses_vacant_slots() {
+    let mut sockets = SocketSet::new(Vec::new());
+    let make = || {
+        tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 128]),
+            tcp::SocketBuffer::new(vec![0; 128]),
+        )
+    };
+    let slots: Vec<_> = (0..196).map(|_| sockets.add(make())).collect();
+    sockets.enable_tun_tcp_cache();
+    for (i, &h) in slots.iter().enumerate() {
+        if !matches!(i, 63 | 64 | 193) {
+            sockets.remove(h);
+        }
+    }
+    for _ in 0..2 {
+        let mut offset = 0;
+        for i in [63, 64, 193] {
+            assert_eq!(sockets.next_active_handle(&mut offset), Some(slots[i]));
+        }
+        assert_eq!(sockets.next_active_handle(&mut offset), None);
+        // Iteration invalidates the cache, but holes are never delivered.
+        assert_eq!(sockets.iter_mut().count(), 3);
+    }
+    assert_eq!(sockets.add(make()), slots[0]);
+    assert_eq!(sockets.next_active_handle(&mut 0), Some(slots[0]));
 }

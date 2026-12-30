@@ -326,7 +326,7 @@ impl OpenSlot {
 
 pub(super) fn record_occupancy(
     context: &TunRuntimeContext,
-    state: &FlowBudgetState,
+    state: &mut FlowBudgetState,
     flows: &HashMap<SocketHandle, TcpFlow>,
     listeners: &HashMap<IpEndpoint, TcpListenerState>,
 ) {
@@ -336,10 +336,14 @@ pub(super) fn record_occupancy(
         .saturating_sub(context.tcp_pending_open_permits.available_permits());
     let waiting =
         wait_limit(base, &state.mobile).saturating_sub(context.tcp_waiters.available_permits());
-    let closing = flows
-        .values()
-        .filter(|f| f.remote_closed || f.remote_aborted || f.to_remote.is_none())
-        .count();
+    // Only a lifecycle transition can change the number of closing
+    // flows. Uploads and pure ACK turns keep the previous count.
+    let closing = *state.closing_count.get_or_insert_with(|| {
+        flows
+            .values()
+            .filter(|f| f.remote_closed || f.remote_aborted || f.to_remote.is_none())
+            .count()
+    });
     context.tun.record_tcp_occupancy(TcpOccupancy {
         listeners: listeners.len(),
         opening,

@@ -3358,3 +3358,247 @@
 +        }
 +
 +        #[cfg(not(feature = "alloc"))]
+--- a/src/iface/socket_set.rs
++++ b/src/iface/socket_set.rs
+@@ -25,2 +24,0 @@
+-    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+-    pub(crate) tcp_idle: bool,
+@@ -37,0 +36,45 @@
++}
++
++// Keep scheduling information contiguous rather than reading a flag
++// inside every TCP socket on every packet. A borrowed set may have holes.
++#[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++#[derive(Debug)]
++struct TunIndex {
++    hints: [u16; 512],
++    active: alloc::vec::Vec<u64>,
++}
++
++#[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++impl TunIndex {
++    #[inline]
++    fn wake(&mut self, slot: usize) {
++        let word = slot / 64;
++        if word >= self.active.len() {
++            self.active.resize(word + 1, 0);
++        }
++        self.active[word] |= 1 << (slot % 64);
++    }
++
++    #[inline]
++    fn clear(&mut self, slot: usize) {
++        self.active[slot / 64] &= !(1 << (slot % 64));
++    }
++
++    #[inline]
++    fn next(&self, slot: usize) -> Option<usize> {
++        let mut word = slot / 64;
++        let mut bits = *self.active.get(word)? & (u64::MAX << (slot % 64));
++        while bits == 0 {
++            word += 1;
++            bits = *self.active.get(word)?;
++        }
++        Some(word * 64 + bits.trailing_zeros() as usize)
++    }
++}
++
++/// A cursor owns no borrow of the set. Processing an active socket can
++/// mutate it without building a fresh vector of handles on every turn.
++pub(crate) struct PollCursor {
++    position: usize,
++    end: usize,
++    wrap: usize,
+@@ -49 +92 @@
+-    tcp_hints: Option<alloc::boxed::Box<[u16; 512]>>,
++    tun: Option<alloc::boxed::Box<TunIndex>>,
+@@ -62 +105 @@
+-            tcp_hints: None,
++            tun: None,
+@@ -72,4 +115,8 @@
+-        self.tcp_hints = Some(alloc::boxed::Box::new([u16::MAX; 512]));
+-        for item in self.items_mut() {
+-            item.tcp_idle = false;
+-        }
++        let mut index = TunIndex {
++            hints: [u16::MAX; 512],
++            active: alloc::vec::Vec::new(),
++        };
++        for item in self.items() {
++            index.wake(item.meta.handle.0);
++        }
++        self.tun = Some(alloc::boxed::Box::new(index));
+@@ -80 +127 @@
+-        self.tcp_hints.is_some()
++        self.tun.is_some()
+@@ -93,2 +140,2 @@
+-        let hit = self.tcp_hints.as_ref().and_then(|hints| {
+-            let hint = hints[slot];
++        let hit = self.tun.as_ref().and_then(|cache| {
++            let hint = cache.hints[slot];
+@@ -110 +157 @@
+-                let cache = self.tcp_hints.is_some();
++                let cache = self.tun.is_some();
+@@ -127,2 +174,2 @@
+-                if let Some(hints) = &mut self.tcp_hints {
+-                    hints[slot] = u16::try_from(i).unwrap_or(u16::MAX);
++                if let Some(cache) = &mut self.tun {
++                    cache.hints[slot] = u16::try_from(i).unwrap_or(u16::MAX);
+@@ -147,6 +194 @@
+-                inner: Some(Item {
+-                    meta,
+-                    socket,
+-                    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+-                    tcp_idle: false,
+-                }),
++                inner: Some(Item { meta, socket }),
+@@ -160,0 +203,4 @@
++                #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++                if let Some(cache) = &mut self.tun {
++                    cache.wake(index);
++                }
+@@ -170,0 +217,4 @@
++                #[cfg(feature = "socket-tcp")]
++                if let Some(cache) = &mut self.tun {
++                    cache.wake(index);
++                }
+@@ -199,2 +249,2 @@
+-                {
+-                    item.tcp_idle = false;
++                if let Some(cache) = &mut self.tun {
++                    cache.wake(handle.0);
+@@ -214,0 +265,4 @@
++        #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++        if let Some(cache) = &mut self.tun {
++            cache.clear(handle.0);
++        }
+@@ -228,7 +282,5 @@
+-        self.items_mut().map(|i| {
+-            #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+-            {
+-                i.tcp_idle = false;
+-            }
+-            (i.meta.handle, &mut i.socket)
+-        })
++        #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++        if let Some(cache) = &mut self.tun {
++            cache.active.fill(u64::MAX);
++        }
++        self.items_mut().map(|i| (i.meta.handle, &mut i.socket))
+@@ -247,15 +299,66 @@
+-    /// Visit every occupied storage slot once, starting at a resumable index.
+-    pub(crate) fn items_mut_from(
+-        &mut self,
+-        start: usize,
+-    ) -> impl Iterator<Item = (usize, &mut Item<'a>)> + '_ {
+-        let start = start % self.sockets.len().max(1);
+-        let (before, after) = self.sockets.split_at_mut(start);
+-        after
+-            .iter_mut()
+-            .enumerate()
+-            .map(move |(index, slot)| (start + index, slot))
+-            .chain(before.iter_mut().enumerate())
+-            .filter_map(|(index, slot)| slot.inner.as_mut().map(|item| (index, item)))
+-    }
+-}
++    /// Return the next socket requiring service, advancing the caller's
++    /// offset. Start each pass at zero. With the TUN cache disabled all
++    /// occupied slots are visited. A cached set only omits idle TCP sockets
++    /// that have no buffered input and no outstanding timer.
++    #[inline]
++    pub fn next_active_handle(&self, offset: &mut usize) -> Option<SocketHandle> {
++        while *offset < self.sockets.len() {
++            let slot = *offset;
++            #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++            let slot = match &self.tun {
++                Some(index) => index.next(slot)?,
++                None => slot,
++            };
++            let entry = self.sockets.get(slot)?;
++            *offset = slot + 1;
++            if entry.inner.is_some() {
++                return Some(SocketHandle(slot));
++            }
++        }
++        None
++    }
++
++    pub(crate) fn poll_items(&self) -> impl Iterator<Item = &Item<'a>> + '_ {
++        let mut position = 0;
++        core::iter::from_fn(move || {
++            let handle = self.next_active_handle(&mut position)?;
++            self.sockets[handle.0].inner.as_ref()
++        })
++    }
++
++    pub(crate) fn poll_cursor(&self, start: usize) -> PollCursor {
++        let len = self.sockets.len();
++        let start = if start < len {
++            start
++        } else {
++            start % len.max(1)
++        };
++        PollCursor {
++            position: start,
++            end: len,
++            wrap: start,
++        }
++    }
++
++    pub(crate) fn poll_next(&mut self, cursor: &mut PollCursor) -> Option<(usize, &mut Item<'a>)> {
++        loop {
++            if let Some(handle) = self.next_active_handle(&mut cursor.position) {
++                if handle.0 < cursor.end {
++                    return Some((handle.0, self.sockets[handle.0].inner.as_mut()?));
++                }
++            }
++            if cursor.wrap == 0 {
++                return None;
++            }
++            cursor.position = 0;
++            cursor.end = core::mem::take(&mut cursor.wrap);
++        }
++    }
++
++    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++    pub(crate) fn park(&mut self, slot: usize) {
++        if let Some(cache) = &mut self.tun {
++            cache.clear(slot);
++        }
++    }
++}
+--- a/src/iface/interface/mod.rs
++++ b/src/iface/interface/mod.rs
+@@ -623 +623 @@
+-            .items()
++            .poll_items()
+@@ -625,4 +624,0 @@
+-                #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+-                if item.tcp_idle && sockets.tun_tcp_cache() {
+-                    return None;
+-                }
+@@ -750 +746,2 @@
+-        for (index, item) in sockets.items_mut_from(self.egress_cursor.unwrap_or(0)) {
++        let mut cursor = sockets.poll_cursor(self.egress_cursor.unwrap_or(0));
++        while let Some((index, item)) = sockets.poll_next(&mut cursor) {
+@@ -752,3 +749 @@
+-            if cache && item.tcp_idle {
+-                continue;
+-            }
++            let mut park = false;
+@@ -831 +826,5 @@
+-                                item.tcp_idle = socket.poll_at(&mut self.inner) == PollAt::Ingress;
++                                // The bridge may have stopped reading because
++                                // its upload queue is full. Unread bytes must
++                                // be retried even when no further ACK arrives.
++                                park = !socket.can_recv()
++                                    && socket.poll_at(&mut self.inner) == PollAt::Ingress;
+@@ -877 +876,7 @@
+-                Ok(()) => {}
++                Ok(()) =>
++                {
++                    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
++                    if park {
++                        sockets.park(index);
++                    }
++                }
