@@ -987,6 +987,7 @@ const MOBILE_INITIAL_CREDIT: u64 = 8 * 1024;
 const SHARED_PROGRESS: usize = 21 << 10;
 const SHARED_BULK_WINDOW: u64 = 32 << 10;
 const MOBILE_INITIAL_SEND: u64 = 4 * 1024;
+const DEDICATED_SEND_MAX: u64 = 256 << 10;
 const DEDICATED_RECEIVE_MAX: u64 = 5632 << 10;
 
 /// Use the dedicated split only on a fresh Mobile Core with one XHTTP/3
@@ -1011,6 +1012,7 @@ pub(super) fn mobile_connection_limit(budget: &Budget) -> usize {
 struct GrowthPool {
     dedicated: bool,
     connections: usize,
+    bulk_size: usize,
     quick: Arc<Semaphore>,
     downloads: Arc<Semaphore>,
     bulk: Arc<Semaphore>,
@@ -1044,6 +1046,7 @@ impl GrowthPool {
         Arc::new(Self {
             dedicated,
             connections,
+            bulk_size: bulk,
             quick: pool(8),
             downloads: pool(downloads),
             bulk: pool(bulk),
@@ -1121,9 +1124,22 @@ impl MobileCredit {
                 64 << 10
             };
         let (pool, held, maximum) = if self.pool.dedicated && send {
-            (&self.pool.uploads, &mut self.upload, 256 << 10)
+            (&self.pool.uploads, &mut self.upload, DEDICATED_SEND_MAX)
         } else if self.pool.dedicated && !short {
-            let next = (*current * 2).clamp(128 << 10, DEDICATED_RECEIVE_MAX);
+            let mut next = (*current * 2).clamp(128 << 10, DEDICATED_RECEIVE_MAX);
+            // A whole doubling near saturation can leave half the
+            // readers one RTT behind for the life of the connection.
+            // Each paid bulk grant owns one Arc after merge. Use that
+            // count only to pace this step, never for admission. Once a
+            // reader reaches its share it can still use any spare credit.
+            if let Some(paid) = &self.bulk {
+                let owners = Arc::strong_count(&self.pool.bulk).saturating_sub(1).max(1);
+                let share = self.pool.bulk_size / owners;
+                let remaining = share.saturating_sub(paid.num_permits());
+                if owners > 1 && remaining != 0 {
+                    next = next.min(*current + remaining as u64);
+                }
+            }
             (&self.pool.bulk, &mut self.bulk, next)
         } else if send && *current < post {
             (&self.pool.uploads, &mut self.upload, post)
@@ -1204,6 +1220,10 @@ static XHTTP_UPLOADS: TransferActivity = TransferActivity::new();
 /// CPU per byte. Eight lossless uploads sharing 8 MiB cost 2–4% more CPU
 /// per byte than with 2 MiB each.
 struct XhttpSendWindow {
+    // At most the in-flight fixed POST bodies on this QUIC connection.
+    // A reply may be pending while the next POST is already transmitting.
+    packet_bytes: AtomicU64,
+    dedicated: bool,
     mobile: Option<Arc<Mutex<MobileCredit>>>,
     window: AtomicU64,
     /// The activity period in which this connection last counted.
@@ -1224,6 +1244,10 @@ impl XhttpSendWindow {
         };
         connection.set_send_window(initial);
         Self {
+            packet_bytes: AtomicU64::new(0),
+            dedicated: mobile
+                .as_ref()
+                .is_some_and(|credit| lock_unpoisoned(credit).pool.dedicated),
             mobile,
             window: AtomicU64::new(initial),
             period: AtomicU64::new(0),
@@ -1254,7 +1278,7 @@ impl XhttpSendWindow {
             let cap = body_len
                 .unwrap_or(u64::MAX)
                 .saturating_add(MOBILE_INITIAL_SEND);
-            if cap <= current {
+            if cap <= current || (self.dedicated && current >= DEDICATED_SEND_MAX) {
                 return;
             }
             let wanted = if current < 128 << 10 {
@@ -1772,8 +1796,8 @@ impl H3Client {
         &self,
         request: Request<()>,
         body: Bytes,
-    ) -> Result<Option<(H3Upload, H3PendingResponse)>, H3Error> {
-        self.probe(true, self.start_with_packet(request, Some(body)))
+    ) -> Result<Option<(H3PacketUpload, H3PendingResponse)>, H3Error> {
+        self.probe(true, self.start_with_packet(request, body))
             .await
     }
 
@@ -1895,9 +1919,10 @@ impl H3Client {
             && request.method() == Method::GET
             && !request.headers().contains_key(http::header::CONTENT_LENGTH)
         {
-            let (mut send, recv, shared) = self.start_exchange(request).await?;
+            let (mut send, recv, shared) = self.start_exchange(request, ExchangeKind::Get).await?;
             self.driver.live_gets.fetch_add(1, Ordering::AcqRel);
             let download = Box::new(Download {
+                is_get: true,
                 driver: Arc::clone(&self.driver),
                 recv,
                 unsampled: 0,
@@ -1929,56 +1954,13 @@ impl H3Client {
         &self,
         request: Request<()>,
     ) -> Result<(H3Upload, H3PendingResponse), H3Error> {
-        self.start_with_packet(request, None).await
-    }
-
-    async fn start_exchange(
-        &self,
-        request: Request<()>,
-    ) -> Result<(H3SendHalf, H3RecvHalf, Arc<ExchangeShared>), H3Error> {
-        let mut send_request = self.send_request.clone();
-        let request_stream =
-            send_request
-                .send_request(request)
-                .await
-                .map_err(|source| H3Error::Http3Stream {
-                    context: "request headers could not be sent",
-                    source,
-                })?;
-        let (send, recv) = request_stream.split();
-
-        let (cancel, _) = watch::channel(false);
-        let shared = Arc::new(ExchangeShared {
-            cancel,
-            _connection_guard: send_request,
-            driver: Arc::clone(&self.driver),
-        });
-        Ok((send, recv, shared))
-    }
-
-    /// A packet-up worker already owns the body. Pass slices directly to
-    /// the wire worker, keeping any mobile reservation with the bytes.
-    pub(super) async fn start_with_packet(
-        &self,
-        request: Request<()>,
-        packet: Option<Bytes>,
-    ) -> Result<(H3Upload, H3PendingResponse), H3Error> {
         let response_is_bodyless = request.method() == Method::HEAD;
-        let expected_content_length = request
-            .headers()
-            .get(http::header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok());
-        let (send, recv, shared) = self.start_exchange(request).await?;
+        let expected_content_length = content_length(&request);
+        let (send, recv, shared) = self
+            .start_exchange(request, ExchangeKind::Streaming)
+            .await?;
         let upload_status = Arc::new(UploadWorkerStatus::new());
-        // Packet-up already owns its complete body. Its handle only
-        // waits for shutdown, never writes through the duplex buffers.
-        let capacity = if packet.is_some() {
-            1
-        } else {
-            MAX_UPLOAD_DATA_BYTES
-        };
-        let (upload, upload_reader) = tokio::io::duplex(capacity);
+        let (upload, upload_reader) = tokio::io::duplex(MAX_UPLOAD_DATA_BYTES);
         let (upload_finished, upload_completion) = oneshot::channel();
         let (response_headers, response_waiter) = oneshot::channel();
         let (response_body, body_waiter) = mpsc::channel(RESPONSE_QUEUE_DEPTH);
@@ -1986,7 +1968,6 @@ impl H3Client {
         tokio::spawn(drive_upload(
             send,
             upload_reader,
-            packet,
             expected_content_length,
             Arc::clone(&shared),
             Arc::clone(&upload_status),
@@ -2012,6 +1993,82 @@ impl H3Client {
             H3PendingResponse {
                 headers: Some(response_waiter),
                 body: Some(ResponseSource::Worker(body_waiter)),
+                response_is_bodyless,
+                cancel_on_drop: true,
+                shared,
+            },
+        ))
+    }
+
+    async fn start_exchange(
+        &self,
+        request: Request<()>,
+        kind: ExchangeKind,
+    ) -> Result<(H3SendHalf, H3RecvHalf, Arc<ExchangeShared>), H3Error> {
+        let mut send_request = self.send_request.clone();
+        let request_stream =
+            send_request
+                .send_request(request)
+                .await
+                .map_err(|source| H3Error::Http3Stream {
+                    context: "request headers could not be sent",
+                    source,
+                })?;
+        let (send, recv) = request_stream.split();
+
+        let cancel = matches!(kind, ExchangeKind::Streaming).then(|| watch::channel(false).0);
+        let packet_bytes = match kind {
+            ExchangeKind::Packet(bytes) if self.driver.send_window.dedicated => bytes as u64,
+            _ => 0,
+        };
+        if packet_bytes != 0 {
+            self.driver
+                .send_window
+                .packet_bytes
+                .fetch_add(packet_bytes, Ordering::Relaxed);
+        }
+        let shared = Arc::new(ExchangeShared {
+            packet_bytes,
+            cancel,
+            _connection_guard: send_request,
+            driver: Arc::clone(&self.driver),
+        });
+        Ok((send, recv, shared))
+    }
+
+    /// The packet worker polls both halves together. A fixed POST needs
+    /// neither background I/O tasks nor staging channels on either leg.
+    pub(super) async fn start_with_packet(
+        &self,
+        request: Request<()>,
+        body: Bytes,
+    ) -> Result<(H3PacketUpload, H3PendingResponse), H3Error> {
+        let response_is_bodyless = request.method() == Method::HEAD;
+        let expected_content_length = content_length(&request);
+        let (send, recv, shared) = self
+            .start_exchange(request, ExchangeKind::Packet(body.len()))
+            .await?;
+        Ok((
+            H3PacketUpload {
+                send: Some(send),
+                body,
+                expected_content_length,
+                started: false,
+                shared: Arc::clone(&shared),
+            },
+            H3PendingResponse {
+                headers: None,
+                body: Some(ResponseSource::Download(Box::new(Download {
+                    is_get: false,
+                    driver: Arc::clone(&self.driver),
+                    recv,
+                    unsampled: 0,
+                    sample_at: 4 * 1024 + 1,
+                    boosted: false,
+                    capacity: None,
+                    data_done: false,
+                    complete: false,
+                }))),
                 response_is_bodyless,
                 cancel_on_drop: true,
                 shared,
@@ -2759,19 +2816,50 @@ fn protect_quic_socket(
     Ok(())
 }
 
+enum ExchangeKind {
+    Streaming,
+    Get,
+    Packet(usize),
+}
+
+fn content_length(request: &Request<()>) -> Option<u64> {
+    request
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+}
+
 struct ExchangeShared {
-    cancel: watch::Sender<bool>,
+    cancel: Option<watch::Sender<bool>>,
+    packet_bytes: u64,
     _connection_guard: H3SendRequest,
     driver: Arc<H3ConnectionDriver>,
 }
 
 impl ExchangeShared {
     fn cancel(&self) {
-        self.cancel.send_replace(true);
+        if let Some(cancel) = &self.cancel {
+            cancel.send_replace(true);
+        }
     }
 
     fn cancellation(&self) -> watch::Receiver<bool> {
-        self.cancel.subscribe()
+        self.cancel
+            .as_ref()
+            .expect("only streaming exchanges spawn workers")
+            .subscribe()
+    }
+}
+
+impl Drop for ExchangeShared {
+    fn drop(&mut self) {
+        if self.packet_bytes != 0 {
+            self.driver
+                .send_window
+                .packet_bytes
+                .fetch_sub(self.packet_bytes, Ordering::Relaxed);
+        }
     }
 }
 
@@ -2783,26 +2871,124 @@ async fn cancelled(receiver: &mut watch::Receiver<bool>) {
     }
 }
 
+// Xray-core can stop reading a fixed-length request with H3_NO_ERROR
+// after consuming Content-Length but before our separate QUIC FIN.
+// Only the finish race, after every declared byte, is benign.
+async fn finish_request(
+    send: &mut H3SendHalf,
+    expected: Option<u64>,
+    delivered: u64,
+) -> Result<(), H3Error> {
+    match send.finish().await {
+        Ok(()) => Ok(()),
+        Err(h3::error::StreamError::RemoteTerminate { code, .. })
+            if code == Code::H3_NO_ERROR && expected == Some(delivered) =>
+        {
+            Ok(())
+        }
+        Err(source) => Err(H3Error::Http3Stream {
+            context: "request body could not be finished",
+            source,
+        }),
+    }
+}
+
+/// Private packet-up half. Its owner joins shutdown with response
+/// draining, so either failure synchronously drops the other half.
+pub(super) struct H3PacketUpload {
+    send: Option<H3SendHalf>,
+    body: Bytes,
+    expected_content_length: Option<u64>,
+    started: bool,
+    shared: Arc<ExchangeShared>,
+}
+
+impl H3PacketUpload {
+    pub(super) async fn shutdown(&mut self) -> io::Result<()> {
+        let Some(send) = self.send.as_mut() else {
+            return Ok(());
+        };
+        // A cancelled send_data may have written a prefix. It cannot
+        // safely be retried, even if a future caller changes the join.
+        if std::mem::replace(&mut self.started, true) {
+            return Err(h3_io_error(H3Error::Cancelled));
+        }
+        let driver = &self.shared.driver;
+        let window = &driver.send_window;
+        let len = self.body.len();
+        let expected = self.expected_content_length;
+        let demand = || {
+            if window.dedicated {
+                Some(window.packet_bytes.load(Ordering::Relaxed).max(len as u64))
+            } else {
+                expected
+            }
+        };
+        if len >= MOBILE_INITIAL_SEND as usize
+            && window.mobile.is_some()
+            && window.window.load(Ordering::Relaxed)
+                < demand()
+                    .unwrap_or(len as u64)
+                    .saturating_add(MOBILE_INITIAL_SEND)
+        {
+            driver.update_send_window(demand());
+        }
+        let mut sample = window.sample_bytes();
+        let mut burst = 0;
+        while !self.body.is_empty() {
+            let count = self.body.len().min(MAX_UPLOAD_DATA_BYTES);
+            send.send_data(self.body.split_to(count))
+                .await
+                .map_err(|source| {
+                    h3_io_error(H3Error::Http3Stream {
+                        context: "request DATA could not be sent",
+                        source,
+                    })
+                })?;
+            if count >= sample {
+                driver.update_send_window(demand());
+                sample = window.sample_bytes();
+            } else {
+                sample -= count;
+            }
+            burst += 1;
+            if burst == 8 && !self.body.is_empty() {
+                // A writable socket must still let the paired response
+                // make progress and surface early rejections.
+                burst = 0;
+                tokio::task::yield_now().await;
+            }
+        }
+        self.body = Bytes::new();
+        finish_request(send, expected, len as u64)
+            .await
+            .map_err(h3_io_error)?;
+        self.send = None;
+        Ok(())
+    }
+}
+
+impl Drop for H3PacketUpload {
+    fn drop(&mut self) {
+        if let Some(send) = self.send.as_mut() {
+            send.stop_stream(Code::H3_REQUEST_CANCELLED);
+        }
+    }
+}
+
 async fn drive_upload(
     mut send: H3SendHalf,
     mut input: DuplexStream,
-    mut packet: Option<Bytes>,
     expected_content_length: Option<u64>,
     shared: Arc<ExchangeShared>,
     status: Arc<UploadWorkerStatus>,
     completion: oneshot::Sender<Result<(), H3Error>>,
 ) {
     let mut cancellation = shared.cancellation();
-    let mut buffer = if packet.is_some() {
-        Vec::new()
-    } else {
-        vec![0_u8; MAX_UPLOAD_DATA_BYTES]
-    };
+    let mut buffer = vec![0_u8; MAX_UPLOAD_DATA_BYTES];
     let mut since_window_sample = 0_usize;
     let result = loop {
-        let data = if let Some(body) = &mut packet {
-            body.split_to(body.len().min(MAX_UPLOAD_DATA_BYTES))
-        } else {
+        let data = {
             let read = tokio::select! {
                 biased;
                 () = cancelled(&mut cancellation) => break Err(H3Error::Cancelled),
@@ -2818,23 +3004,7 @@ async fn drive_upload(
             break tokio::select! {
                 biased;
                 () = cancelled(&mut cancellation) => Err(H3Error::Cancelled),
-                result = send.finish() => match result {
-                    Ok(()) => Ok(()),
-                    // Xray-core stops reading a fixed-length H3 request with
-                    // H3_NO_ERROR as soon as it has consumed Content-Length.
-                    // That STOP_SENDING can race with our separate QUIC FIN.
-                    // Accept it only when every declared body byte has already
-                    // passed send_data. Unknown-length and partial uploads,
-                    // other codes, and send_data failures remain authoritative.
-                    Err(h3::error::StreamError::RemoteTerminate { code, .. })
-                        if code == Code::H3_NO_ERROR
-                            && expected_content_length
-                                == Some(status.delivered.load(Ordering::Acquire)) => Ok(()),
-                    Err(source) => Err(H3Error::Http3Stream {
-                        context: "request body could not be finished",
-                        source,
-                    }),
-                },
+                result = finish_request(&mut send, expected_content_length, status.delivered.load(Ordering::Acquire)) => result,
             };
         }
 
@@ -2892,6 +3062,7 @@ enum ResponseSource {
 }
 
 struct Download {
+    is_get: bool,
     driver: Arc<H3ConnectionDriver>,
     recv: H3RecvHalf,
     unsampled: usize,
@@ -2907,6 +3078,9 @@ impl Drop for Download {
         // Also covers cancellation before open() or while waiting for headers.
         if !self.complete {
             self.recv.stop_sending(Code::H3_REQUEST_CANCELLED);
+        }
+        if !self.is_get {
+            return;
         }
         if self.boosted {
             lock_unpoisoned(&self.driver.receive_window.tuning).boosted -= 1;
@@ -2938,7 +3112,7 @@ impl Download {
         if self.unsampled < self.sample_at {
             return;
         }
-        if self.driver.shared_gets.load(Ordering::Acquire) {
+        if self.is_get && self.driver.shared_gets.load(Ordering::Acquire) {
             self.sample_at = SHARED_PROGRESS;
             if self.unsampled >= self.sample_at {
                 self.unsampled = 0;
@@ -3650,6 +3824,35 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod mobile_tests {
     use super::*;
+
+    #[test]
+    fn dedicated_concurrent_gets_share_the_final_partial_doubling_and_reuse_released_credit() {
+        let budget = Budget::mobile();
+        configure_single_h3_outbound(&budget);
+        let mut readers: Vec<_> = (0..8)
+            .map(|_| MobileCredit::new(budget.clone(), MOBILE_INITIAL_CREDIT).unwrap())
+            .collect();
+        for reader in &mut readers {
+            reader.short_response_grant(DEDICATED_RECEIVE_MAX);
+        }
+        for _ in 0..4 {
+            for reader in &mut readers {
+                reader.grant(false, DEDICATED_RECEIVE_MAX);
+            }
+        }
+        for reader in &readers {
+            assert_eq!(
+                reader.bulk.as_ref().unwrap().num_permits(),
+                reader.pool.bulk_size / readers.len()
+            );
+        }
+        let before = readers[0].receive;
+        readers.truncate(1);
+        assert!(readers[0].grant(false, DEDICATED_RECEIVE_MAX) > before);
+        assert_eq!(budget.snapshot().denied, 0);
+        drop(readers);
+        assert_eq!(budget.snapshot().used, 0);
+    }
 
     #[test]
     fn retired_shared_slots_can_fund_a_progressing_reader_but_not_an_opening_one() {

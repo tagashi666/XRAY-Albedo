@@ -700,6 +700,55 @@ async fn h1_packet_up_batches_and_reuses_only_a_fully_drained_upload_socket() {
 }
 
 #[tokio::test]
+async fn mobile_h1_returns_post_budget_before_the_status_and_after_cancel() {
+    use xray_transport::mobile_budget::{Budget, Category};
+    for budget in [Budget::mobile(), Budget::low_memory()] {
+        let (down, mut down_peer) = tokio::io::duplex(16 << 10);
+        let (up, mut up_peer) = tokio::io::duplex(16 << 10);
+        let transport = budget.sync_scope(|| {
+            transport(
+                XhttpModeSelection::PacketUp,
+                XhttpHttpVersion::Http1,
+                unlimited_xmux(),
+                4096,
+            )
+        });
+        let mut flow = transport
+            .open_stream_with_dial(queued_dial([down, up]))
+            .await
+            .unwrap();
+        read_h1_head(&mut down_peer).await.unwrap();
+        down_peer
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let held = || budget.snapshot().by_category[Category::XhttpUpload as usize];
+        flow.write_all(&[7; 4096]).await.unwrap();
+        assert_eq!(held(), 4096);
+        timeout(DEADLINE, async {
+            let head = read_h1_head(&mut up_peer).await.unwrap();
+            assert_eq!(h1_content_length(&head).unwrap(), 4096);
+            let mut first = [0; 4096];
+            up_peer.read_exact(&mut first).await.unwrap();
+            assert_eq!(first, [7; 4096]);
+            while held() != 0 {
+                tokio::task::yield_now().await;
+            }
+            // The response remains stalled. Only the next queued body
+            // should own a reservation, until cancellation releases it.
+            flow.write_all(&[8; 4096]).await.unwrap();
+            assert_eq!(held(), 4096);
+            drop(flow);
+            while held() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn h1_packet_up_idle_flush_and_shutdown_do_not_dial_an_uploader() {
     let (down_client, mut down_server) = tokio::io::duplex(64 * 1024);
     let down = tokio::spawn(async move {

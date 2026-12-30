@@ -2402,6 +2402,68 @@ async fn mobile_packet_drains_early_response_before_peer_reads_the_post() {
 }
 
 #[tokio::test]
+async fn mobile_packet_releases_a_blocked_body_on_cancel_rejection_or_bad_gzip() {
+    use xray_transport::mobile_budget::{Budget, Category};
+    use xray_transport::stream::configure_single_h3_outbound;
+    for failure in [None, Some("503"), Some("gzip response decode failed")] {
+        let budget = Budget::mobile();
+        configure_single_h3_outbound(&budget);
+        let (tls, addr, server) = server_with_options(Some(4096)).await;
+        let dials = Arc::new(AtomicUsize::new(0));
+        let dial = h3_network_dial(tls, addr, dials.clone());
+        let transport = budget.sync_scope(|| {
+            xhttp_h3_transport(XhttpModeSelection::PacketUp, unlimited_xmux(), 512 << 10)
+        });
+        timeout(DEADLINE, async {
+            let mut flow = transport.open_stream_with_h3_dial(dial).await.unwrap();
+            let (_, mut download) = server.accept().await;
+            drain_request(&mut download).await.unwrap();
+            download
+                .send_response(response(StatusCode::OK))
+                .await
+                .unwrap();
+            let bytes = vec![0x31; 256 << 10];
+            flow.write_all(&bytes).await.unwrap();
+            let (request, mut post) = server.accept().await;
+            assert_eq!(request.method(), Method::POST);
+            assert_eq!(request.headers()[http::header::ACCEPT_ENCODING], "gzip");
+            let held = || budget.snapshot().by_category[Category::XhttpUpload as usize];
+            // Deliberately leave the stream-level credit exhausted. None
+            // of these paths may wait for the rest of the request body.
+            assert!(held() >= bytes.len());
+            if let Some(reason) = failure {
+                if reason == "503" {
+                    post.send_response(response(StatusCode::SERVICE_UNAVAILABLE))
+                        .await
+                        .unwrap();
+                } else {
+                    let mut head = response(StatusCode::OK);
+                    head.headers_mut()
+                        .insert(http::header::CONTENT_ENCODING, "gzip".parse().unwrap());
+                    post.send_response(head).await.unwrap();
+                    post.send_data(Bytes::from_static(b"bad-gzip-response"))
+                        .await
+                        .unwrap();
+                    let mut trailers = HeaderMap::new();
+                    trailers.insert("x-complete", "1".parse().unwrap());
+                    let _ = post.send_trailers(trailers).await;
+                }
+                let _ = post.finish().await;
+                let err = flow.read(&mut [0]).await.unwrap_err();
+                assert!(err.to_string().contains(reason), "{err}");
+            }
+            drop(flow);
+            while held() != 0 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(dials.load(Ordering::Acquire), 2);
+        })
+        .await
+        .expect("a blocked POST kept its body after cancellation");
+    }
+}
+
+#[tokio::test]
 async fn mobile_packet_posts_probe_peer_capacity_before_sending_headers() {
     use xray_transport::mobile_budget::Budget;
     // Keep every status outstanding. Four POSTs need four, two, two or

@@ -272,13 +272,7 @@ impl Budget {
         }
         // A snapshot used for sizing an optional increase may be stale
         // after another session grows. Test its floor under the same lock.
-        let ok = (spare == 0
-            || bytes
-                <= self
-                    .limit(category)
-                    .saturating_sub(s.counters.by_category[category as usize])
-                    .saturating_sub(spare))
-            && self.claim(&mut s.counters, category, bytes, true);
+        let ok = self.claim(&mut s.counters, category, bytes, spare, true);
         if !ok {
             s.counters.denied = s.counters.denied.saturating_add(1);
         }
@@ -290,7 +284,14 @@ impl Budget {
         ok
     }
 
-    fn claim(&self, c: &mut Snapshot, category: Category, bytes: usize, reserve: bool) -> bool {
+    fn claim(
+        &self,
+        c: &mut Snapshot,
+        category: Category,
+        bytes: usize,
+        spare: usize,
+        reserve: bool,
+    ) -> bool {
         // Even when bulk data fills its share, the packets acknowledging it
         // and a DNS query must be able to make forward progress independently.
         let floor = if self.is_low_memory() {
@@ -305,7 +306,7 @@ impl Budget {
             .sum();
         let part = &mut c.by_category[category as usize];
         if bytes > (c.limit - c.used).saturating_sub(protected)
-            || bytes > self.limit(category) - *part
+            || bytes > (self.limit(category) - *part).saturating_sub(spare)
         {
             return false;
         }
@@ -334,7 +335,7 @@ impl Budget {
     ) -> impl Future<Output = Option<Reservation>> + Send + 'static {
         let budget = self.clone();
         async move {
-            if budget.acquire(category, bytes, true).await {
+            if budget.acquire(category, bytes, 0, true).await {
                 Some(Reservation {
                     budget,
                     category,
@@ -354,12 +355,23 @@ impl Budget {
         category: Category,
         bytes: usize,
     ) -> impl Future<Output = bool> + Send + 'static {
-        let budget = self.clone();
-        async move { budget.acquire(category, bytes, false).await }
+        self.wait_available_preserving(category, bytes, 0)
     }
 
-    async fn acquire(&self, category: Category, bytes: usize, reserve: bool) -> bool {
-        if bytes > self.limit(category) {
+    // Mirror try_grow_preserving at registration and on wake-up. The
+    // spare belongs to the category, not to the total Core reservation.
+    pub(crate) fn wait_available_preserving(
+        &self,
+        category: Category,
+        bytes: usize,
+        spare: usize,
+    ) -> impl Future<Output = bool> + Send + 'static {
+        let budget = self.clone();
+        async move { budget.acquire(category, bytes, spare, false).await }
+    }
+
+    async fn acquire(&self, category: Category, bytes: usize, spare: usize, reserve: bool) -> bool {
+        if bytes > self.limit(category).saturating_sub(spare) {
             return false;
         }
         if !self.is_mobile() || bytes == 0 {
@@ -367,7 +379,7 @@ impl Budget {
         }
         let (ready, pressure) = {
             let mut s = self.0.state.lock().unwrap();
-            let fits = self.claim(&mut s.counters, category, bytes, reserve);
+            let fits = self.claim(&mut s.counters, category, bytes, spare, reserve);
             if fits {
                 (None, reserve && s.update())
             } else {
@@ -377,6 +389,7 @@ impl Budget {
                 let ready = Arc::new(Notify::new());
                 s.waiting.push_back(Request {
                     category,
+                    spare,
                     bytes,
                     reserve,
                     ready: ready.clone(),
@@ -411,7 +424,7 @@ impl Budget {
         // FIFO among requests which fit. DNS and acks can progress even
         // while a large body is waiting for its own category's credit.
         waiting.retain(|req| {
-            let fits = self.claim(counters, req.category, req.bytes, req.reserve);
+            let fits = self.claim(counters, req.category, req.bytes, req.spare, req.reserve);
             if fits {
                 ready.push(req.ready.clone());
                 false
@@ -433,6 +446,7 @@ impl Budget {
 #[derive(Debug)]
 struct Request {
     reserve: bool,
+    spare: usize,
     category: Category,
     bytes: usize,
     ready: Arc<Notify>,

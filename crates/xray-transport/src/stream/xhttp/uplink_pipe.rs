@@ -5,7 +5,7 @@
 //! (`transport/internet/splithttp/dialer.go`): writes gather in a
 //! `MultiBuffer` of pooled 8 KiB buffers and the uploader's `ReadMultiBuffer`
 //! takes all of it, leaving the pipe with nothing (`transport/pipe/impl.go`).
-//! This one does the same with a vector. [`PacketPipeReader::take`] moves the
+//! This one does the same with a vector. [`PacketPipeReader::take_reserved`] moves the
 //! bytes written since the last POST out as the next POST's body, so they are
 //! copied once, from the writer, and the pipe owns no buffer until the next
 //! write. HTTP/1.1, which sends one POST at a time and gets its body back,
@@ -43,8 +43,8 @@ pub(super) const FIRST_BODY_BYTES: usize = 8 * 1024;
 // into 32 equally small POSTs when fewer writers are active.
 const POST_SLOTS: usize = 32;
 // UDP-over-XHTTP and the first VLESS header usually fit in one KiB.
-// Do not make every short-lived H3 session occupy a full bulk block.
-const H3_SMALL_BODY: usize = 1024;
+// Do not make every short-lived session occupy a full bulk block.
+const SMALL_BODY: usize = 1024;
 
 #[derive(Debug, Default)]
 struct PostPool {
@@ -102,7 +102,7 @@ impl PostBudget {
         let limit = self.budget.limit(Category::XhttpUpload);
         let available = limit.saturating_sub(snapshot.by_category[Category::XhttpUpload as usize]);
         let mut headroom = POST_SLOTS.saturating_sub(live) * FIRST_BODY_BYTES;
-        if self.first == H3_SMALL_BODY && desired > self.first {
+        if self.first == SMALL_BODY && desired > self.first {
             // Even when every bulk writer has an outstanding body, leave
             // a small opening for the next burst of control datagrams.
             headroom = headroom.max(POST_SLOTS * self.first);
@@ -119,7 +119,7 @@ impl PostBudget {
     }
 
     fn spare(&self, desired: usize) -> usize {
-        if self.first == H3_SMALL_BODY && desired > self.cost(self.first) {
+        if self.first == SMALL_BODY && desired > self.cost(self.first) {
             POST_SLOTS * self.first
         } else {
             0
@@ -160,7 +160,7 @@ pub(super) fn packet_pipe(capacity: usize) -> (PacketPipeWriter, PacketPipeReade
 }
 
 /// One reservation follows the allocation from its first write through the
-/// last DATA slice kept by the wire engine. Only H2/H3 use this path.
+/// last DATA slice kept by the wire engine. Mobile H1 returns the reservation after the complete body write.
 pub(super) fn packet_pipe_with_budget(
     capacity: usize,
     budget: Option<Budget>,
@@ -168,18 +168,18 @@ pub(super) fn packet_pipe_with_budget(
     packet_pipe_with_opening(capacity, budget, FIRST_BODY_BYTES, false)
 }
 
-pub(super) fn h3_packet_pipe(
+pub(super) fn mobile_packet_pipe(
     capacity: usize,
     budget: Budget,
 ) -> (PacketPipeWriter, PacketPipeReader) {
-    packet_pipe_with_opening(capacity, Some(budget), H3_SMALL_BODY, false)
+    packet_pipe_with_opening(capacity, Some(budget), SMALL_BODY, false)
 }
 
 pub(super) fn encoded_packet_pipe(
     capacity: usize,
     budget: Budget,
 ) -> (PacketPipeWriter, PacketPipeReader) {
-    packet_pipe_with_opening(capacity, Some(budget), H3_SMALL_BODY, true)
+    packet_pipe_with_opening(capacity, Some(budget), SMALL_BODY, true)
 }
 
 fn packet_pipe_with_opening(
@@ -353,10 +353,10 @@ impl AsyncWrite for PacketPipeWriter {
                 // is dormant. Wait for the minimum useful POST so a smaller
                 // follow-up write never waits for the previous input's size.
                 let minimum = posts.cost(posts.first.min(capacity));
-                let threshold = minimum + posts.spare(target);
+                let spare = posts.spare(target);
                 // A cancelled bulk write can be followed by a short request
                 // which is allowed through the control reserve immediately.
-                if this.waiting.as_ref().is_some_and(|(n, _)| *n != threshold) {
+                if this.waiting.as_ref().is_some_and(|(n, _)| *n != spare) {
                     this.waiting = None;
                 }
                 let held = loop {
@@ -373,12 +373,12 @@ impl AsyncWrite for PacketPipeWriter {
                         break held;
                     }
                     this.waiting = Some((
-                        threshold,
-                        Box::pin(
-                            posts
-                                .budget
-                                .wait_available(Category::XhttpUpload, threshold),
-                        ),
+                        spare,
+                        Box::pin(posts.budget.wait_available_preserving(
+                            Category::XhttpUpload,
+                            minimum,
+                            spare,
+                        )),
                     ));
                 };
                 // A new call may present a different buffer after cancellation.
@@ -444,6 +444,7 @@ impl PacketPipeReader {
     ///
     /// It is pending only while the pipe is empty and takes nothing until it
     /// returns, so dropping the future loses no input.
+    #[cfg(test)]
     pub(super) async fn take(&mut self) -> Option<Vec<u8>> {
         self.take_reserved().await.map(|(body, _)| body)
     }
@@ -455,7 +456,7 @@ impl PacketPipeReader {
     /// Gives back the buffer of a body that has been sent. It becomes the
     /// next body's, so an upload that keeps the pipe busy alternates between
     /// two buffers instead of allocating one for every POST; the worker's
-    /// next [`Self::take`] that finds the pipe empty frees it.
+    /// next [`Self::take_reserved`] that finds the pipe empty frees it.
     pub(super) fn recycle(&mut self, mut spent: Vec<u8>) {
         spent.clear();
         let replaced = std::mem::replace(&mut lock(&self.shared).spare, spent);
@@ -527,13 +528,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn h3_cancelled_bulk_wait_does_not_block_control_credit() {
+    async fn a_single_free_core_block_wakes_bulk_without_spending_category_spare() {
+        let budget = Budget::mobile();
+        let _tcp = budget.try_reserve(Category::TunTcp, 12 << 20).unwrap();
+        let _grpc = budget.try_reserve(Category::Grpc, 8 << 20).unwrap();
+        let mut h2 = budget.try_reserve(Category::H2, 3840 << 10).unwrap();
+        let (mut writer, mut reader) = mobile_packet_pipe(CEILING, budget.clone());
+        let data = [1; 2048];
+        assert!(writer.write(&data).now_or_never().is_none());
+        h2.shrink_to(h2.bytes() - SMALL_BODY);
+        // Only one KiB became available to the Core. The extra 32 KiB
+        // is already free within XhttpUpload.
+        assert_eq!(
+            writer.write(&data).now_or_never().unwrap().unwrap(),
+            SMALL_BODY
+        );
+        assert_eq!(reader.take_reserved().await.unwrap().0, data[..SMALL_BODY]);
+        assert_eq!(
+            budget.snapshot().by_category[Category::XhttpUpload as usize],
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn mobile_cancelled_bulk_wait_does_not_block_control_credit() {
         for budget in [Budget::mobile(), Budget::low_memory()] {
             let limit = budget.limit(Category::XhttpUpload);
             let held = budget
                 .try_reserve(Category::XhttpUpload, limit - 4096)
                 .unwrap();
-            let (mut writer, mut reader) = h3_packet_pipe(CEILING, budget.clone());
+            let (mut writer, mut reader) = mobile_packet_pipe(CEILING, budget.clone());
             assert!(writer.write(&[9; 2048]).now_or_never().is_none());
             assert_eq!(writer.write(b"next").now_or_never().unwrap().unwrap(), 4);
             let packet = reader.take_reserved().await.unwrap();
@@ -544,22 +568,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn h3_small_requests_fit_beside_full_bulk_posts_and_release_on_cancel() {
+    async fn mobile_small_requests_fit_beside_full_bulk_posts_and_release_on_cancel() {
         for budget in [Budget::mobile(), Budget::low_memory()] {
             let limit = budget.limit(Category::XhttpUpload);
             let occupied = budget
-                .try_reserve(Category::XhttpUpload, limit - 32 * H3_SMALL_BODY)
+                .try_reserve(Category::XhttpUpload, limit - 32 * SMALL_BODY)
                 .unwrap();
-            let (mut bulk, mut source) = h3_packet_pipe(CEILING, budget.clone());
+            let (mut bulk, mut source) = mobile_packet_pipe(CEILING, budget.clone());
             let payload = vec![3; 128 << 10];
             assert!(bulk.write(&payload).now_or_never().is_none());
             let mut held = Vec::new();
             for _ in 0..32 {
-                let (mut writer, mut reader) = h3_packet_pipe(CEILING, budget.clone());
+                let (mut writer, mut reader) = mobile_packet_pipe(CEILING, budget.clone());
                 writer.write_all(b"query").await.unwrap();
                 let (body, charge) = reader.take_reserved().await.unwrap();
                 assert_eq!(body, b"query");
-                assert_eq!(body.capacity(), H3_SMALL_BODY);
+                assert_eq!(body.capacity(), SMALL_BODY);
                 held.push((body, charge));
             }
             assert_eq!(budget.snapshot().used, limit);

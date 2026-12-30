@@ -17,7 +17,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ use futures_util::task::AtomicWaker;
 use http::{header, HeaderName, HeaderValue, Method, Request, Version};
 use rand::{rngs::OsRng, RngCore};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadBuf};
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
@@ -49,7 +49,7 @@ use super::request::{
 };
 use super::session::{generate_session_id, XhttpSessionIdError};
 use super::uplink_pipe::{
-    h3_packet_pipe, packet_pipe, packet_pipe_with_budget, Packet, PacketPipeReader, PostReservation,
+    mobile_packet_pipe, packet_pipe, Packet, PacketPipeReader, PostReservation,
 };
 use crate::mobile_budget::Budget;
 use crate::{
@@ -102,8 +102,8 @@ impl PreparedRequest {
     }
 }
 
-struct PacketWorkerContext {
-    input: PacketPipeReader,
+struct PacketWorkerContext<'a> {
+    input: &'a mut PacketPipeReader,
     session: String,
     response_cap: usize,
     upload_client: Arc<XmuxClient>,
@@ -250,7 +250,7 @@ struct DownloadContext<'a> {
 #[derive(Clone)]
 pub struct XhttpTransport {
     config: Arc<XhttpConfig>,
-    endpoint: XhttpEndpoint,
+    endpoint: Arc<XhttpEndpoint>,
     http_version: XhttpHttpVersion,
     /// Shared: every H3 dial takes its own copy.
     h3_quic: Arc<H3QuicConfig>,
@@ -327,7 +327,7 @@ impl XhttpTransport {
         )?);
         Ok(Self {
             config: Arc::new(config),
-            endpoint,
+            endpoint: Arc::new(endpoint),
             http_version,
             h3_quic: Arc::new(h3_quic),
             rng,
@@ -870,17 +870,15 @@ impl XhttpTransport {
             .map_err(|_| XhttpTransportError::WorkerLimitTooLarge)?
             .clamp(PACKET_RESPONSE_CAP_FALLBACK, MAX_PACKET_RESPONSE_TASKS);
         let budget = &self.xmux.h2_settings.budget;
-        let mobile = budget.is_mobile() && self.http_version != XhttpHttpVersion::Http1;
-        let (uplink, worker_input) = if mobile
+        let mobile = budget.is_mobile();
+        let (uplink, mut worker_input) = if mobile
             && matches!(
                 self.config.uplink_data.placement,
                 XhttpUplinkDataPlacement::Header | XhttpUplinkDataPlacement::Cookie
             ) {
             super::uplink_pipe::encoded_packet_pipe(max_packet, budget.clone())
-        } else if mobile && self.http_version == XhttpHttpVersion::Http3 {
-            h3_packet_pipe(max_packet, budget.clone())
         } else if mobile {
-            packet_pipe_with_budget(max_packet, Some(budget.clone()))
+            mobile_packet_pipe(max_packet, budget.clone())
         } else {
             packet_pipe(max_packet)
         };
@@ -897,7 +895,9 @@ impl XhttpTransport {
         let worker = tokio::spawn(async move {
             if let Err(error) = transport
                 .run_packet_worker(PacketWorkerContext {
-                    input: worker_input,
+                    // Publish the original failure before dropping the
+                    // reader, which also wakes blocked writers.
+                    input: &mut worker_input,
                     session,
                     response_cap,
                     upload_client: client,
@@ -968,10 +968,10 @@ impl XhttpTransport {
 
     async fn run_packet_worker(
         &self,
-        context: PacketWorkerContext,
+        context: PacketWorkerContext<'_>,
     ) -> Result<(), XhttpTransportError> {
         let PacketWorkerContext {
-            mut input,
+            input,
             session,
             response_cap,
             mut upload_client,
@@ -988,24 +988,26 @@ impl XhttpTransport {
         let mut rotated_upload_usage = None;
         match self.http_version {
             XhttpHttpVersion::Http1 => loop {
-                let Some(body) = input.take().await else {
+                let Some((body, reservation)) = input.take_reserved().await else {
                     return Ok(());
                 };
                 self.wait_packet_interval(&mut last_request).await?;
                 self.rotate_packet_client_if_needed(&mut upload_client, &mut rotated_upload_usage)
                     .await?;
-                let request = self.compose_packet(&session, &sequence.to_string(), body)?;
+                let mut request = self.compose_packet(&session, &sequence.to_string(), body)?;
+                request.reservation = reservation;
                 sequence = sequence.wrapping_add(1);
                 // The upstream H1 raw pool writes one request, then consumes
                 // its response before that same connection can be checked out
                 // again. Waiting here preserves that ordering and is what
                 // makes returning a socket to our safe pool possible.
-                let sent = self
-                    .send_h1_packet(&upload_client, dial.stream()?, request)
-                    .await?;
+                // Keep H1's handshake and parser out of the idle worker
+                // frame, including workers that can only ever use H2/H3.
+                let sent =
+                    Box::pin(self.send_h1_packet(&upload_client, dial.stream()?, request)).await?;
                 // The answered POST's buffer carries the body after the one
                 // gathering now, for as long as the flow keeps uploading.
-                if let XhttpRequestBody::Bytes(spent) = sent.request.body {
+                if let Some(spent) = sent {
                     input.recycle(spent);
                 }
             },
@@ -1026,7 +1028,7 @@ impl XhttpTransport {
                     }
 
                     let Some((body, reservation)) = take_packet_input(
-                        &mut input,
+                        input,
                         &mut responses,
                         self.wait_packet_interval(&mut last_request),
                     )
@@ -1046,40 +1048,23 @@ impl XhttpTransport {
                     let mut request = self.compose_packet(&session, &sequence.to_string(), body)?;
                     request.reservation = reservation;
                     sequence = sequence.wrapping_add(1);
-                    let (uploaded, uploaded_rx) = oneshot::channel();
-                    let transport = self.clone();
-                    let packet_client = Arc::clone(&upload_client);
-                    let packet_dial = dial.clone();
-                    let response_failure = Arc::clone(&failure);
-                    responses.spawn(async move {
-                        let result = transport
-                            .send_multiplexed_packet(packet_client, packet_dial, request, uploaded)
-                            .await;
-                        // A completed POST can fail while the packet worker is
-                        // blocked waiting for more uplink bytes. Publish that
-                        // failure from the response task itself so a pending
-                        // downlink read is woken immediately; the worker still
-                        // joins the task to own cancellation and cleanup.
-                        if let Err(error) = &result {
-                            response_failure.record(error.clone());
+                    // The ordered sender runs here. It can start the next
+                    // POST once DATA is submitted, even when the previous
+                    // response still needs to drain. Keep the much larger
+                    // dial/send future out of every idle worker.
+                    let sent = Box::pin(self.send_multiplexed_packet(
+                        &upload_client,
+                        &dial,
+                        request,
+                        &mut responses,
+                        &failure,
+                    ))
+                    .await;
+                    if let Err(error) = sent {
+                        if error.retires_client() {
+                            upload_client.mark_closed();
                         }
-                        result
-                    });
-
-                    match uploaded_rx.await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(failure)) => {
-                            responses.abort_all();
-                            return Err(failure.into_transport_error());
-                        }
-                        Err(_) => {
-                            let result = responses
-                                .join_next()
-                                .await
-                                .ok_or(XhttpTransportError::UploadCompletionLost)?;
-                            packet_response_result(result)?;
-                            return Err(XhttpTransportError::UploadCompletionLost);
-                        }
+                        return Err(error);
                     }
                 }
             }
@@ -1115,7 +1100,9 @@ impl XhttpTransport {
             let delay_ms = self.draw(self.config.min_posts_interval_ms)?;
             if let Some(last) = *last_request {
                 let deadline = last + Duration::from_millis(u64::from(delay_ms));
-                tokio::time::sleep_until(deadline).await;
+                if Instant::now() < deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
             }
         }
         *last_request = Some(Instant::now());
@@ -1127,7 +1114,7 @@ impl XhttpTransport {
         client: &Arc<XmuxClient>,
         dial: XhttpDial,
         prepared: PreparedRequest,
-    ) -> Result<PreparedRequest, XhttpTransportError> {
+    ) -> Result<Option<Vec<u8>>, XhttpTransportError> {
         debug_assert!(!prepared.auto_gzip);
         let body = fixed_packet_body(&prepared.request)?;
         let mut retry_stale_pool_entry = true;
@@ -1165,6 +1152,18 @@ impl XhttpTransport {
             // which the server may already have accepted; only a stale pooled
             // socket rejected during request delivery gets the one retry
             // above.
+            // The H1 writer has flushed the complete body and no retry
+            // remains. A mobile request must release its allocation and
+            // charge now, even when the status never arrives. Desktop
+            // keeps recycling its buffer through the next exchange.
+            let recycle = if prepared.reservation.is_some() {
+                drop(prepared);
+                None
+            } else if let XhttpRequestBody::Bytes(sent) = prepared.request.body {
+                Some(sent)
+            } else {
+                None
+            };
             let response = pending.open().await.map_err(|error| {
                 client.mark_closed();
                 XhttpTransportError::Http1(error)
@@ -1175,62 +1174,39 @@ impl XhttpTransport {
             if let Some(stream) = reusable {
                 client.h1_pool.put(stream).await;
             }
-            return Ok(prepared);
+            return Ok(recycle);
         }
     }
 
     async fn send_multiplexed_packet(
         &self,
-        client: Arc<XmuxClient>,
-        dial: XhttpModeDial,
+        client: &Arc<XmuxClient>,
+        dial: &XhttpModeDial,
         request: PreparedRequest,
-        uploaded: oneshot::Sender<Result<(), StoredFailure>>,
-    ) -> Result<(), StoredFailure> {
+        responses: &mut JoinSet<Result<(), StoredFailure>>,
+        failure: &Arc<SharedFailure>,
+    ) -> Result<(), XhttpTransportError> {
+        let monitor = PacketMonitor {
+            client,
+            responses,
+            failure,
+        };
         match self.http_version {
-            XhttpHttpVersion::Http2 => {
-                let dial = dial
-                    .stream()
-                    .map_err(|error| StoredFailure::from_error(&error))?;
-                self.send_h2_packet(client, dial, request, uploaded).await
+            XhttpHttpVersion::Http2 => self.send_h2_packet(dial.stream()?, request, monitor).await,
+            XhttpHttpVersion::Http3 => self.send_h3_packet(dial.http3()?, request, monitor).await,
+            XhttpHttpVersion::Http1 => {
+                Err(XhttpTransportError::MissingProtocolDial("multiplexed HTTP"))
             }
-            XhttpHttpVersion::Http3 => {
-                let dial = dial
-                    .http3()
-                    .map_err(|error| StoredFailure::from_error(&error))?;
-                self.send_h3_packet(client, dial, request, uploaded).await
-            }
-            XhttpHttpVersion::Http1 => Err(StoredFailure::from_error(
-                &XhttpTransportError::MissingProtocolDial("multiplexed HTTP"),
-            )),
         }
     }
 
     async fn send_h2_packet(
         &self,
-        client: Arc<XmuxClient>,
-        dial: XhttpDial,
-        request: PreparedRequest,
-        uploaded: oneshot::Sender<Result<(), StoredFailure>>,
-    ) -> Result<(), StoredFailure> {
-        let result = self
-            .send_h2_packet_inner(Arc::clone(&client), dial, request, uploaded)
-            .await;
-        if result
-            .as_ref()
-            .is_err_and(XhttpTransportError::retires_client)
-        {
-            client.mark_closed();
-        }
-        result.map_err(|error| StoredFailure::from_error(&error))
-    }
-
-    async fn send_h2_packet_inner(
-        &self,
-        client: Arc<XmuxClient>,
         dial: XhttpDial,
         mut prepared: PreparedRequest,
-        uploaded: oneshot::Sender<Result<(), StoredFailure>>,
+        monitor: PacketMonitor<'_>,
     ) -> Result<(), XhttpTransportError> {
+        let client = monitor.client;
         let body = prepared.take_packet()?;
         let auto_gzip = prepared.auto_gzip;
         let exchange = async {
@@ -1273,138 +1249,38 @@ impl XhttpTransport {
             }
         }
         .await;
-        let (checkout, upload, pending) = match exchange {
-            Ok(exchange) => exchange,
-            Err(error) => {
-                let _ = uploaded.send(Err(StoredFailure::from_error(&error)));
-                return Err(error);
-            }
-        };
-        // Headers and any header/cookie padding in `prepared` are no longer
-        // needed once the request head has been handed to H2.
+        let (checkout, upload, pending) = exchange?;
         drop(prepared);
-        let _activity = checkout.activity;
-
-        let mut uploaded = Some(uploaded);
-        let mut upload_future = Box::pin(async move {
-            match upload {
-                Some(mut upload) => upload
-                    .send_owned(body)
-                    .await
-                    .map_err(XhttpTransportError::Http2),
-                None => Ok(()),
+        let send = async move {
+            if let Some(mut upload) = upload {
+                upload.send_owned(body).await?;
             }
-        });
-        let mut response_future = Box::pin(pending.open());
-        let mut response = None;
-
-        loop {
-            tokio::select! {
-                upload_result = &mut upload_future => {
-                    match upload_result {
-                        Ok(()) => {
-                            if let Some(sender) = uploaded.take() {
-                                let _ = sender.send(Ok(()));
-                            }
-                            break;
-                        }
-                        Err(error) => {
-                            if let Some(sender) = uploaded.take() {
-                                let _ = sender.send(Err(StoredFailure::from_error(&error)));
-                            }
-                            return Err(error);
-                        }
-                    }
-                }
-                response_result = &mut response_future, if response.is_none() => {
-                    match response_result {
-                        Ok(body) => response = Some(body),
-                        Err(error) => {
-                            let error = XhttpTransportError::Http2(error);
-                            if let Some(sender) = uploaded.take() {
-                                let _ = sender.send(Err(StoredFailure::from_error(&error)));
-                            }
-                            return Err(error);
-                        }
-                    }
-                }
-            }
-        }
-
-        let response = match response {
-            Some(response) => response,
-            None => response_future.await?,
+            Ok(())
         };
-        drain_h2_response(response, auto_gzip).await
+        let receive = async move { drain_h2_response(pending.open().await?, auto_gzip).await };
+        monitor.exchange(checkout.activity, send, receive).await
     }
 
     async fn send_h3_packet(
         &self,
-        client: Arc<XmuxClient>,
-        dial: XhttpH3Dial,
-        request: PreparedRequest,
-        uploaded: oneshot::Sender<Result<(), StoredFailure>>,
-    ) -> Result<(), StoredFailure> {
-        let result = self
-            .send_h3_packet_inner(Arc::clone(&client), dial, request, uploaded)
-            .await;
-        if result
-            .as_ref()
-            .is_err_and(XhttpTransportError::retires_client)
-        {
-            client.mark_closed();
-        }
-        result.map_err(|error| StoredFailure::from_error(&error))
-    }
-
-    async fn send_h3_packet_inner(
-        &self,
-        client: Arc<XmuxClient>,
         dial: XhttpH3Dial,
         mut prepared: PreparedRequest,
-        uploaded: oneshot::Sender<Result<(), StoredFailure>>,
+        monitor: PacketMonitor<'_>,
     ) -> Result<(), XhttpTransportError> {
         let body = prepared.take_packet()?;
         let auto_gzip = prepared.auto_gzip;
-        let request = match h3_request(&prepared.request, &self.endpoint, Some(body.len())) {
-            Ok(request) => request,
-            Err(error) => {
-                let _ = uploaded.send(Err(StoredFailure::from_error(&error)));
-                return Err(error);
-            }
-        };
+        let request = h3_request(&prepared.request, &self.endpoint, Some(body.len()))?;
         let header_guard = prepared.reservation.take();
         drop(prepared);
-        let (mut upload, pending, _activity) =
-            match client.h3_pool.open_packet(dial, request, body).await {
-                Ok(exchange) => exchange,
-                Err(error) => {
-                    let _ = uploaded.send(Err(StoredFailure::from_error(&error)));
-                    return Err(error);
-                }
-            };
-
+        let (mut upload, pending, activity) = monitor
+            .client
+            .h3_pool
+            .open_packet(dial, request, body)
+            .await?;
         drop(header_guard);
-        // A server can start responding before the last request byte
-        // arrives. Drain it now so a full response channel cannot stall
-        // the upload. A completed upload still releases the next POST
-        // without waiting for its predecessor's response to finish.
-        let mut uploaded = Some(uploaded);
-        let send = async {
-            upload.shutdown().await.map_err(XhttpTransportError::Io)?;
-            if let Some(sender) = uploaded.take() {
-                let _ = sender.send(Ok(()));
-            }
-            Ok::<_, XhttpTransportError>(())
-        };
-        let receive = async { drain_h3_response(pending.open().await?, auto_gzip).await };
-        if let Err(error) = tokio::try_join!(send, receive) {
-            if let Some(sender) = uploaded {
-                let _ = sender.send(Err(StoredFailure::from_error(&error)));
-            }
-            return Err(error);
-        }
-        Ok(())
+        let send = async move { upload.shutdown().await.map_err(XhttpTransportError::Io) };
+        let receive = async move { drain_h3_response(pending.open().await?, auto_gzip).await };
+        monitor.exchange(activity, send, receive).await
     }
 
     fn compose_stream(
@@ -1472,6 +1348,53 @@ impl XhttpTransport {
     }
 }
 
+struct PacketMonitor<'a> {
+    client: &'a Arc<XmuxClient>,
+    responses: &'a mut JoinSet<Result<(), StoredFailure>>,
+    failure: &'a Arc<SharedFailure>,
+}
+
+impl PacketMonitor<'_> {
+    // Poll both directions even when the peer answers before consuming
+    // the request. A synchronous status needs no task. Otherwise hand off
+    // only the remaining response, without retaining the POST's sender,
+    // dial, request, or an extra completion channel. The activity lease
+    // spans both halves, including an early successful response.
+    async fn exchange(
+        self,
+        activity: ConnectionActivityLease,
+        send: impl Future<Output = Result<(), XhttpTransportError>>,
+        receive: impl Future<Output = Result<(), XhttpTransportError>> + Send + 'static,
+    ) -> Result<(), XhttpTransportError> {
+        tokio::pin!(send);
+        let mut receive = Box::pin(receive);
+        tokio::select! {
+            biased;
+            result = &mut receive => {
+                result?;
+                return send.await;
+            }
+            result = &mut send => result?,
+        }
+        let client = Arc::clone(self.client);
+        let failure = Arc::clone(self.failure);
+        self.responses.spawn(async move {
+            let _activity = activity;
+            receive.await.map_err(|error| {
+                if error.retires_client() {
+                    client.mark_closed();
+                }
+                // Wake a reader or writer even when the packet worker
+                // itself is blocked waiting for an unrelated upload.
+                let stored = StoredFailure::from_error(&error);
+                failure.record(stored.clone());
+                stored
+            })
+        });
+        Ok(())
+    }
+}
+
 async fn dial_one(dial: &XhttpDial) -> Result<BoxedTransportStream, XhttpTransportError> {
     dial().await.map_err(XhttpTransportError::Dial)
 }
@@ -1500,6 +1423,12 @@ fn header_value_ci<'a>(headers: &'a XhttpHeaderMap, name: &str) -> Option<&'a st
 }
 
 fn set_header_ci(headers: &mut XhttpHeaderMap, name: &str, value: &str) {
+    // The usual case is a missing field. Keep the existing strings,
+    // including the potentially large padding and encoded header values.
+    if header_value_ci(headers, name).is_none() {
+        headers.add(name, value);
+        return;
+    }
     let mut rebuilt = XhttpHeaderMap::new();
     let mut replaced = false;
     for (candidate, candidate_value) in headers.iter() {
@@ -1848,9 +1777,9 @@ fn multiplexed_request(
     if let Some(content_length) =
         content_length.filter(|length| should_send_content_length(&method, *length))
     {
-        let value = HeaderValue::from_bytes(content_length.to_string().as_bytes())
-            .map_err(|error| error.to_string())?;
-        output.headers_mut().insert(header::CONTENT_LENGTH, value);
+        output
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(content_length));
     }
     Ok(output)
 }
@@ -1859,16 +1788,39 @@ fn should_send_content_length(method: &Method, content_length: usize) -> bool {
     content_length > 0 || matches!(method.as_str(), "POST" | "PUT" | "PATCH")
 }
 
-fn split_cookie_header(mut value: &str) -> Vec<&str> {
-    let mut cookies = Vec::new();
-    while let Some(index) = value.find(';') {
-        cookies.push(&value[..index]);
-        value = value[index + 1..].trim_start_matches(' ');
-    }
-    if !value.is_empty() {
-        cookies.push(value);
-    }
-    cookies
+fn split_cookie_header(mut value: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if let Some((cookie, rest)) = value.split_once(';') {
+            value = rest.trim_start_matches(' ');
+            Some(cookie)
+        } else if !value.is_empty() {
+            Some(std::mem::take(&mut value))
+        } else {
+            None
+        }
+    })
+}
+
+// A successful packet POST normally has no response payload. Poll for
+// EOF without allocating a copy buffer per status or keeping one live
+// during a stall. Drain real bodies and trailers as before. Bound each
+// turn so an always-ready body cannot starve the upload half.
+async fn drain_status(mut body: impl AsyncRead + Unpin) -> Result<(), XhttpTransportError> {
+    std::future::poll_fn(|cx| {
+        let mut scratch = [std::mem::MaybeUninit::uninit(); 4096];
+        let mut buf = ReadBuf::uninit(&mut scratch);
+        for _ in 0..8 {
+            buf.clear();
+            std::task::ready!(Pin::new(&mut body).poll_read(cx, &mut buf))
+                .map_err(XhttpTransportError::Io)?;
+            if buf.filled().is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await
 }
 
 async fn drain_h1_response<R>(
@@ -1878,19 +1830,13 @@ async fn drain_h1_response<R>(
 where
     R: AsyncRead + Send + Unpin + 'static,
 {
-    let mut response = h1_response_reader(response, auto_gzip);
-    tokio::io::copy(&mut response, &mut tokio::io::sink())
-        .await
-        .map_err(XhttpTransportError::Io)?;
-    Ok(())
+    drain_status(h1_response_reader(response, auto_gzip)).await
 }
 
 async fn reusable_h1_stream(
     mut response: H1ResponseBody<BoxedTransportStream>,
 ) -> Result<Option<BoxedTransportStream>, XhttpTransportError> {
-    tokio::io::copy(&mut response, &mut tokio::io::sink())
-        .await
-        .map_err(XhttpTransportError::Io)?;
+    drain_status(&mut response).await?;
     match response.into_reusable() {
         Ok((stream, overread)) if overread.is_empty() => Ok(Some(stream)),
         Ok(_) | Err(_) => Ok(None),
@@ -1901,22 +1847,14 @@ async fn drain_h2_response(
     response: H2ResponseBody,
     auto_gzip: bool,
 ) -> Result<(), XhttpTransportError> {
-    let mut response = h2_response_reader(response, auto_gzip);
-    tokio::io::copy(&mut response, &mut tokio::io::sink())
-        .await
-        .map_err(XhttpTransportError::Io)?;
-    Ok(())
+    drain_status(h2_response_reader(response, auto_gzip)).await
 }
 
 async fn drain_h3_response(
     response: H3ResponseBody,
     auto_gzip: bool,
 ) -> Result<(), XhttpTransportError> {
-    let mut response = h3_response_reader(response, auto_gzip);
-    tokio::io::copy(&mut response, &mut tokio::io::sink())
-        .await
-        .map_err(XhttpTransportError::Io)?;
-    Ok(())
+    drain_status(h3_response_reader(response, auto_gzip)).await
 }
 
 async fn join_packet_response(
@@ -2020,7 +1958,7 @@ impl StoredFailure {
 }
 
 struct SharedFailure {
-    failure: StdMutex<Option<StoredFailure>>,
+    failure: OnceLock<StoredFailure>,
     read_waker: AtomicWaker,
     write_waker: AtomicWaker,
 }
@@ -2028,7 +1966,7 @@ struct SharedFailure {
 impl SharedFailure {
     fn new() -> Self {
         Self {
-            failure: StdMutex::new(None),
+            failure: OnceLock::new(),
             read_waker: AtomicWaker::new(),
             write_waker: AtomicWaker::new(),
         }
@@ -2043,35 +1981,27 @@ impl SharedFailure {
     }
 
     fn record(&self, failure: StoredFailure) {
-        let mut stored = lock_unpoisoned(&self.failure);
-        if stored.is_none() {
-            *stored = Some(failure);
+        // A flow has exactly one terminal error. Readers on the hot
+        // path can inspect it without acquiring a mutex for each DATA.
+        if self.failure.set(failure).is_ok() {
+            self.read_waker.wake();
+            self.write_waker.wake();
         }
-        drop(stored);
-        self.read_waker.wake();
-        self.write_waker.wake();
     }
 
-    fn read_error(&self, cx: &mut Context<'_>) -> Option<(io::Error, bool)> {
-        self.error_after_register(cx, &self.read_waker)
-    }
-
-    fn write_error(&self, cx: &mut Context<'_>) -> Option<(io::Error, bool)> {
-        self.error_after_register(cx, &self.write_waker)
-    }
-
-    fn error_after_register(
-        &self,
-        cx: &mut Context<'_>,
-        waker: &AtomicWaker,
-    ) -> Option<(io::Error, bool)> {
-        if let Some(error) = lock_unpoisoned(&self.failure).as_ref() {
-            return Some((error.to_io_error(), error.retires_client));
-        }
-        waker.register(cx.waker());
-        lock_unpoisoned(&self.failure)
-            .as_ref()
+    fn error(&self) -> Option<(io::Error, bool)> {
+        self.failure
+            .get()
             .map(|error| (error.to_io_error(), error.retires_client))
+    }
+
+    fn arm(&self, cx: &Context<'_>, waker: &AtomicWaker) {
+        // Only a pending operation needs a wake-up. A failure racing
+        // registration may have already taken the previous waker.
+        waker.register(cx.waker());
+        if self.failure.get().is_some() {
+            waker.wake();
+        }
     }
 }
 
@@ -2167,7 +2097,7 @@ impl AsyncRead for XhttpLogicalStream {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Some((error, retires_client)) = this.failure.read_error(cx) {
+        if let Some((error, retires_client)) = this.failure.error() {
             if retires_client {
                 this.retire_clients();
             }
@@ -2191,7 +2121,11 @@ impl AsyncRead for XhttpLogicalStream {
                 this.failure.record_io(&error);
                 Poll::Ready(Err(error))
             }
-            result => result,
+            Poll::Pending => {
+                this.failure.arm(cx, &this.failure.read_waker);
+                Poll::Pending
+            }
+            ready => ready,
         }
     }
 }
@@ -2203,7 +2137,7 @@ impl AsyncWrite for XhttpLogicalStream {
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if let Some((error, retires_client)) = this.failure.write_error(cx) {
+        if let Some((error, retires_client)) = this.failure.error() {
             if retires_client {
                 this.retire_clients();
             }
@@ -2211,17 +2145,30 @@ impl AsyncWrite for XhttpLogicalStream {
         }
         match Pin::new(&mut this.uplink).poll_write(cx, input) {
             Poll::Ready(Err(error)) => {
+                // A concurrent POST rejection can wake the pipe with
+                // BrokenPipe after the first error check. Preserve the
+                // request's cause and its connection retirement policy.
+                if let Some((stored, retire)) = this.failure.error() {
+                    if retire {
+                        this.retire_clients();
+                    }
+                    return Poll::Ready(Err(stored));
+                }
                 this.retire_clients();
                 this.failure.record_io(&error);
                 Poll::Ready(Err(error))
             }
-            result => result,
+            Poll::Pending => {
+                this.failure.arm(cx, &this.failure.write_waker);
+                Poll::Pending
+            }
+            ready => ready,
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Some((error, retires_client)) = this.failure.write_error(cx) {
+        if let Some((error, retires_client)) = this.failure.error() {
             if retires_client {
                 this.retire_clients();
             }
@@ -2233,13 +2180,17 @@ impl AsyncWrite for XhttpLogicalStream {
                 this.failure.record_io(&error);
                 Poll::Ready(Err(error))
             }
-            result => result,
+            Poll::Pending => {
+                this.failure.arm(cx, &this.failure.write_waker);
+                Poll::Pending
+            }
+            ready => ready,
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Some((error, retires_client)) = this.failure.write_error(cx) {
+        if let Some((error, retires_client)) = this.failure.error() {
             if retires_client {
                 this.retire_clients();
             }
@@ -2255,7 +2206,10 @@ impl AsyncWrite for XhttpLogicalStream {
                 this.uplink_activity = None;
                 Poll::Ready(Ok(()))
             }
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                this.failure.arm(cx, &this.failure.write_waker);
+                Poll::Pending
+            }
         }
     }
 }
@@ -2457,33 +2411,37 @@ impl XmuxManager {
             return Ok((client, usage));
         }
 
-        let eligible: Vec<usize> = if self.concurrency > 0 {
-            clients
-                .iter()
-                .enumerate()
-                .filter_map(|(index, client)| {
-                    (client.open_usage.load(Ordering::Acquire) < self.concurrency).then_some(index)
-                })
-                .collect()
-        } else {
-            (0..clients.len()).collect()
-        };
-        if eligible.is_empty() {
-            let client = self.new_client(&mut clients, now, generation)?;
-            let usage = XmuxUsageLease::new(Arc::clone(&client));
-            drop(clients);
-            return Ok((client, usage));
-        }
-
-        let selected = if eligible.len() == 1 {
-            eligible[0]
-        } else {
+        let choose = |count| {
+            if count == 1 {
+                return Ok(0);
+            }
             let mut rng = self
                 .rng
                 .lock()
                 .map_err(|_| XhttpTransportError::RandomStatePoisoned)?;
-            let offset = draw_index(eligible.len(), &mut **rng)?;
-            eligible[offset]
+            draw_index(count, &mut **rng)
+        };
+        // Most requests find one eligible xmux client. Avoid a heap
+        // allocation in that case, without re-reading open_usage after
+        // drawing the index (a concurrent drop can change the set).
+        let selected = if self.concurrency <= 0 {
+            choose(clients.len())?
+        } else {
+            let mut eligible = clients.iter().enumerate().filter_map(|(index, client)| {
+                (client.open_usage.load(Ordering::Acquire) < self.concurrency).then_some(index)
+            });
+            let Some(first) = eligible.next() else {
+                let client = self.new_client(&mut clients, now, generation)?;
+                let usage = XmuxUsageLease::new(Arc::clone(&client));
+                return Ok((client, usage));
+            };
+            if let Some(second) = eligible.next() {
+                let mut indices = vec![first, second];
+                indices.extend(eligible);
+                indices[choose(indices.len())?]
+            } else {
+                first
+            }
         };
         let client = Arc::clone(&clients[selected]);
         let left_usage = client.left_usage.load(Ordering::Acquire);
@@ -2694,6 +2652,9 @@ struct H2PoolSettings {
 
 struct H2Pool {
     state: Arc<AsyncMutex<H2PoolState>>,
+    // Config is immutable. Keep lazy validation at the first H2 dial,
+    // but do not parse custom JSON again for every packet POST.
+    params: OnceLock<Box<Result<H2ClientParams, String>>>,
     /// Propagated xmux read-idle/PING policy for every connection opened by
     /// this client slot.
     keep_alive_period: Option<Duration>,
@@ -2966,6 +2927,7 @@ impl H2Pool {
     ) -> Self {
         Self {
             state: Arc::new(AsyncMutex::new(H2PoolState::default())),
+            params: OnceLock::new(),
             keep_alive_period,
             h2_settings,
             clock,
@@ -2978,8 +2940,12 @@ impl H2Pool {
         &self,
     ) -> Result<(H2ClientParams, H2ReceiveWindow, Option<Duration>, u32), XhttpTransportError> {
         let params = match self.h2_settings.params_raw.as_deref() {
-            Some(raw) => decode_h2_params(raw)
-                .map_err(|error| XhttpTransportError::InvalidH2Params(error.to_string()))?,
+            Some(raw) => self
+                .params
+                .get_or_init(|| Box::new(decode_h2_params(raw).map_err(|error| error.to_string())))
+                .as_ref()
+                .clone()
+                .map_err(XhttpTransportError::InvalidH2Params)?,
             None => H2ClientParams {
                 refund_on_arrival: true,
                 ..H2ClientParams::default()
@@ -3322,7 +3288,7 @@ impl H3Pool {
         body: Bytes,
     ) -> Result<
         (
-            super::h3::H3Upload,
+            super::h3::H3PacketUpload,
             super::h3::H3PendingResponse,
             ConnectionActivityLease,
         ),
@@ -3392,10 +3358,8 @@ impl H3Pool {
                     break;
                 };
                 if active == 0 {
-                    let (upload, response) = checkout
-                        .client
-                        .start_with_packet(request, Some(body))
-                        .await?;
+                    let (upload, response) =
+                        checkout.client.start_with_packet(request, body).await?;
                     return Ok((upload, response, checkout.activity));
                 }
                 if let Some((upload, response)) = checkout
@@ -3409,10 +3373,7 @@ impl H3Pool {
             }
         }
         let checkout = self.client(dial, H3Leg::Upload).await?;
-        let (upload, response) = checkout
-            .client
-            .start_with_packet(request, Some(body))
-            .await?;
+        let (upload, response) = checkout.client.start_with_packet(request, body).await?;
         Ok((upload, response, checkout.activity))
     }
 
@@ -3784,9 +3745,123 @@ impl H3DialAttempt {
 
 #[cfg(test)]
 mod packet_buffer_tests {
+    use super::super::uplink_pipe::packet_pipe_with_budget;
     use tokio::io::AsyncWriteExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn early_status_keeps_the_lease_and_only_a_pending_status_needs_a_task() {
+        let manager = XmuxManager::new(
+            XhttpXmuxPolicy::default(),
+            H2PoolSettings {
+                budget: Budget::mobile(),
+                window: H2ReceiveWindow::Fixed(65535),
+                params_raw: None,
+                stream_window_configured: false,
+            },
+            MAX_H1_IDLE_UPLOAD_STREAMS,
+            Arc::new(StdMutex::new(Box::new(OsRng))),
+            Arc::new(Instant::now),
+            HTTP_MULTIPLEXED_IDLE_TIMEOUT,
+        )
+        .unwrap();
+        let (client, _usage) = manager.select_client().await.unwrap();
+        let lifecycle = Arc::new(ConnectionLifecycle::new(
+            Arc::new(Instant::now),
+            Arc::new(Notify::new()),
+        ));
+        let mut responses = JoinSet::new();
+        let failure = Arc::new(SharedFailure::new());
+        let send = async {
+            tokio::task::yield_now().await;
+            assert_eq!(lifecycle.active(), 1);
+            Ok(())
+        };
+        PacketMonitor {
+            client: &client,
+            responses: &mut responses,
+            failure: &failure,
+        }
+        .exchange(lifecycle.checkout(), send, async { Ok(()) })
+        .await
+        .unwrap();
+        assert_eq!(lifecycle.active(), 0);
+        assert!(responses.is_empty());
+
+        let (reply, wait) = oneshot::channel();
+        PacketMonitor {
+            client: &client,
+            responses: &mut responses,
+            failure: &failure,
+        }
+        .exchange(lifecycle.checkout(), async { Ok(()) }, async move {
+            wait.await.unwrap();
+            Err(XhttpTransportError::BackgroundTask("late failure".into()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(lifecycle.active(), 1);
+        assert_eq!(responses.len(), 1);
+        reply.send(()).unwrap();
+        let error = join_packet_response(&mut responses).await.unwrap_err();
+        assert!(error.to_string().contains("late failure"));
+        assert!(client.closed.load(Ordering::Acquire));
+        assert!(failure
+            .error()
+            .unwrap()
+            .0
+            .to_string()
+            .contains("late failure"));
+        assert_eq!(lifecycle.active(), 0);
+    }
+
+    #[tokio::test]
+    async fn status_drain_crosses_multiple_quanta_and_preserves_a_trailing_error() {
+        struct TrailerError(usize);
+        impl AsyncRead for TrailerError {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                out: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.0 == 0 {
+                    return Poll::Ready(Err(io::Error::other("bad trailer")));
+                }
+                let n = self.0.min(out.remaining());
+                out.initialize_unfilled_to(n).fill(11);
+                out.advance(n);
+                self.0 -= n;
+                Poll::Ready(Ok(()))
+            }
+        }
+        let mut body = TrailerError(100_000);
+        let error = drain_status(&mut body).await.unwrap_err();
+        assert!(error.to_string().contains("bad trailer"));
+        assert_eq!(body.0, 0);
+        drain_status(tokio::io::empty()).await.unwrap();
+    }
+
+    #[test]
+    fn pending_halves_observe_first_failure_on_either_side_of_registration() {
+        use std::task::{Wake, Waker};
+        struct Count(AtomicUsize);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&count));
+        let cx = Context::from_waker(&waker);
+        let failure = SharedFailure::new();
+        failure.arm(&cx, &failure.read_waker);
+        failure.record_io(&io::Error::other("first"));
+        failure.arm(&cx, &failure.write_waker);
+        failure.record_io(&io::Error::other("second"));
+        assert_eq!(count.0.load(Ordering::Relaxed), 2);
+        assert_eq!(failure.error().unwrap().0.to_string(), "first");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn pacing_keeps_one_writable_body_and_observes_failed_responses() {
