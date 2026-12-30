@@ -16,7 +16,7 @@ import time
 import uuid
 
 LOCAL = "127.0.0.1"
-MODES = ("h2", "h3", "kcp", "hy2", "grpc", "ws", "ws-mux", "mix", "leastLoad")
+MODES = ("h1", "h2", "h3", "kcp", "hy2", "grpc", "ws", "ws-mux", "mix", "leastLoad")
 # hold, stall, download, upload, recovery burst, final burst, cancelled uploads
 CASES = {
     "rest": (60, 0, 0, 0, 0, 0, 0),
@@ -138,7 +138,7 @@ def make_graph(root, mode, nodes, ping_port, parrot, cycles=1):
                                                    "id": uid, "encryption": "none"}}
         inbound = {"listen": LOCAL, "port": port, "protocol": "vless",
                    "settings": {"clients": [{"id": uid}], "decryption": "none"}}
-        network = {"h2": "xhttp", "h3": "xhttp", "ws-mux": "ws", "hy2": "hysteria"}.get(name, name)
+        network = {"h1": "xhttp", "h2": "xhttp", "h3": "xhttp", "ws-mux": "ws", "hy2": "hysteria"}.get(name, name)
         alpn = "h3" if name in ("hy2", "h3") else "h2" if name in ("grpc", "h2") else "http/1.1"
         stream = {"network": network}
         if name != "kcp":

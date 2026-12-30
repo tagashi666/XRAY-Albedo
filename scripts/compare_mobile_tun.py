@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "platform/desktop")
 import test_linux_tun as tun
 
 BLOCK = bytes(range(256)) * 128
-MODES = ("direct", "reality", "grpc", "hy2", "h3", "h2", "ws", "ws-mux")
+MODES = ("direct", "reality", "grpc", "hy2", "h3", "h2", "h1", "ws", "ws-mux")
 
 
 def block(index, seq):

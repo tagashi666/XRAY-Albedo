@@ -8,6 +8,7 @@ Requires the same environment as compare_mobile_tun.py. No external traffic.
 """
 import argparse
 import asyncio
+from contextlib import nullcontext
 import hashlib
 import itertools
 import json
@@ -249,16 +250,24 @@ async def run(args):
         server, graph = make_graph(root, args.mode, nodes, None, not args.disable_parrot, cycles=cycles)
         for rule in graph.get("routing", {}).get("rules", []):
             rule["sourcePort"] = ",".join(str(int(port) - 30000) for port in rule["sourcePort"].split(","))
-        if args.scene != "single":
-            for node in graph["outbounds"] + server["inbounds"]:
-                if node["streamSettings"]["network"] == "xhttp":
-                    node["streamSettings"]["xhttpSettings"] = dict(path="/test", mode="auto")
+        # Keep the original xmux settings for single-node tests. Pin the
+        # protocol on both sides when comparing XHTTP transfer modes.
+        for node in graph["outbounds"] + server["inbounds"]:
+            stream = node["streamSettings"]
+            if stream["network"] != "xhttp":
+                continue
+            if args.scene != "single":
+                stream["xhttpSettings"] = dict(path="/test", mode="auto")
+            if getattr(args, "xhttp_mode", None):
+                stream["xhttpSettings"]["mode"] = args.xhttp_mode
         server["routing"]["rules"][0]["ip"] = [tun.PEER]
         server["outbounds"][1]["settings"]["redirect"] = f"{tun.LOOPBACK}:0"
         graph["inbounds"][0].update(tag="app", settings=dict(name=tun.DEVICE, mtu=1500))
         graph["log"] = dict(loglevel="none")
         async with proxy(args.go, server, root, "server", None):
-            with relay([n["port"] for n in server["inbounds"]], lte=args.scene == "uplink"):
+            path = nullcontext() if getattr(args, "unshaped", False) else relay(
+                [n["port"] for n in server["inbounds"]], lte=args.scene == "uplink")
+            with path:
                 return await Scene(args.exchange).run(args, graph, root)
 
 
@@ -266,7 +275,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--go", required=True, type=Path)
     parser.add_argument("--engine", required=True, type=Path)
-    parser.add_argument("--mode", choices=["grpc", "h2", "h3", "hy2", "tcp", "ws", "kcp", "mix"], required=True)
+    parser.add_argument("--mode", choices=["grpc", "h1", "h2", "h3", "hy2", "tcp", "ws", "kcp", "mix"], required=True)
+    parser.add_argument("--xhttp-mode", choices=["packet-up", "stream-up", "stream-one", "auto"],
+                        help="override XHTTP mode on both ends, preserving the scene's xmux settings")
+    parser.add_argument("--unshaped", action="store_true", help="omit the private relay's rate, delay and loss limits")
     parser.add_argument("--scene", choices=["single", "speed", "torrent", "big", "uplink", "both"], required=True)
     parser.add_argument("--profile", choices=["mobile", "low-memory"], default="mobile")
     parser.add_argument("--exchange", type=int, default=16384, choices=(8, 1024, 16384, 20480))
@@ -275,6 +287,8 @@ if __name__ == "__main__":
     parser.add_argument("--relay-mtu", type=int, choices=(1500, 65536), default=65536,
                         help="loopback MTU in the private namespace, independent of the TUN MTU")
     args = parser.parse_args()
+    if args.xhttp_mode and args.mode not in ("h1", "h2", "h3"):
+        parser.error("--xhttp-mode requires --mode h1, h2 or h3")
     args.engine = args.engine.resolve(strict=True)
     args.go = args.go.resolve(strict=True)
     tun.isolate()
@@ -282,6 +296,7 @@ if __name__ == "__main__":
     os.environ.update(GOMAXPROCS="2", TOKIO_WORKER_THREADS="2")
     row = asyncio.run(run(args))
     row.update(exchange=args.exchange, scene=args.scene, mode=args.mode, profile=args.profile, engine=args.engine.name,
+               xhttp_mode=args.xhttp_mode, unshaped=args.unshaped,
                disable_parrot=args.disable_parrot, server=args.go.name, relay_mtu=args.relay_mtu,
                sha256=hashlib.sha256(args.engine.read_bytes()).hexdigest(),
                server_sha256=hashlib.sha256(args.go.read_bytes()).hexdigest())

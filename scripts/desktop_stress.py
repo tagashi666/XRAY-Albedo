@@ -313,7 +313,7 @@ if __name__ == "__main__":
     parser.add_argument("--server", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--connections", type=int, nargs="+", default=[100, 500, 1000, 5000])
-    parser.add_argument("--modes", nargs="+", choices=["direct", "h3", "grpc", "ws-mux", "h2"],
+    parser.add_argument("--modes", nargs="+", choices=["direct", "h3", "grpc", "ws-mux", "h2", "h1"],
                         default=["direct"])
     parser.add_argument("--seconds", type=int, default=0)
     parser.add_argument("--idle-seconds", type=int, default=0,

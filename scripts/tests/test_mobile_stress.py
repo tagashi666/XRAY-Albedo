@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -92,6 +93,19 @@ class MobileStressTests(unittest.TestCase):
                        termination_reason=reason, peak_footprint_bytes=None)
             report = audit.audit(self.matrix, {spec["id"]: run}, "f" * 40)
             self.assertEqual(report["decision"], "failed")
+
+    def test_xhttp_loopback_pins_matching_protocols_on_both_sides(self):
+        for mode, alpn in [('h1', 'http/1.1'), ('h2', 'h2'), ('h3', 'h3')]:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                with mock.patch.object(fixture.subprocess, "run"), mock.patch.object(
+                        fixture.subprocess, "check_output", return_value=b"fixture"):
+                    server, graph = fixture.make_graph(Path(directory), mode, 2, None, True)
+                for node in server["inbounds"] + graph["outbounds"]:
+                    stream = node["streamSettings"]
+                    self.assertEqual(stream["network"], "xhttp")
+                    self.assertEqual(stream["tlsSettings"]["alpn"], [alpn])
+                    self.assertEqual(stream["xhttpSettings"]["mode"], "packet-up")
+                    self.assertEqual(stream["xhttpSettings"]["xmux"], {"maxConcurrency": 24})
 
     def test_loopback_routes_cover_all_cycles(self):
         for nodes in (5, 40, 150):
