@@ -450,7 +450,9 @@ pub async fn connect_h2_with_options(
         ReadGate::mobile(unread, read_gate::PROTOCOL_WINDOW, extra)
     });
     let connection_window = connection_window.min(limit as u32);
-    let max_stream = window.max().min((limit / 2) as u32);
+    // Keep the existing per-reader ceiling. The extra room is for
+    // concurrent connections, including those returning a short reply.
+    let max_stream = window.max().min((limit / 2).min(3 << 20) as u32);
     let window = if max_stream <= read_gate::PROTOCOL_WINDOW as u32 {
         H2ReceiveWindow::Fixed(max_stream)
     } else {
@@ -576,6 +578,14 @@ async fn connect_h2_with_policy(
     } else {
         window.initial()
     };
+    // The adaptive initial value describes an ungated connection. A mobile
+    // stream actually starts at 65,535 bytes, so waiting to refund 64 KiB
+    // at a time loses a large fraction of its useful window on a long RTT.
+    let update_threshold = if regulated && budget.is_some() {
+        8 << 10
+    } else {
+        window.update_threshold()
+    };
     let (io, last_read) = WatchedIo::new(
         io,
         read_idle.is_some(),
@@ -603,7 +613,7 @@ async fn connect_h2_with_policy(
         .initial_window_size(stream_window)
         .initial_connection_window_size(connection_window)
         .send_header_table_size_limit(params.max_encoder_header_table_size)
-        .stream_window_update_threshold(window.update_threshold())
+        .stream_window_update_threshold(update_threshold)
         .initial_max_send_streams(INITIAL_MAX_SEND_STREAMS);
     if !go_defaults {
         builder.header_table_size(params.max_decoder_header_table_size);
@@ -749,7 +759,7 @@ impl MobileRead {
         let empty = budget.try_reserve(category, 0).expect("zero byte grant");
         streams
             .charged
-            .set(Mutex::new(empty))
+            .set((budget.clone(), Mutex::new(empty)))
             .expect("one reader per H2 connection");
         Self {
             category,
@@ -775,7 +785,7 @@ impl MobileRead {
         if self.prepaid > 0 || batch == 0 {
             return Poll::Ready(batch.min(self.prepaid));
         }
-        let charge = self.streams.charged.get().expect("metered connection");
+        let (_, charge) = self.streams.charged.get().expect("metered connection");
         // On the common path reserve a batch plus the largest possible tail.
         // On exhaustion read just the next header or non-DATA frame. This
         // keeps PING, WINDOW_UPDATE and status-only uploads moving.

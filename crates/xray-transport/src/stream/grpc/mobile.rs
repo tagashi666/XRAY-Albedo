@@ -206,7 +206,7 @@ pub(super) fn windows(budget: &Budget) -> (u32, u32) {
     if budget.is_low_memory() || budget.under_pressure() {
         (128 << 10, 2 << 20)
     } else {
-        (256 << 10, 4 << 20)
+        (256 << 10, 6 << 20)
     }
 }
 
@@ -224,6 +224,25 @@ mod tests {
             frame[1..3].copy_from_slice(&(len as u16).to_be_bytes());
             assert_eq!(counter.observe(&node.streams, &frame[..9 + len]), len);
             bytes -= len;
+        }
+    }
+
+    #[test]
+    fn mobile_wire_allowance_preserves_maximum_hunk_and_global_limits() {
+        for (budget, limit, gate) in [
+            (Budget::mobile(), 24 << 20, 6 << 20),
+            (Budget::low_memory(), 16 << 20, 1536 << 10),
+        ] {
+            let nodes: Vec<_> = (0..40)
+                .map(|_| Mobile::acquire(&budget).unwrap().unwrap())
+                .collect();
+            assert_eq!(nodes[0].gate.extra + 26 * nodes[0].gate.opening, gate);
+            let _queued = budget.try_reserve(Category::Grpc, gate).unwrap();
+            let _decoder = budget
+                .try_reserve(Category::Grpc, (4 << 20) + 5 + (16 << 10))
+                .unwrap();
+            assert_eq!(budget.snapshot().limit, limit);
+            assert!(budget.try_reserve(Category::Grpc, 512 << 10).is_none());
         }
     }
 

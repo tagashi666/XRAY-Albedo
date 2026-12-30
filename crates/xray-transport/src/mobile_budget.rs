@@ -211,11 +211,22 @@ impl Budget {
     pub fn limit(&self, category: Category) -> usize {
         let (mobile, low) = match category {
             Category::XhttpUpload | Category::KcpTx => (4, 2),
-            Category::H2 => (6, 4),
-            Category::H3 | Category::Hy2 => (8, 5),
+            // Includes completion slots. Multiple H2 connections may
+            // share the unused part, charged only as DATA arrives.
+            Category::H2 => (9, 4),
+            Category::H3 => (11, 5),
+            Category::Hy2 => (13, 5),
             Category::KcpRx => (5, 3),
             Category::Hy2Udp | Category::TunPacket | Category::GrpcTx => (2, 1),
-            Category::Grpc => (8, 6),
+            // 6 MiB of shared DATA credit, one legal 4 MiB Hunk and
+            // 512 KiB overhead. This is a ceiling inside the Core limit.
+            Category::Grpc => {
+                return match self.0.profile {
+                    Profile::Standard => usize::MAX,
+                    Profile::Mobile => 10 * MIB + MIB / 2,
+                    Profile::LowMemory => 6 * MIB,
+                };
+            }
             Category::TunTcp => (12, 8),
             Category::TunUdp => (3, 2),
         };

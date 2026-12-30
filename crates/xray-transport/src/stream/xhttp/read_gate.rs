@@ -100,7 +100,7 @@ use futures_util::task::AtomicWaker;
 use tokio::sync::Notify;
 use tokio::time::{Duration, Instant};
 
-use crate::mobile_budget::Reservation;
+use crate::mobile_budget::{Budget, Reservation};
 
 /// What the connections of a constrained host may hold unread together.
 pub(crate) const CONSTRAINED_UNREAD_LIMIT: usize = 8 * 1024 * 1024;
@@ -271,6 +271,15 @@ struct MobileGrowth {
     initial: usize,
     extra: usize,
     available: AtomicUsize,
+    bulk: Arc<AtomicUsize>,
+}
+
+impl MobileGrowth {
+    fn speculative(&self) -> usize {
+        // HEADERS alone cannot distinguish a download from a long-lived
+        // control call. Reserve most of the pool for proven DATA demand.
+        self.extra.min((self.extra / 16).max(PROTOCOL_WINDOW))
+    }
 }
 
 impl ReadGate {
@@ -289,6 +298,7 @@ impl ReadGate {
                 initial,
                 extra,
                 available: AtomicUsize::new(extra),
+                bulk: Arc::new(AtomicUsize::new(0)),
             }),
         )
     }
@@ -927,7 +937,7 @@ impl StreamState {
 pub(crate) struct ConnectionStreams {
     // XHTTP mobile charges DATA before polling the socket. Other users
     // of this frame parser may manage their own window reservations.
-    pub(crate) charged: OnceLock<Mutex<Reservation>>,
+    pub(crate) charged: OnceLock<(Budget, Mutex<Reservation>)>,
     gate: Arc<ReadGate>,
     registering: Mutex<()>,
     streams: Mutex<HashMap<u32, Arc<Mutex<StreamState>>>>,
@@ -1123,8 +1133,14 @@ impl ConnectionStreams {
         }
     }
 
+    fn under_pressure(&self) -> bool {
+        self.charged
+            .get()
+            .is_some_and(|(budget, _)| budget.under_pressure())
+    }
+
     pub(crate) fn refund_read(&self, bytes: usize) {
-        if let Some(charge) = self.charged.get() {
+        if let Some((_, charge)) = self.charged.get() {
             let mut held = lock(charge);
             let remaining = held.bytes().checked_sub(bytes).expect("reserved DATA");
             held.shrink_to(remaining);
@@ -1205,7 +1221,14 @@ impl ConnectionStreams {
                 self.gate.earned(std::mem::take(&mut stream.opening));
                 gave_back = true;
             }
-            stream.excess = excess(stream.effective(), room);
+            // A mobile gate already caps aggregate advertised growth.
+            // The recent activity of quiet calls should not shrink a
+            // fast reader whose DATA queue is currently short.
+            stream.excess = if self.gate.growth.is_some() && !gated && stream.unread < cap {
+                0
+            } else {
+                excess(stream.effective(), room)
+            };
             if regulate(&mut stream, cap, gated) {
                 stream.behind_at = Some(now);
                 behind += 1;
@@ -1404,12 +1427,10 @@ impl StreamUnread {
             // trip on an already busy connection. Status-only POSTs have
             // no opening, and all later growth uses this same pool.
             let awaiting = gate.awaiting.fetch_sub(1, Ordering::Relaxed).max(1);
-            // A short response can stay open indefinitely. Keep two thirds
-            // of a production pool for readers that actually consume a
-            // window. A small pool still permits one full initial grant.
-            let reserve = growth
-                .extra
-                .saturating_sub((growth.extra / 3).max(OPEN_MOST));
+            if self.connection.under_pressure() {
+                return 0;
+            }
+            let reserve = growth.extra - growth.speculative();
             let remaining = growth
                 .available
                 .load(Ordering::Relaxed)
@@ -1522,6 +1543,34 @@ impl StreamUnread {
                 state.ran_dry = false;
                 state.restart_growth(now);
             }
+            let mobile_xhttp = self.connection.gate.growth.as_ref().filter(|_| max > 0);
+            let estimate = if let Some(pool) = mobile_xhttp {
+                // Only readers that consume more than a short response
+                // compete for the bulk allowance. Count them until reset
+                // or Drop, just like the irrevocable wire credit itself.
+                if state.taken_since_growth >= 24 << 10 && !state.was_reset && !state.trimmed {
+                    let readers = state.readers.get_or_insert_with(|| {
+                        pool.bulk.fetch_add(1, Ordering::Relaxed);
+                        Arc::clone(&pool.bulk)
+                    });
+                    let bulk = (pool.extra - pool.speculative())
+                        .max(pool.initial)
+                        .min(pool.extra);
+                    let share = bulk / readers.load(Ordering::Relaxed).max(1);
+                    // Let the rest of the batch register before the first
+                    // reader can spend a full MiB on its own.
+                    let ramp = if effective < 128 << 10 {
+                        effective * 2
+                    } else {
+                        OPEN_MOST.max(effective * 2)
+                    };
+                    max.min(pool.initial + share).min(ramp)
+                } else {
+                    0
+                }
+            } else {
+                estimate
+            };
             // A first short response can precede a large, synchronous
             // write. Further BDP growth requires consuming a full window.
             let target = if state.taken_since_growth >= effective {
@@ -1529,9 +1578,19 @@ impl StreamUnread {
             } else {
                 estimate.min(128 << 10)
             };
-            if target > state.window && state.taken_since_growth != 0 && !state.was_reset {
+            if target > state.window
+                && state.taken_since_growth != 0
+                && !state.was_reset
+                && !self.connection.under_pressure()
+            {
                 grant = self.connection.gate.grant(target - state.window);
                 state.window += grant;
+                if mobile_xhttp.is_some() {
+                    self.connection
+                        .gate
+                        .load
+                        .fetch_add(grant, Ordering::Relaxed);
+                }
                 state.restart_growth(now);
             } else if state.ran_dry
                 && state.taken_since_growth >= effective
@@ -1549,7 +1608,11 @@ impl StreamUnread {
                     if state.withheld == 0 {
                         state.trimmed = false;
                     }
-                } else if max > state.window && !lately_behind && !state.was_reset {
+                } else if mobile_xhttp.is_none()
+                    && max > state.window
+                    && !lately_behind
+                    && !state.was_reset
+                {
                     // A stream whose queue stood lately is held back by its
                     // reader, not its window: it does not double.
                     grant = self
@@ -1825,6 +1888,42 @@ mod tests {
     }
 
     #[test]
+    fn mobile_pressure_pauses_growth_but_keeps_returning_regular_credit() {
+        use crate::mobile_budget::Category;
+        for category in [Category::Grpc, Category::H2] {
+            let budget = Budget::mobile();
+            let initial = PROTOCOL_WINDOW;
+            let gate = ReadGate::mobile(5 << 20, initial, 3 << 20);
+            let conn = if category == Category::Grpc {
+                ConnectionStreams::new(gate.clone())
+            } else {
+                ConnectionStreams::with_stream_windows(gate.clone(), 5 << 20, 2 << 20)
+            };
+            let paid = budget.try_reserve(category, 2 * initial).unwrap();
+            conn.charged
+                .set((budget.clone(), Mutex::new(paid)))
+                .unwrap();
+            budget.set_pressure(true);
+            let stream = conn.register(1);
+            assert_eq!(stream.opening_grant(), 0);
+            conn.received(1, initial);
+            assert_eq!(
+                stream.consumed_with_estimate(initial, 2 * initial),
+                (initial, 0)
+            );
+            assert_eq!(budget.snapshot().used, initial);
+            budget.set_pressure(false);
+            conn.received(1, initial);
+            assert_eq!(
+                stream.consumed_with_estimate(initial, 2 * initial),
+                (initial, initial)
+            );
+            assert_eq!(budget.snapshot().used, 0);
+            assert_eq!(gate.awaiting.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
     fn mobile_xhttp_response_headers_share_credit_across_eight_readers() {
         let limit = 4 << 20;
         let gate = ReadGate::mobile(limit, PROTOCOL_WINDOW, limit / 2);
@@ -1832,19 +1931,20 @@ mod tests {
         let status = conn.register_status_only(17);
         let readers: Vec<_> = (1..=15).step_by(2).map(|id| conn.register(id)).collect();
         assert_eq!(status.opening_grant(), 0);
+        let speculative = (limit / 2) / 16;
         for reader in &readers {
-            assert_eq!(reader.opening_grant(), limit / 32);
+            assert_eq!(reader.opening_grant(), speculative / 8);
             assert_eq!(reader.opening_grant(), 0);
-            conn.received(reader.id, PROTOCOL_WINDOW + limit / 32);
+            conn.received(reader.id, PROTOCOL_WINDOW + speculative / 8);
         }
-        assert_eq!(gate.unread(), 8 * PROTOCOL_WINDOW + limit / 4);
+        assert_eq!(gate.unread(), 8 * PROTOCOL_WINDOW + speculative);
         assert_eq!(
             gate.growth
                 .as_ref()
                 .unwrap()
                 .available
                 .load(Ordering::Relaxed),
-            limit / 4
+            limit / 2 - speculative
         );
         assert!(!gate.is_closed());
         drop(readers);
@@ -1863,6 +1963,9 @@ mod tests {
             assert_eq!(reader.consumed(16384), (16384, 0));
             held.push(reader);
         }
+        let pool = gate.growth.as_ref().unwrap();
+        assert_eq!(pool.bulk.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.available.load(Ordering::Relaxed), (3 << 20) * 15 / 16);
         for _ in 0..24 {
             let conn = ConnectionStreams::with_stream_windows(gate.clone(), 5 << 20, 2 << 20);
             let reader = conn.register(1);
@@ -1875,7 +1978,19 @@ mod tests {
             );
             held.push(reader);
         }
+        assert_eq!(pool.bulk.load(Ordering::Relaxed), 24);
+        for reader in &held[100..] {
+            let bytes = 2 * PROTOCOL_WINDOW;
+            reader.connection.received(reader.id, bytes);
+            let (returned, grant) = reader.consumed(bytes);
+            assert_eq!(returned, bytes);
+            assert_eq!(grant, (3 << 20) * 15 / 16 / 24 - PROTOCOL_WINDOW);
+            reader.connection.received(reader.id, bytes + grant);
+        }
+        assert!(!gate.is_closed());
+        assert_eq!(pool.available.load(Ordering::Relaxed), 0);
         drop(held);
+        assert_eq!(pool.bulk.load(Ordering::Relaxed), 0);
         assert_eq!(
             gate.growth
                 .as_ref()

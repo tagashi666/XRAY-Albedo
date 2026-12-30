@@ -668,6 +668,24 @@ impl Connection {
         conn.wake();
     }
 
+    /// Set the receive allowance on one locally opened bidirectional stream.
+    /// HTTP/3 exposes its stream ID while owning the receive half itself.
+    /// A closed stream, a unidirectional ID or an unfinished handshake
+    /// cannot be used to change flow control.
+    pub fn set_bidi_receive_window(
+        &self,
+        id: StreamId,
+        window: VarInt,
+    ) -> Result<(), crate::ClosedStream> {
+        let mut conn = self.0.state.lock("set_bidi_receive_window");
+        if id.dir() != Dir::Bi || id.initiator() != conn.inner.side() || conn.inner.is_handshaking() {
+            return Err(crate::ClosedStream::default());
+        }
+        conn.inner.recv_stream(id).set_receive_window(window)?;
+        conn.wake();
+        Ok(())
+    }
+
     /// Modify the number of remotely initiated bidirectional streams that may be concurrently open
     ///
     /// No streams may be opened by the peer unless fewer than `count` are already open. Large

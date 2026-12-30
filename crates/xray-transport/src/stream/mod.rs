@@ -65,6 +65,8 @@ pub use websocket::{accept_key_for, connect_websocket, encode_early_data, WebSoc
 #[doc(hidden)]
 pub use xhttp::composer_test_only as xhttp_composer_test_only;
 #[doc(hidden)]
+pub use xhttp::configure_single_h3_outbound;
+#[doc(hidden)]
 pub use xhttp::h2_test_only as xhttp_h2_test_only;
 #[doc(hidden)]
 pub use xhttp::h3_test_only as xhttp_h3_test_only;

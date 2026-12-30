@@ -239,9 +239,9 @@ impl Shared {
         &self,
         bytes: usize,
         download: Option<(&mut quinn::RecvStream, &mut usize)>,
-    ) {
+    ) -> bool {
         if !self.mobile {
-            return;
+            return false;
         }
         let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(windows), Ok(connection)) = (windows.as_mut(), self.connection()) {
@@ -249,9 +249,10 @@ impl Shared {
                 Some((recv, held)) => {
                     windows.download(&connection, self.tcp_count(), recv, held, bytes)
                 }
-                None => windows.upload(&connection, bytes),
+                None => return windows.upload(&connection, bytes),
             }
         }
+        false
     }
 
     pub(super) fn release_receive(&self, held: &mut usize) {

@@ -5,12 +5,17 @@ use super::HysteriaError;
 use crate::mobile_budget::{Budget, Category, Reservation};
 use crate::stream::H3QuicConfig;
 use quinn::{Connection, VarInt};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+    Arc, Mutex,
+};
+use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const KIB: usize = 1024;
 const START: usize = 8 * KIB;
 const OPENING: usize = 4 * KIB;
+const MOBILE_OPENING: usize = 6 * KIB;
 const ADMISSION_SPARE: usize = 512 * KIB;
 pub(super) const DATAGRAM_QUEUE: usize = 8 * KIB;
 const CONNECTION: usize = 8 * KIB + 2 * DATAGRAM_QUEUE + 2 * START;
@@ -19,24 +24,41 @@ pub(super) const BULK_THRESHOLD: usize = OPENING;
 // buy a lifetime bulk window on all of them. Recheck after four complete
 // connection windows, even before the normal 64 KiB sample.
 pub(super) const FANOUT_THRESHOLD: usize = 4 * START;
+pub(super) const DOWNLOAD_SAMPLE: usize = 4 * MOBILE_OPENING;
+
+fn opening(budget: &Budget) -> usize {
+    if budget.is_low_memory() {
+        OPENING
+    } else {
+        MOBILE_OPENING
+    }
+}
 
 // MAX_DATA cannot be revoked when a download ends. Without independent
 // ceilings a warmed-up ChromeParrot session (15 MiB maximum) spends the
 // entire Core allowance on receive credit and future uploads stay at START.
-// Limit fan-out growth to 5 MiB (2000 KiB on LowMemory). Ordinary admission
-// can use the rest even while all the bulk permits are held. At 40 nodes,
-// 324 streams cost at most 40 * 40 + (324 - 40) * 5 KiB on Mobile.
+// Mobile allows 7 MiB for downloads and 2 MiB for uploads within 13 MiB.
+// At 40 nodes, 324 stream openings need at most 40 * 40 + (324 - 40)
+// * 7.5 KiB. Larger graphs reduce the download allowance before touching
+// the upload or handshake reserves. LowMemory retains its 5 MiB ceiling.
 struct Growth {
     downloads: Arc<Semaphore>,
     uploads: Arc<Semaphore>,
     download_limit: usize,
     upload_limit: usize,
+    downloading: AtomicUsize,
+    paid_upload: Mutex<usize>,
+    epoch: Instant,
+    congested_until_ms: AtomicU64,
 }
 
 impl Growth {
     fn new(budget: &Budget) -> Arc<Self> {
-        let unit = if budget.is_low_memory() { 400 } else { 1024 } * KIB;
-        Self::with_limits(3 * unit, 2 * unit)
+        if budget.is_low_memory() {
+            Self::with_limits(1200 * KIB, 800 * KIB)
+        } else {
+            Self::with_limits(7 << 20, 2 << 20)
+        }
     }
 
     fn with_limits(download_limit: usize, upload_limit: usize) -> Arc<Self> {
@@ -45,28 +67,33 @@ impl Growth {
             uploads: Arc::new(Semaphore::new(upload_limit)),
             download_limit,
             upload_limit,
+            downloading: AtomicUsize::new(0),
+            paid_upload: Mutex::new(0),
+            epoch: Instant::now(),
+            congested_until_ms: AtomicU64::new(0),
         })
     }
 }
 
 /// Called once on a fresh Core budget when its configuration has exactly
 /// one Hysteria outbound. A single live dial on a multi-node profile does
-/// not qualify. Up to 128 openings need 640 KiB plus connection overhead.
-/// Keep 1 MiB for those and replacement handshakes, and the same independent
-/// 2 MiB upload pool. The total and category limits are unchanged.
+/// not qualify. A dedicated connection needs less aggregate credit than
+/// many nodes, even on a fast path. Keep the same independent upload pool.
 #[doc(hidden)]
 pub fn configure_single_outbound(budget: &Budget, max_streams: u32) {
     if budget.is_mobile() && !budget.is_low_memory() && max_streams <= 128 {
-        budget.shared(|| Growth::with_limits(5 << 20, 2 << 20));
+        budget.shared(|| Growth::with_limits(6 << 20, 2 << 20));
     }
 }
 
 // Applied after ChromeParrot fills in transport parameters. Keep a smaller
 // explicit wire limit, and leave the desktop configuration unchanged.
 pub(crate) fn mobile_quic_config(config: &mut H3QuicConfig) {
-    if Budget::current().is_mobile() {
-        config.initial_stream_receive_window =
-            config.initial_stream_receive_window.min(OPENING as u64);
+    let budget = Budget::current();
+    if budget.is_mobile() {
+        config.initial_stream_receive_window = config
+            .initial_stream_receive_window
+            .min(opening(&budget) as u64);
         config.initial_connection_receive_window =
             config.initial_connection_receive_window.min(START as u64);
     }
@@ -91,6 +118,9 @@ pub(super) struct Windows {
     outstanding: usize,
     readers: usize,
     send: usize,
+    // The local send limit can temporarily contract. Unacknowledged
+    // bytes keep their high-water reservation through any such change.
+    live_send: usize,
     max_stream: u64,
     max_conn: u64,
 }
@@ -117,6 +147,7 @@ impl Windows {
             outstanding: 0,
             readers: 0,
             send: START,
+            live_send: START,
             max_stream: populated.initial_stream_receive_window,
             max_conn: populated.initial_connection_receive_window,
         }))
@@ -177,11 +208,16 @@ impl Windows {
         if !self.extend_receive(connection, wanted, false) {
             return Err(HysteriaError::SessionLimit);
         }
+        if self.send == START {
+            if let Some(cap) = self.path_limit(connection, 0) {
+                self.set_send_limit(connection, cap.min(self.send));
+            }
+        }
         Ok(())
     }
 
     fn initial_stream(&self) -> usize {
-        self.max_stream.min(OPENING as u64) as usize
+        self.max_stream.min(opening(&self.budget) as u64) as usize
     }
 
     // Each increase requires new application progress. One initial sample
@@ -193,12 +229,23 @@ impl Windows {
         }
         let (first, max) = if self.budget.is_low_memory() {
             (48 * KIB, 1024 * KIB)
-        } else if self.growth.download_limit > 3 << 20 {
-            (96 * KIB, 4 << 20)
+        } else if self.growth.download_limit == 6 << 20 {
+            (96 * KIB, 5 << 20)
         } else {
-            (96 * KIB, 2048 * KIB)
+            (96 * KIB, 4 << 20)
         };
         bytes.saturating_mul(2).clamp(first, max)
+    }
+
+    fn spare(&self, upload: bool, paid_upload: usize) -> usize {
+        if upload || self.budget.is_low_memory() {
+            return ADMISSION_SPARE;
+        }
+        // A 150-node graph already owns almost 6 MiB before the first
+        // transfer. Protect the rest of the upload pool even when the
+        // download pool would allow more. Count only *charged* uploads:
+        // a racing request can hold a permit and still fail its charge.
+        ADMISSION_SPARE + self.growth.upload_limit.saturating_sub(paid_upload)
     }
 
     fn allowance(&self, upload: bool) -> usize {
@@ -206,11 +253,14 @@ impl Windows {
             .budget
             .limit(Category::Hy2)
             .saturating_sub(self.budget.snapshot().by_category[Category::Hy2 as usize])
-            .saturating_sub(ADMISSION_SPARE);
+            .saturating_sub(self.spare(
+                upload,
+                self.growth.upload_limit - self.growth.uploads.available_permits(),
+            ));
         // One owner in Budget::shared and exactly one in each live Windows.
-        // Size a new grant by the number of authenticated or dialing nodes,
-        // not every node in the configuration. Permit acquisition below is
-        // authoritative even if another node races this sizing hint.
+        // A first grant is shared by all authenticated or dialing nodes.
+        // A progressing reader can use the unused share of idle nodes
+        // after that first sample. Never borrow upload or opening credit.
         let nodes = Arc::strong_count(&self.growth).saturating_sub(1).max(1);
         let (pool, held, limit) = if upload {
             (
@@ -226,16 +276,38 @@ impl Windows {
             )
         };
         let used = held.as_ref().map_or(0, OwnedSemaphorePermit::num_permits);
-        free.min(pool.available_permits())
-            .min((limit / nodes).saturating_sub(used))
+        let available = pool.available_permits();
+        let share = if !upload && self.readers != 0 {
+            let active = self.growth.downloading.load(Ordering::Relaxed);
+            // Count all paid grants, including windows that survive EOF.
+            // The category can bind before the pool on a large graph.
+            let usable = limit - available + free.min(available);
+            usable / active.clamp(nodes.min(16), nodes)
+        } else {
+            limit / nodes
+        };
+        free.min(available).min(share.saturating_sub(used))
     }
 
-    fn growing(&self, bytes: usize) -> bool {
-        (bytes >= FANOUT_THRESHOLD || Arc::strong_count(&self.growth) <= 2)
+    fn growing(&self, bytes: usize, upload: bool) -> bool {
+        let threshold = if upload || self.budget.is_low_memory() {
+            FANOUT_THRESHOLD
+        } else {
+            DOWNLOAD_SAMPLE
+        };
+        (bytes >= threshold || Arc::strong_count(&self.growth) <= 2)
             && !self.budget.under_pressure()
     }
 
     fn grow(&mut self, delta: usize, upload: bool) -> bool {
+        // Keep retiring uploads from releasing their budget between the
+        // spare calculation and the charge. The allowance was only a hint.
+        let mut paid = self
+            .growth
+            .paid_upload
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let spare = self.spare(upload, *paid);
         let (pool, held) = if upload {
             (&self.growth.uploads, &mut self.upload_permit)
         } else {
@@ -244,8 +316,11 @@ impl Windows {
         let Ok(grant) = Arc::clone(pool).try_acquire_many_owned(delta as u32) else {
             return false;
         };
-        if !self.charge.try_grow_preserving(delta, ADMISSION_SPARE) {
+        if !self.charge.try_grow_preserving(delta, spare) {
             return false;
+        }
+        if upload {
+            *paid += delta;
         }
         match held {
             Some(existing) => existing.merge(grant),
@@ -257,34 +332,72 @@ impl Windows {
     // Independent QUIC controllers don't know that many nodes may share a
     // bottleneck. Don't enlarge an already congested path's send buffer.
     // New samples can resume growth as soon as the queue drains.
-    fn queue_is_building(nodes: usize, rtt: std::time::Duration, min: std::time::Duration) -> bool {
-        nodes >= 16
-            && !min.is_zero()
-            && rtt >= std::time::Duration::from_millis(100)
-            && rtt > min + min / 4
+    fn queue_is_building(nodes: usize, rtt: Duration, min: Duration) -> bool {
+        nodes >= 16 && !min.is_zero() && rtt >= Duration::from_millis(100) && rtt > min + min / 4
     }
 
-    pub(super) fn upload(&mut self, connection: &Connection, bytes: usize) {
-        if !self.growing(bytes) {
-            return;
+    fn path_limit(&self, connection: &Connection, bytes: usize) -> Option<usize> {
+        let nodes = Arc::strong_count(&self.growth).saturating_sub(1);
+        if nodes < 16 {
+            return None;
+        }
+        let path = connection.stats().path;
+        self.fanout_limit(nodes, path.rtt, path.min_rtt, bytes)
+    }
+
+    fn fanout_limit(
+        &self,
+        nodes: usize,
+        rtt: Duration,
+        min: Duration,
+        bytes: usize,
+    ) -> Option<usize> {
+        if nodes < 16 || min < Duration::from_millis(90) {
+            return Self::queue_is_building(nodes, rtt, min).then_some(self.live_send);
+        }
+        // Many independently paced connections can fill the same uplink
+        // before any single controller sees a loss. Start with a few MTUs,
+        // then probe with at most a doubling after a quiet interval. One
+        // queued path backs off its long-RTT siblings on this Core too.
+        let now = self.growth.epoch.elapsed().as_millis() as u64;
+        if Self::queue_is_building(nodes, rtt, min) {
+            self.growth
+                .congested_until_ms
+                .fetch_max(now.saturating_add(1000), Ordering::Relaxed);
+        }
+        Some(
+            if now < self.growth.congested_until_ms.load(Ordering::Relaxed) {
+                3 * KIB
+            } else if bytes < FANOUT_THRESHOLD {
+                4 * KIB
+            } else {
+                self.live_send * 2
+            },
+        )
+    }
+
+    fn set_send_limit(&mut self, connection: &Connection, limit: usize) {
+        if self.live_send != limit {
+            self.live_send = limit;
+            connection.set_send_window(limit as u64);
+        }
+    }
+
+    pub(super) fn upload(&mut self, connection: &Connection, bytes: usize) -> bool {
+        let cap = self.path_limit(connection, bytes).unwrap_or(usize::MAX);
+        let mut wanted = self.send;
+        if cap > self.send && self.growing(bytes, true) {
+            wanted = (START + self.target(bytes))
+                .min(self.send + self.allowance(true))
+                .min(cap);
         }
         // FIN does not discard unacknowledged writes. Keep the high-water
         // charge through retransmissions and reuse it for later uploads.
-        let wanted = (START + self.target(bytes)).min(self.send + self.allowance(true));
-        if wanted <= self.send {
-            return;
-        }
-        let nodes = Arc::strong_count(&self.growth).saturating_sub(1);
-        if nodes >= 16 {
-            let path = connection.stats().path;
-            if Self::queue_is_building(nodes, path.rtt, path.min_rtt) {
-                return;
-            }
-        }
-        if self.grow(wanted - self.send, true) {
+        if wanted > self.send && self.grow(wanted - self.send, true) {
             self.send = wanted;
-            connection.set_send_window(wanted as u64);
         }
+        self.set_send_limit(connection, cap.min(self.send));
+        cap != usize::MAX && self.live_send <= START
     }
 
     // Keep the handshake part of the high-water mark for future opens.
@@ -338,7 +451,7 @@ impl Windows {
         held: &mut usize,
         bytes: usize,
     ) {
-        if !self.growing(bytes) {
+        if !self.growing(bytes, false) {
             return;
         }
         let mut offer = self.offer(streams, *held, bytes, self.allowance(false));
@@ -356,21 +469,169 @@ impl Windows {
                 .set_receive_window(VarInt::from_u32((self.initial_stream() + offer) as u32))
                 .is_ok()
         {
-            self.readers += usize::from(*held == 0);
+            if *held == 0 {
+                self.start_reader();
+            }
             self.outstanding += offer - *held;
             *held = offer;
         }
     }
 
+    fn start_reader(&mut self) {
+        if self.readers == 0 {
+            self.growth.downloading.fetch_add(1, Ordering::Relaxed);
+        }
+        self.readers += 1;
+    }
+
     pub(super) fn release(&mut self, held: usize) {
         self.outstanding -= held;
         self.readers -= 1;
+        if self.readers == 0 {
+            self.growth.downloading.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Windows {
+    fn drop(&mut self) {
+        if let Some(upload) = &self.upload_permit {
+            *self
+                .growth
+                .paid_upload
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) -= upload.num_permits();
+        }
+        if self.readers != 0 {
+            // A driver failure can retire a whole connection before its
+            // application streams have been dropped.
+            self.growth.downloading.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_fanout_keeps_upload_capacity_and_new_probes_on_150_nodes() {
+        let budget = Budget::mobile();
+        assert_eq!(budget.snapshot().limit, 24 << 20);
+        assert_eq!(budget.limit(Category::Hy2), 13 << 20);
+        assert_eq!(Budget::low_memory().limit(Category::Hy2), 5 << 20);
+        budget.sync_scope(|| {
+            let mut nodes: Vec<_> = (0..150)
+                .map(|_| Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap())
+                .collect();
+            for node in &mut nodes[..24] {
+                let first = node.allowance(false);
+                assert!(node.reserve_receive(START + first, true));
+                node.start_reader();
+            }
+            for node in &mut nodes[..24] {
+                let share = node.allowance(false);
+                assert!(node.reserve_receive(node.receive + share, true));
+            }
+            let spare = budget.limit(Category::Hy2) - budget.snapshot().used;
+            assert!(
+                (ADMISSION_SPARE + (2 << 20)..ADMISSION_SPARE + (2 << 20) + 24).contains(&spare)
+            );
+            // Even a request sized before the other readers grew cannot
+            // take upload credit. All simultaneous uploads have a share.
+            assert!(!nodes[24].grow(24, false));
+            for node in &mut nodes {
+                let share = node.allowance(true);
+                assert_eq!(share, (2 << 20) / 150);
+                assert!(node.grow(share, true));
+            }
+            for node in &mut nodes[24..44] {
+                assert!(node.reserve_receive(2 * MOBILE_OPENING * 5 / 4, false));
+            }
+            assert!(budget.snapshot().used <= budget.limit(Category::Hy2));
+            drop(nodes);
+            assert_eq!(budget.snapshot().used, 0);
+            let node = Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap();
+            assert_eq!(*node.growth.paid_upload.lock().unwrap(), 0);
+            assert_eq!(node.allowance(false), 7 << 20);
+        });
+    }
+
+    #[test]
+    fn mobile_downloads_grow_after_short_exchanges_and_respect_pressure() {
+        for budget in [Budget::mobile(), Budget::low_memory()] {
+            budget.sync_scope(|| {
+                let node = Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap();
+                let _peer = Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap();
+                assert!(!node.growing(20 * KIB, false));
+                assert_eq!(
+                    node.growing(DOWNLOAD_SAMPLE, false),
+                    !budget.is_low_memory()
+                );
+                assert!(!node.growing(DOWNLOAD_SAMPLE, true));
+                budget.set_pressure(true);
+                for upload in [true, false] {
+                    assert!(!node.growing(1024 * KIB, upload));
+                }
+                budget.set_pressure(false);
+                assert!(node.growing(1024 * KIB, false));
+            });
+        }
+    }
+
+    #[test]
+    fn fanout_downloads_reuse_idle_nodes_share_after_the_first_grant() {
+        for count in [40, 150] {
+            let budget = Budget::mobile();
+            budget.sync_scope(|| {
+                let mut nodes: Vec<_> = (0..count)
+                    .map(|_| Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap())
+                    .collect();
+                let first = nodes[0].allowance(false);
+                for node in &mut nodes[..24] {
+                    assert!(node.reserve_receive(START + first, true));
+                    node.start_reader();
+                }
+                assert_eq!(nodes[0].growth.downloading.load(Ordering::Relaxed), 24);
+                let extra = nodes[0].allowance(false);
+                assert!(extra >= first / 2);
+                for node in &mut nodes[..24] {
+                    assert!(node.reserve_receive(START + first + extra, true));
+                }
+                assert!(budget.snapshot().used <= budget.limit(Category::Hy2) - ADMISSION_SPARE);
+                nodes[0].start_reader();
+                nodes[0].release(0);
+                assert_eq!(nodes[0].growth.downloading.load(Ordering::Relaxed), 24);
+                nodes[0].release(0);
+                nodes.truncate(1);
+                assert_eq!(nodes[0].growth.downloading.load(Ordering::Relaxed), 0);
+                assert!(nodes[0].allowance(true) > 0);
+            });
+            assert_eq!(budget.snapshot().used, 0);
+        }
+    }
+
+    #[test]
+    fn congested_long_paths_back_off_only_their_own_mobile_fanout() {
+        let ms = Duration::from_millis;
+        let budget = Budget::mobile();
+        let node = || Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap();
+        let a = budget.sync_scope(node);
+        let b = budget.sync_scope(node);
+        let other = Budget::mobile().sync_scope(node);
+        assert_eq!(a.fanout_limit(40, ms(120), ms(120), 0), Some(4 * KIB));
+        assert_eq!(a.fanout_limit(40, ms(180), ms(120), 0), Some(3 * KIB));
+        assert_eq!(
+            b.fanout_limit(40, ms(120), ms(120), FANOUT_THRESHOLD),
+            Some(3 * KIB)
+        );
+        assert_eq!(
+            other.fanout_limit(40, ms(120), ms(120), FANOUT_THRESHOLD),
+            Some(2 * START)
+        );
+        assert_eq!(b.fanout_limit(1, ms(180), ms(120), 0), None);
+        assert_eq!(b.fanout_limit(40, ms(40), ms(40), 0), None);
+    }
 
     #[test]
     fn a_long_rtt_alone_does_not_prevent_upload_growth() {
@@ -388,7 +649,7 @@ mod tests {
             let mut nodes = Vec::new();
             for _ in 0..150 {
                 let mut node = Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap();
-                if node.growing(16 * KIB) {
+                if node.growing(16 * KIB, false) {
                     // A first dial might finish before the others start.
                     assert!(nodes.is_empty());
                     assert!(node.reserve_receive(START + 120 * KIB, true));
@@ -396,7 +657,9 @@ mod tests {
                 }
                 nodes.push(node);
             }
-            assert!(nodes.iter().all(|node| node.growing(FANOUT_THRESHOLD)));
+            assert!(nodes
+                .iter()
+                .all(|node| node.growing(FANOUT_THRESHOLD, true)));
             assert_eq!(budget.snapshot().denied, 0);
             assert!(budget.snapshot().used < budget.limit(Category::Hy2) - ADMISSION_SPARE);
         });
@@ -430,7 +693,9 @@ mod tests {
                 // 20 probes. Include the admission high-water of all nodes.
                 for (i, node) in nodes.iter_mut().enumerate() {
                     let streams = if i < 4 { 9 } else { 8 };
-                    assert!(node.charge.try_grow(streams * OPENING * 5 / 4 - START));
+                    assert!(node
+                        .charge
+                        .try_grow(streams * opening(&budget) * 5 / 4 - START));
                 }
                 assert_eq!(budget.snapshot().denied, 0);
                 assert!(budget.snapshot().peak <= budget.limit(Category::Hy2));
@@ -446,8 +711,8 @@ mod tests {
     #[test]
     fn dedicated_connection_keeps_every_opening_and_a_replacement_after_bulk() {
         for (budget, streams, limit) in [
-            (Budget::mobile(), 128, 5 << 20),
-            (Budget::mobile(), 129, 3 << 20),
+            (Budget::mobile(), 128, 6 << 20),
+            (Budget::mobile(), 129, 7 << 20),
             (Budget::low_memory(), 64, 1200 * KIB),
         ] {
             configure_single_outbound(&budget, streams);
@@ -458,7 +723,9 @@ mod tests {
                 let up = node.growth.upload_limit;
                 assert_eq!(node.allowance(true), up);
                 assert!(node.grow(up, true));
-                assert!(node.charge.try_grow(streams as usize * OPENING * 5 / 4));
+                assert!(node
+                    .charge
+                    .try_grow(streams as usize * opening(&budget) * 5 / 4));
                 let _replacement = Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap();
                 assert_eq!(budget.snapshot().denied, 0);
             });
@@ -471,7 +738,7 @@ mod tests {
         for budget in [Budget::mobile(), Budget::low_memory()] {
             budget.sync_scope(|| {
                 let mut node = Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap();
-                let opening = 64 * OPENING;
+                let opening = 64 * node.initial_stream();
                 let bulk = 128 * KIB;
                 assert!(node.reserve_receive(opening * 5 / 4, false));
                 assert_eq!(node.offer(1, 0, 512 * KIB, 0), 0);
@@ -485,7 +752,7 @@ mod tests {
                     let grant = node.offer(1, 0, 1024 * KIB, 0);
                     assert_eq!(grant, bulk);
                     node.outstanding = grant;
-                    node.readers = 1;
+                    node.start_reader();
                     assert!(node.reserve_receive((opening + grant) * 5 / 4, false));
                     assert_eq!(node.offer(64, 0, 512 * KIB, 0), 0);
                     node.release(grant);
@@ -507,7 +774,9 @@ mod tests {
             assert!(windows.reserve_receive(4 * OPENING * 5 / 4, false));
             assert!(windows.reserve_receive(4 * (extra + OPENING) * 5 / 4, true));
             windows.outstanding = 4 * extra;
-            windows.readers = 4;
+            for _ in 0..4 {
+                windows.start_reader();
+            }
             for streams in 5..=16 {
                 assert_eq!(windows.offer(streams, 0, 512 * KIB, 0), 0);
                 assert_eq!(windows.offer(streams, extra, 512 * KIB, 0), extra);
@@ -535,7 +804,7 @@ mod tests {
                 let next = windows.offer(1, 0, 256 * KIB, windows.allowance(false));
                 assert!(next > first);
                 assert_eq!(windows.offer(1, 0, 0, windows.allowance(false)), 0);
-                windows.max_stream = (OPENING + 333) as u64;
+                windows.max_stream = (opening(&budget) + 333) as u64;
                 assert_eq!(
                     windows.offer(1, 0, 256 * KIB, windows.allowance(false)),
                     333
@@ -567,7 +836,7 @@ mod tests {
                     let mut wire = quic.populated().into_owned();
                     mobile_quic_config(&mut wire);
                     assert_eq!(wire.initial_connection_receive_window, START as u64);
-                    assert_eq!(wire.initial_stream_receive_window, OPENING as u64);
+                    assert_eq!(wire.initial_stream_receive_window, opening(&budget) as u64);
                     assert_eq!(mobile_send_window(), START as u64);
                     assert_eq!(budget.snapshot().used, 0);
                     let mut nodes: Vec<_> = (0..40)

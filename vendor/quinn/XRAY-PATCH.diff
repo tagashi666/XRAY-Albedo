@@ -1107,3 +1107,49 @@ index 2c3afb9f..7d3ec441 100644
 +        Ok(())
 +    }
 +
+--- a/src/connection.rs
++++ b/src/connection.rs
+@@ -668,0 +669,18 @@
++    }
++
++    /// Set the receive allowance on one locally opened bidirectional stream.
++    /// HTTP/3 exposes its stream ID while owning the receive half itself.
++    /// A closed stream, a unidirectional ID or an unfinished handshake
++    /// cannot be used to change flow control.
++    pub fn set_bidi_receive_window(
++        &self,
++        id: StreamId,
++        window: VarInt,
++    ) -> Result<(), crate::ClosedStream> {
++        let mut conn = self.0.state.lock("set_bidi_receive_window");
++        if id.dir() != Dir::Bi || id.initiator() != conn.inner.side() || conn.inner.is_handshaking() {
++            return Err(crate::ClosedStream::default());
++        }
++        conn.inner.recv_stream(id).set_receive_window(window)?;
++        conn.wake();
++        Ok(())
+--- a/src/endpoint.rs
++++ b/src/endpoint.rs
+@@ -820,0 +821,17 @@
++        // A capped endpoint with one GRO slot otherwise initializes
++        // metadata and iovecs for a full batch on every readiness event.
++        if self.recv_batch == 1 {
++            self.poll_batch::<1>(cx, endpoint, socket, runtime, now)
++        } else {
++            self.poll_batch::<BATCH_SIZE>(cx, endpoint, socket, runtime, now)
++        }
++    }
++
++    fn poll_batch<const N: usize>(
++        &mut self,
++        cx: &mut Context,
++        endpoint: &mut proto::Endpoint,
++        socket: &dyn AsyncUdpSocket,
++        runtime: &dyn Runtime,
++        now: Instant,
++    ) -> Result<PollProgress, io::Error> {
+@@ -823,2 +840,2 @@
+-        let mut metas = [RecvMeta::default(); BATCH_SIZE];
+-        let mut iovs: [IoSliceMut; BATCH_SIZE] = {
++        let mut metas = [RecvMeta::default(); N];
++        let mut iovs: [IoSliceMut; N] = {

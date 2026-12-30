@@ -3244,6 +3244,7 @@ impl H3Slots {
 struct H3Pool {
     budget: Budget,
     activity: Arc<Notify>,
+    get_capacity: Arc<Notify>,
     state: Arc<AsyncMutex<H3PoolState>>,
     clock: XhttpClock,
     idle_timeout: Duration,
@@ -3327,29 +3328,32 @@ impl H3Pool {
     }
 
     async fn pair_candidate(&self) -> Option<H3Checkout> {
-        if !self.budget.is_mobile()
-            || H3Slots::for_core(&self.budget)
-                .downloads
-                .available_permits()
-                > mobile_connection_limit(&self.budget) / 4
-        {
+        if !self.budget.is_mobile() {
+            return None;
+        }
+        let admission = H3Slots::for_core(&self.budget);
+        if admission.downloads.available_permits() > mobile_connection_limit(&self.budget) / 4 {
             return None;
         }
         let state = self.state.lock().await;
-        let entry = state.connections.iter().find(|entry| {
-            entry.lifecycle.active() == 1
-                && entry.lifecycle.pool_idle.as_ref().is_some_and(|idle| {
-                    matches!(
-                        idle.pool,
-                        IdlePool::H3 {
-                            leg: H3Leg::Download,
-                            ..
-                        }
-                    )
-                })
-                && entry.client.is_live()
-                && entry.client.can_pair()
-        })?;
+        let entry = state
+            .connections
+            .iter()
+            .filter(|entry| {
+                entry.lifecycle.is_active()
+                    && entry.lifecycle.pool_idle.as_ref().is_some_and(|idle| {
+                        matches!(
+                            idle.pool,
+                            IdlePool::H3 {
+                                leg: H3Leg::Download,
+                                ..
+                            }
+                        )
+                    })
+                    && entry.client.is_live()
+                    && entry.client.can_pair()
+            })
+            .min_by_key(|entry| entry.lifecycle.active())?;
         Some(H3Checkout {
             client: entry.client.clone(),
             activity: entry.lifecycle.checkout(),
@@ -3361,13 +3365,38 @@ impl H3Pool {
         dial: XhttpH3Dial,
         request: Request<()>,
     ) -> Result<(super::h3::H3PendingResponse, ConnectionActivityLease), XhttpTransportError> {
-        if let Some(checkout) = self.pair_candidate().await {
-            if let Some(response) = checkout.client.try_paired_get(request.clone()).await? {
-                return Ok((response, checkout.activity));
+        let client = self.client(dial, H3Leg::Download);
+        tokio::pin!(client);
+        let checkout = if self.budget.is_mobile() {
+            // A busy connection can free a GET slot without going idle.
+            // Keep the original FIFO position and deadline. Notify only
+            // on a real GET release: failed probes dropping their activity
+            // leases must never repeatedly wake each other.
+            loop {
+                let changed = self.get_capacity.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if let Some(checkout) = self.pair_candidate().await {
+                    if let Some(mut response) =
+                        checkout.client.try_paired_get(request.clone()).await?
+                    {
+                        response.notify_on_get_release(&self.get_capacity);
+                        return Ok((response, checkout.activity));
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    result = &mut client => break result?,
+                    () = &mut changed => continue,
+                }
             }
+        } else {
+            client.await?
+        };
+        let mut response = checkout.client.start_fixed(request, Bytes::new()).await?;
+        if self.budget.is_mobile() {
+            response.notify_on_get_release(&self.get_capacity);
         }
-        let checkout = self.client(dial, H3Leg::Download).await?;
-        let response = checkout.client.start_fixed(request, Bytes::new()).await?;
         Ok((response, checkout.activity))
     }
 
@@ -3375,6 +3404,7 @@ impl H3Pool {
         Self {
             budget,
             activity: Arc::new(Notify::new()),
+            get_capacity: Arc::new(Notify::new()),
             state: Arc::new(AsyncMutex::new(H3PoolState::default())),
             clock,
             idle_timeout,

@@ -825,6 +825,22 @@ impl Core {
                 tun_runtime_options.hysteria_stream_limits.max_tcp_streams(),
             );
         }
+        // A separate download configuration can dial a second pool. Treat
+        // it conservatively even when only one top-level tag names XHTTP.
+        if mobile_budget.is_mobile() {
+            let mut candidates = config.outbounds.iter().filter_map(|outbound| {
+                let xray_config::StreamTransport::Xhttp(settings) = &outbound.stream.transport
+                else {
+                    return None;
+                };
+                let h3 = matches!(&outbound.stream.security,
+                    xray_config::StreamSecurity::Tls(tls) if tls.alpn == ["h3"]);
+                (h3 || settings.download.is_some()).then_some(h3 && settings.download.is_none())
+            });
+            if candidates.next() == Some(true) && candidates.next().is_none() {
+                xray_transport::stream::configure_single_h3_outbound(&mobile_budget);
+            }
+        }
         let transport_dialer = Arc::new(
             transport_dialer
                 .as_ref()

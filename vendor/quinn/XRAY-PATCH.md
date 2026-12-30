@@ -39,6 +39,14 @@ Hysteria 2 (Hy2). It checks 0-RTT acceptance, forwards the override to
 queues `MAX_STREAM_DATA` immediately for that stream, so a blocked sender
 can resume without a further read. Sibling streams keep their own windows.
 
+Albedo also exposes this operation as `Connection::set_bidi_receive_window`
+for HTTP/3 requests whose receive halves are owned by the HTTP library.
+The setter accepts a stream ID on an established connection, rejects
+unidirectional and peer-initiated streams and leaves the connection default unchanged.
+
+Single-slot endpoints prepare only one metadata entry and one input
+descriptor on each poll. The GRO buffer and wire limits are unchanged.
+
 `AsyncUdpSocket::max_receive_batch` lets a socket ask its endpoint for fewer
 receive slots than quinn-udp's `BATCH_SIZE`, 32 on Linux and Android. The
 endpoint sizes its receive buffer for that many datagrams, clamped to

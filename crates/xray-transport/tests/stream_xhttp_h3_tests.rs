@@ -2349,6 +2349,59 @@ async fn mobile_packet_posts_probe_peer_capacity_before_sending_headers() {
 }
 
 #[tokio::test]
+async fn queued_mobile_get_reuses_a_freed_shared_slot_before_any_connection_goes_idle() {
+    use xray_transport::mobile_budget::Budget;
+    let budget = Budget::low_memory();
+    let (tls, addr, server) = server_with_transport_options(None, Some(8), None).await;
+    let dials = Arc::new(AtomicUsize::new(0));
+    let dial = h3_network_dial(tls, addr, dials.clone());
+    let make_pool = || {
+        budget
+            .sync_scope(|| xhttp_h3_transport(XhttpModeSelection::PacketUp, unlimited_xmux(), 4096))
+    };
+    // Occupy 127 of 128 GET connections with independent pools. The final
+    // pool may use six small streams on its one remaining connection.
+    let mut occupied = Vec::new();
+    for _ in 0..127 {
+        let pool = make_pool();
+        let stream = pool.open_stream_with_h3_dial(dial.clone()).await.unwrap();
+        let (_, reply) = server.accept().await;
+        occupied.push((pool, stream, reply));
+    }
+    let pool = make_pool();
+    let mut readers = Vec::new();
+    let mut replies = Vec::new();
+    for _ in 0..6 {
+        readers.push(pool.open_stream_with_h3_dial(dial.clone()).await.unwrap());
+        let (_, mut reply) = server.accept().await;
+        reply.send_response(response(StatusCode::OK)).await.unwrap();
+        replies.push(reply);
+    }
+    assert_eq!(dials.load(Ordering::Acquire), 128);
+    let waiting = pool.open_stream_with_h3_dial(dial);
+    tokio::pin!(waiting);
+    assert!(timeout(Duration::from_millis(30), &mut waiting)
+        .await
+        .is_err());
+    drop(readers.pop().unwrap());
+    let mut reader = timeout(DEADLINE, waiting)
+        .await
+        .expect("waiting for an idle connection despite a free stream")
+        .unwrap();
+    let (_, mut reply) = server.accept().await;
+    reply.send_response(response(StatusCode::OK)).await.unwrap();
+    reply.send_data(Bytes::from_static(b"alive")).await.unwrap();
+    reply.finish().await.unwrap();
+    let mut data = Vec::new();
+    timeout(DEADLINE, reader.read_to_end(&mut data))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(data, b"alive");
+    assert_eq!(dials.load(Ordering::Acquire), 128);
+}
+
+#[tokio::test]
 async fn mobile_h3_busy_gets_share_only_real_peer_capacity_without_stalling_a_sibling() {
     use xray_transport::mobile_budget::Budget;
     for peer_limit in [1, 2, 3] {
@@ -2445,7 +2498,7 @@ async fn mobile_h3_busy_gets_share_only_real_peer_capacity_without_stalling_a_si
         if peer_limit == 3 {
             // There is room for a third stream ID even if the credit
             // update retiring the previous GET is still in flight.
-            let mut next = timeout(DEADLINE, transport.open_stream_with_h3_dial(dial))
+            let mut next = timeout(DEADLINE, transport.open_stream_with_h3_dial(dial.clone()))
                 .await
                 .unwrap()
                 .unwrap();
@@ -2466,6 +2519,64 @@ async fn mobile_h3_busy_gets_share_only_real_peer_capacity_without_stalling_a_si
                 .unwrap()
                 .unwrap();
             assert_eq!(bytes, b"second");
+
+            // A separate pool under the same high-fanout budget starts
+            // with one quiet GET and can share up to the peer's three
+            // streams. The fourth must fall back before sending headers.
+            let focused = budget.sync_scope(|| {
+                xhttp_h3_transport(XhttpModeSelection::PacketUp, unlimited_xmux(), 4096)
+            });
+            let mut readers = Vec::new();
+            let mut writers = Vec::new();
+            let start = budget.snapshot().used;
+            for n in 0..4 {
+                let reader = timeout(DEADLINE, focused.open_stream_with_h3_dial(dial.clone()))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let (get, mut reply) = server.accept().await;
+                assert_eq!(get.method(), Method::GET);
+                assert!(drain_request(&mut reply).await.unwrap().is_empty());
+                reply.send_response(response(StatusCode::OK)).await.unwrap();
+                assert_eq!(dials.load(Ordering::Acquire), if n < 3 { 89 } else { 90 });
+                readers.push(reader);
+                writers.push(tokio::spawn(async move {
+                    reply
+                        .send_data(Bytes::from(vec![n; 256 << 10]))
+                        .await
+                        .unwrap();
+                    reply.finish().await.unwrap();
+                }));
+            }
+            // Two openings plus the second and third stream windows and
+            // the one control reserve. No charge for the failed probe.
+            assert_eq!(budget.snapshot().used - start, (2 * 12 + 3 * 8) << 10);
+            for i in [2, 0, 1, 3] {
+                let mut data = Vec::new();
+                if i == 2 {
+                    // This stream consumes real data while two siblings are
+                    // completely stalled. Only its own window can increase.
+                    data.resize(64 << 10, 0);
+                    timeout(DEADLINE, readers[i].read_exact(&mut data))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let active = 2 * (8 << 10) + (40 << 10);
+                    let before = 3 * (8 << 10);
+                    assert_eq!(
+                        budget.snapshot().used - start,
+                        (2 * 12 + 3 * 8) * 1024 + active - before
+                    );
+                }
+                timeout(DEADLINE, readers[i].read_to_end(&mut data))
+                    .await
+                    .expect("a paused sibling held the shared QUIC connection")
+                    .unwrap();
+                assert_eq!(data, vec![i as u8; 256 << 10]);
+            }
+            for writer in writers {
+                writer.await.unwrap();
+            }
         }
         let mut tail = Vec::new();
         timeout(DEADLINE, held[0].read_to_end(&mut tail))

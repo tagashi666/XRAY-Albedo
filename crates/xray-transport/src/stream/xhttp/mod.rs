@@ -24,6 +24,8 @@ pub(crate) use h2::{
     connect_h2, connect_h2_with_go_defaults, connect_h2_with_keepalive, H2Client, H2Error,
     H2ReceiveWindow, H2ResponseBody, H2Upload, MobileRead,
 };
+#[doc(hidden)]
+pub use h3::configure_single_h3_outbound;
 pub(crate) use h3::{
     configure_quic_datagram_socket, connect_quic_transport, connect_quic_transport_with_datagrams,
     move_udp_carrier, CarrierSocket, H3ConnectConfig, H3Error, QuicSendWindow,

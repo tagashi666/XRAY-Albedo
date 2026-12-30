@@ -39,6 +39,7 @@ pub struct HysteriaTcpStream {
     prefix: Bytes,
     send_finished: bool,
     bytes_since_window_sample: usize,
+    restricted_upload: bool,
     uploaded: usize,
     downloaded: usize,
     receive_grant: usize,
@@ -112,6 +113,7 @@ impl HysteriaClient {
                 prefix,
                 send_finished: false,
                 bytes_since_window_sample: 0,
+                restricted_upload: false,
                 uploaded: 0,
                 downloaded: 0,
                 receive_grant: 0,
@@ -137,20 +139,38 @@ impl HysteriaTcpStream {
         };
         let before = *traffic;
         *traffic = before.saturating_add(bytes);
+        if upload
+            && before < super::mobile::FANOUT_THRESHOLD
+            && *traffic >= super::mobile::FANOUT_THRESHOLD
+        {
+            // New TCP requests and short messages retain Quinn's default
+            // priority. Already buffered bulk writes may finish first.
+            let _ = self.send.set_priority(-1);
+        }
         // Once a transfer can have reached its full grant, keep checking
         // for changes in pressure or fan-out, but at the desktop cadence.
-        let sample = if before < QUIC_SEND_WINDOW_SAMPLE_BYTES {
+        // A 3 KiB flight on a long RTT can take tens of seconds to
+        // transmit a MiB. Check for recovery within a few flights.
+        let sample = if upload && self.restricted_upload {
+            8 * 1024
+        } else if before < QUIC_SEND_WINDOW_SAMPLE_BYTES {
             64 * 1024
         } else {
             QUIC_SEND_WINDOW_SAMPLE_BYTES
         };
         if (before < super::mobile::BULK_THRESHOLD && *traffic >= super::mobile::BULK_THRESHOLD)
+            || (!upload
+                && before < super::mobile::DOWNLOAD_SAMPLE
+                && *traffic >= super::mobile::DOWNLOAD_SAMPLE)
             || (before < super::mobile::FANOUT_THRESHOLD
                 && *traffic >= super::mobile::FANOUT_THRESHOLD)
             || before / sample != *traffic / sample
         {
             let download = (!upload).then_some((&mut self.recv, &mut self.receive_grant));
-            self._connection.bulk(*traffic, download);
+            let restricted = self._connection.bulk(*traffic, download);
+            if upload {
+                self.restricted_upload = restricted;
+            }
         }
     }
 }

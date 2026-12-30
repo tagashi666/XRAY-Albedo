@@ -818,10 +818,27 @@ impl RecvState {
         runtime: &dyn Runtime,
         now: Instant,
     ) -> Result<PollProgress, io::Error> {
+        // A capped endpoint with one GRO slot otherwise initializes
+        // metadata and iovecs for a full batch on every readiness event.
+        if self.recv_batch == 1 {
+            self.poll_batch::<1>(cx, endpoint, socket, runtime, now)
+        } else {
+            self.poll_batch::<BATCH_SIZE>(cx, endpoint, socket, runtime, now)
+        }
+    }
+
+    fn poll_batch<const N: usize>(
+        &mut self,
+        cx: &mut Context,
+        endpoint: &mut proto::Endpoint,
+        socket: &dyn AsyncUdpSocket,
+        runtime: &dyn Runtime,
+        now: Instant,
+    ) -> Result<PollProgress, io::Error> {
         let mut received_connection_packet = false;
         let batch = self.recv_batch;
-        let mut metas = [RecvMeta::default(); BATCH_SIZE];
-        let mut iovs: [IoSliceMut; BATCH_SIZE] = {
+        let mut metas = [RecvMeta::default(); N];
+        let mut iovs: [IoSliceMut; N] = {
             let mut bufs = self
                 .recv_buf
                 .chunks_mut(self.recv_buf.len() / batch)
