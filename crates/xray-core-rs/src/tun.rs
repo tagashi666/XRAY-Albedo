@@ -88,7 +88,7 @@ const TCP_BUFFER_SIZE: usize = 32 * 1024;
 /// Receive buffer a TUN TCP socket starts with, until its bridge takes the
 /// client's data: room for a TLS ClientHello or an HTTP request. The send
 /// buffer starts empty, until the remote's first data.
-const TCP_INITIAL_RX_BUFFER_SIZE: usize = 8 * 1024;
+const TCP_INITIAL_RX_BUFFER_SIZE: usize = 4 * 1024;
 /// IPv4 and TCP headers without options: the largest MSS a link MTU admits.
 const TCP_IPV4_HEADERS_LEN: usize = 40;
 const STACK_EVENT_CHANNEL_DEPTH: usize = 64;
@@ -1322,7 +1322,7 @@ pub(crate) async fn serve_tun_endpoint(
     // Visit fewer idle sockets per active download, but rotate the first
     // sender if a bounded device runs out of packet credit mid-scan.
     iface.set_round_robin_egress(true);
-    iface.set_tcp_egress_burst(4);
+    iface.set_tcp_egress_burst(8);
     let mut sockets = SocketSet::new(Vec::new());
     let mut tcp_listeners = HashMap::new();
     let mut tcp_flows = HashMap::new();
@@ -1407,6 +1407,7 @@ pub(crate) async fn serve_tun_endpoint(
         &tcp_listeners,
     );
 
+    let mut inbound = VecDeque::with_capacity(32);
     'runtime: loop {
         let now = TokioInstant::now();
         let housekeeping_wait = housekeeping
@@ -1539,13 +1540,16 @@ pub(crate) async fn serve_tun_endpoint(
             MAX_UDP_TASK_COMPLETIONS_PER_TICK,
         ) > 0;
 
-        for _ in 0..MAX_TUN_INBOUND_DRAIN_PER_TICK {
-            let packet = match udp_admission
-                .as_mut()
-                .and_then(admission::UdpAdmission::pop_ready)
-            {
+        for remaining in (1..=MAX_TUN_INBOUND_DRAIN_PER_TICK).rev() {
+            let packet = match inbound.pop_front().or_else(|| {
+                udp_admission
+                    .as_mut()
+                    .and_then(admission::UdpAdmission::pop_ready)
+            }) {
                 Some(packet) => Ok(Some(packet)),
-                None => tun.try_poll_inbound().await,
+                None => tun
+                    .try_drain_inbound(&mut inbound, remaining.min(32))
+                    .map(|()| inbound.pop_front()),
             };
             match packet {
                 Ok(Some(packet)) => {
@@ -1763,16 +1767,15 @@ enum TunOutboundFlush {
 }
 
 async fn flush_tun_outbound(tun: &TunEndpoint, device: &mut PacketDevice) -> TunOutboundFlush {
-    while let Some(packet) = device.front_outbound().cloned() {
-        match tun.push_accounted_outbound(packet).await {
-            Ok(()) => {
-                device.pop_outbound();
+    while let Some(packet) = device.pop_outbound() {
+        match tun.try_transfer_outbound(packet) {
+            Ok(None) | Err(TunError::PacketTooLarge { .. }) => {}
+            Ok(Some(packet)) => {
+                device.outbound.push_front(packet);
+                return TunOutboundFlush::Backpressured;
             }
-            Err(TunError::QueueFull) => return TunOutboundFlush::Backpressured,
+            Err(TunError::QueueFull) => unreachable!("a full queue returns its packet"),
             Err(TunError::QueueClosed) => return TunOutboundFlush::QueueClosed,
-            Err(TunError::PacketTooLarge { .. }) => {
-                device.pop_outbound();
-            }
         }
     }
     TunOutboundFlush::Complete
@@ -3599,6 +3602,16 @@ fn drain_tcp_remote_data_to_sockets(
             break;
         }
 
+        // Without input, transmitting cannot free any ring until an ACK
+        // comes back. Defer that egress to the caller's normal pass after
+        // draining uploads, instead of scanning every socket twice.
+        if device.inbound.is_empty() {
+            if written != 0 && pending {
+                // Revisit grants freed by a sibling later in the map.
+                write_remote_data_to_sockets(sockets, flows, flow_budget_state);
+            }
+            break;
+        }
         device.stack_polls += 1;
         iface.poll(Instant::now(), device, sockets);
         // Revisit blocked delivery grants after another flow freed its
@@ -7341,6 +7354,28 @@ async fn reject_oversize_udp_datagram(
     }
 }
 
+// A burst of one-shot UDP exchanges can otherwise retain 512 complete
+// proxy streams for a minute, long after the answers reached the TUN.
+// Shorten idle only after the first response at high occupancy. A second
+// packet in either direction restores the ordinary timeout. Native UDP,
+// unanswered requests, DNS tasks and established calls are unaffected.
+fn short_udp_idle(budget: &Budget, active: usize) -> Option<Duration> {
+    if !budget.is_mobile() || active < 16 {
+        return None;
+    }
+    let usage = budget.snapshot();
+    // Paired GETs still have a limit. A completed one-shot exchange on
+    // a busy HTTP/3 core must not keep an upload and a GET slot for a
+    // minute. Leave a grace period for additional responses.
+    if usage.by_category[Category::H3 as usize] >= budget.limit(Category::H3) / 4 {
+        return Some(Duration::from_secs(1));
+    }
+    if active >= 32 && usage.pressure {
+        return Some(Duration::from_secs(1));
+    }
+    (active >= if budget.is_low_memory() { 48 } else { 96 }).then_some(Duration::from_millis(1500))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn bridge_udp_vless_flow_loop<R, W, T>(
     key: UdpFlowKey,
@@ -7426,6 +7461,8 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
     // The read below loses to every other branch it is still waiting in;
     // the bytes it took wait here for the next one.
     let mut responses = UdpResponseReader::default();
+    let mut single_request = true;
+    let mut first_reply = true;
     let mut idle_at = TokioInstant::now() + UDP_IDLE_TIMEOUT;
     let mut rearm_idle = true;
     loop {
@@ -7450,6 +7487,7 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
                 let Some(item) = item else {
                     break;
                 };
+                single_request = false;
                 let (payload, joined) = match item {
                     Ingress::Own(payload) => (payload, None),
                     // Only XUDP names a datagram's address; a joined
@@ -7552,6 +7590,19 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
                 {
                     break;
                 }
+                if single_request && first_reply {
+                    let limit = context.runtime_policy.flows.udp.max_active_flows;
+                    let active = udp_task_pool_size(limit)
+                        .saturating_sub(context.udp_task_permits.available_permits())
+                        .saturating_sub(dns_udp_task_limit(limit)
+                            .saturating_sub(context.dns_udp_task_permits.available_permits()));
+                    let budget = context.outbound_router.factory().mobile_budget();
+                    if let Some(grace) = short_udp_idle(budget, active) {
+                        idle_at = TokioInstant::now() + grace;
+                        rearm_idle = false;
+                    }
+                }
+                first_reply = false;
             }
         }
     }
@@ -8450,6 +8501,7 @@ impl PacketDevice {
         slot.map(Some)
     }
 
+    #[cfg(test)]
     fn front_outbound(&self) -> Option<&Bytes> {
         self.outbound.front()
     }
@@ -10984,6 +11036,28 @@ mod tests {
     }
 
     #[test]
+    fn answered_udp_bursts_only_shorten_mobile_idle_under_load() {
+        assert_eq!(short_udp_idle(&Budget::standard(), 512), None);
+        for (budget, limit) in [(Budget::mobile(), 96), (Budget::low_memory(), 48)] {
+            assert_eq!(short_udp_idle(&budget, limit - 1), None);
+            assert_eq!(
+                short_udp_idle(&budget, limit),
+                Some(Duration::from_millis(1500))
+            );
+            budget.set_pressure(true);
+            assert_eq!(short_udp_idle(&budget, 1), None);
+            assert_eq!(short_udp_idle(&budget, 32), Some(Duration::from_secs(1)));
+            budget.set_pressure(false);
+            assert_eq!(short_udp_idle(&budget, 1), None);
+            let _busy = budget
+                .try_reserve(Category::H3, budget.limit(Category::H3) / 4)
+                .unwrap();
+            assert_eq!(short_udp_idle(&budget, 15), None);
+            assert_eq!(short_udp_idle(&budget, 16), Some(Duration::from_secs(1)));
+        }
+    }
+
+    #[test]
     fn mobile_flow_budget_keeps_udp_capacity_high_but_bounded() {
         assert_eq!(MOBILE_FLOW_BUDGET_POLICY.udp.max_active_flows, 512);
         assert_eq!(DESKTOP_FLOW_BUDGET_POLICY.udp.max_active_flows, 1024);
@@ -12328,7 +12402,9 @@ mod tests {
             &mut flow_budget_state,
         );
 
-        assert_eq!(device.stack_polls, 2);
+        assert_eq!(device.stack_polls, 1);
+        // Match drive_tun_tcp_stack's final egress after draining uploads.
+        while iface.poll_egress(Instant::now(), &mut device, &mut sockets) != PollResult::None {}
         assert_eq!(sockets.get::<tcp::Socket>(handle).send_queue(), 1024);
         assert!(device.blocked);
         assert!(!device.has_pending_outbound());

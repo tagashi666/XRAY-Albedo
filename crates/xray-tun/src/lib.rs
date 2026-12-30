@@ -653,6 +653,43 @@ impl TunEndpoint {
         self.try_poll_packet(Direction::Inbound).await
     }
 
+    /// Append a bounded burst without waiting. Release the queue bytes and
+    /// wake a blocked fd pump once per burst, before processing any packet.
+    /// A closed channel still yields all packets preceding disconnection.
+    pub fn try_drain_inbound(
+        &self,
+        out: &mut VecDeque<Bytes>,
+        limit: usize,
+    ) -> Result<(), TunError> {
+        let Ok(mut rx) = self.inbound_rx.try_lock() else {
+            return Ok(());
+        };
+        if self.closed.load(Ordering::Acquire) {
+            rx.close();
+        }
+        let initial = out.len();
+        let mut bytes = 0;
+        for i in 0..limit {
+            match rx.try_recv() {
+                Ok(packet) => {
+                    bytes += packet.len();
+                    out.push_back(packet);
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) if i == 0 => {
+                    return Err(TunError::QueueClosed)
+                }
+                Err(_) => break,
+            }
+        }
+        if out.len() != initial {
+            self.inbound_queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            if self.inbound_waiters.load(Ordering::Relaxed) != 0 {
+                self.inbound_space.notify_waiters();
+            }
+        }
+        Ok(())
+    }
+
     pub async fn push_outbound(&self, packet: Bytes) -> Result<(), TunError> {
         self.push_packet(packet, Direction::Outbound).await
     }
@@ -660,9 +697,18 @@ impl TunEndpoint {
     /// The stack already charged the outgoing packet at construction time.
     /// A failed enqueue leaves its caller's clone and charge in the stack.
     pub async fn push_accounted_outbound(&self, packet: Bytes) -> Result<(), TunError> {
+        match self.try_transfer_outbound(packet)? {
+            Some(_) => Err(TunError::QueueFull),
+            None => Ok(()),
+        }
+    }
+
+    /// Transfer an already charged stack packet without cloning its owner.
+    /// On backpressure the caller gets the same packet back for retry.
+    pub fn try_transfer_outbound(&self, packet: Bytes) -> Result<Option<Bytes>, TunError> {
         match self.try_enqueue(packet, Direction::Outbound, true) {
-            Ok(()) => self.accepted(Direction::Outbound).await,
-            Err(Refused::Full(_)) => Err(TunError::QueueFull),
+            Ok(()) => Ok(None),
+            Err(Refused::Full(packet)) => Ok(Some(packet)),
             Err(Refused::Other(error)) => Err(error),
         }
     }
@@ -1458,7 +1504,9 @@ impl TunEndpoint {
             ),
         };
         let queued = depth.saturating_sub(capacity);
-        max_packets.fetch_max(queued as u64, Ordering::Relaxed);
+        if queued as u64 > max_packets.load(Ordering::Relaxed) {
+            max_packets.fetch_max(queued as u64, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1486,6 +1534,57 @@ pub fn version() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn burst_wakes_a_blocked_producer_even_for_an_empty_packet() {
+        let tun = TunEndpoint::new(TunConfig {
+            mtu: 1500,
+            queue_depth: 1,
+        });
+        tun.push_inbound(Bytes::new()).await.unwrap();
+        let send = tun.push_inbound_waiting(Bytes::from_static(b"next"));
+        tokio::pin!(send);
+        tokio::select! {
+            biased;
+            result = &mut send => panic!("full queue returned {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        let mut burst = VecDeque::new();
+        tun.try_drain_inbound(&mut burst, 1).unwrap();
+        assert_eq!(burst.pop_front(), Some(Bytes::new()));
+        tokio::time::timeout(std::time::Duration::from_secs(1), send)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tun.poll_inbound().await.unwrap(), &b"next"[..]);
+    }
+
+    #[tokio::test]
+    async fn burst_preserves_fifo_byte_credit_and_close_order() {
+        let tun = TunEndpoint::new(TunConfig {
+            mtu: 1500,
+            queue_depth: 4,
+        });
+        for i in 1..=4 {
+            tun.push_inbound(Bytes::from(vec![i as u8; i]))
+                .await
+                .unwrap();
+        }
+        let mut burst = VecDeque::new();
+        tun.try_drain_inbound(&mut burst, 2).unwrap();
+        assert_eq!(tun.stats().await.inbound_queued_bytes, 7);
+        tun.close();
+        tun.try_drain_inbound(&mut burst, 32).unwrap();
+        assert_eq!(tun.stats().await.inbound_queued_bytes, 0);
+        assert_eq!(
+            tun.try_drain_inbound(&mut burst, 1),
+            Err(TunError::QueueClosed)
+        );
+        assert_eq!(burst.len(), 4);
+        for (i, packet) in burst.into_iter().enumerate() {
+            assert_eq!(packet, vec![i as u8 + 1; i + 1]);
+        }
+    }
 
     #[tokio::test]
     async fn consumers_see_accepted_counts_before_the_producer_resumes() {

@@ -48,6 +48,27 @@ async fn a_dropped_read_keeps_the_bytes_it_took() {
 }
 
 #[tokio::test]
+async fn silent_readers_keep_only_small_datagrams_and_release_large_replies() {
+    let (mut ours, mut theirs) = tokio::io::duplex(1 << 17);
+    let mut responses = UdpResponseReader::default();
+    for size in [0, 24, 512, 65535, 40] {
+        let payload = vec![0x5c; size];
+        theirs
+            .write_all(&encode_udp_packet(&payload).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(responses.read_udp_packet(&mut ours).await.unwrap(), payload);
+        let pending = tokio::time::timeout(
+            Duration::from_millis(5),
+            responses.read_udp_packet(&mut ours),
+        )
+        .await;
+        assert!(pending.is_err());
+        assert!(responses.buffer.capacity() <= 2048);
+    }
+}
+
+#[tokio::test]
 async fn frames_in_one_read_come_out_one_at_a_time() {
     let wire = [
         encode_xudp_new_packet(&target(), b"first", [1; 8]).unwrap(),

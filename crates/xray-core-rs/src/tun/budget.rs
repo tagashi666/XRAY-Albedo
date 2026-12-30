@@ -200,11 +200,13 @@ impl SocketCredits {
         let Some(credit) = self.0.get_mut(&handle) else {
             return false;
         };
-        let size = if pending + socket.send_queue() > credit.tx_floor {
-            TCP_BUFFER_SIZE
-        } else {
-            credit.tx_floor
-        };
+        // Don't promote an entire wave of short responses to 32 KiB.
+        // A second queued chunk promotes an active download immediately.
+        let queued = pending.saturating_add(socket.send_queue());
+        let size = queued
+            .clamp(credit.tx_floor, TCP_BUFFER_SIZE)
+            .next_power_of_two()
+            .min(TCP_BUFFER_SIZE);
         if socket.send_capacity() < size && credit.cover(socket.recv_capacity(), size) {
             socket.grow_send_buffer(vec![0; size]);
         } else if socket.send_capacity() == 0 {

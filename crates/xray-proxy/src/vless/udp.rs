@@ -60,7 +60,7 @@ impl UdpResponseReader {
     {
         loop {
             if let Some((payload, used)) = decode_udp_packet(&self.buffer) {
-                self.buffer.advance(used);
+                self.consume(used);
                 return Ok(payload);
             }
             self.fill(reader).await?;
@@ -74,7 +74,7 @@ impl UdpResponseReader {
     {
         loop {
             while let Some((packet, used)) = decode_xudp_frame(&self.buffer)? {
-                self.buffer.advance(used);
+                self.consume(used);
                 if let Some(packet) = packet {
                     return Ok(packet);
                 }
@@ -83,17 +83,39 @@ impl UdpResponseReader {
         }
     }
 
-    /// One read into the buffer. `read_buf` reads nothing unless it
-    /// completes, so dropping this loses no byte.
+    fn consume(&mut self, used: usize) {
+        if self.buffer.len() == used {
+            // Reuse a normal datagram, but don't pin a jumbo frame or
+            // a whole batch for the rest of the session's idle timeout.
+            if self.buffer.capacity() > 2048 {
+                self.buffer = BytesMut::new();
+            } else {
+                self.buffer.clear();
+            }
+        } else {
+            self.buffer.advance(used);
+        }
+    }
+
+    /// Keep scratch space on the polling stack. Reserving 16 KiB before
+    /// every pending read pinned at least 8 MiB for 512 quiet UDP flows,
+    /// even when the only reply was a few bytes. Commit the entire read
+    /// before returning so cancellation cannot discard a partial frame.
     async fn fill<R>(&mut self, reader: &mut R) -> io::Result<()>
     where
         R: AsyncRead + Unpin,
     {
-        self.buffer.reserve(RESPONSE_READ_CHUNK);
-        if reader.read_buf(&mut self.buffer).await? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        Ok(())
+        std::future::poll_fn(|cx| {
+            let mut scratch = [std::mem::MaybeUninit::uninit(); RESPONSE_READ_CHUNK];
+            let mut buf = tokio::io::ReadBuf::uninit(&mut scratch);
+            std::task::ready!(std::pin::Pin::new(&mut *reader).poll_read(cx, &mut buf))?;
+            if buf.filled().is_empty() {
+                return std::task::Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            self.buffer.extend_from_slice(buf.filled());
+            std::task::Poll::Ready(Ok(()))
+        })
+        .await
     }
 }
 
