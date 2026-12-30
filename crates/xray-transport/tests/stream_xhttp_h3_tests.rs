@@ -2305,6 +2305,47 @@ async fn mobile_h3_packet_upload_and_stalled_download_are_independent() {
 }
 
 #[tokio::test]
+async fn mobile_packet_drains_early_response_before_peer_reads_the_post() {
+    use xray_transport::mobile_budget::Budget;
+    let budget = Budget::mobile();
+    let (tls, addr, server) = server_with_options(Some(4096)).await;
+    let dial = h3_network_dial(tls, addr, Arc::new(AtomicUsize::new(0)));
+    let transport = budget.sync_scope(|| {
+        xhttp_h3_transport(XhttpModeSelection::PacketUp, unlimited_xmux(), 512 << 10)
+    });
+    timeout(DEADLINE, async {
+        let mut flow = transport.open_stream_with_h3_dial(dial).await.unwrap();
+        let (_, mut download) = server.accept().await;
+        drain_request(&mut download).await.unwrap();
+        download
+            .send_response(response(StatusCode::OK))
+            .await
+            .unwrap();
+        let bytes = vec![0x6a; 256 << 10];
+        flow.write_all(&bytes).await.unwrap();
+        let (post, mut upload) = server.accept().await;
+        assert_eq!(post.method(), Method::POST);
+        upload
+            .send_response(response(StatusCode::OK))
+            .await
+            .unwrap();
+        // Both directions exceed their peer's initial receive credit.
+        // Waiting for request FIN before consuming this would deadlock.
+        upload
+            .send_data(Bytes::from(vec![0x47; 256 << 10]))
+            .await
+            .unwrap();
+        assert_eq!(drain_request(&mut upload).await.unwrap(), bytes);
+        upload.finish().await.unwrap();
+        flow.shutdown().await.unwrap();
+        download.finish().await.unwrap();
+        assert_eq!(flow.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+    })
+    .await
+    .expect("response blocked an unfinished POST");
+}
+
+#[tokio::test]
 async fn mobile_packet_posts_probe_peer_capacity_before_sending_headers() {
     use xray_transport::mobile_budget::Budget;
     // Keep every status outstanding. Four POSTs need four, two, two or

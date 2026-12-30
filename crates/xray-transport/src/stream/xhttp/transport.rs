@@ -34,7 +34,7 @@ use tokio::time::Instant;
 use xray_routing::Target;
 
 use super::super::http_headers::HeaderMap as XhttpHeaderMap;
-use super::config::{XhttpConfig, XhttpEndpoint, XhttpMode, XhttpRange};
+use super::config::{XhttpConfig, XhttpEndpoint, XhttpMode, XhttpRange, XhttpUplinkDataPlacement};
 use super::h1::{start_chunked_request, start_fixed_request, H1Error, H1Request, H1ResponseBody};
 use super::h2::{connect_h2_with_options, H2Client, H2Error, H2ReceiveWindow, H2ResponseBody};
 use super::h2_params::{decode_h2_params, H2ClientParams};
@@ -89,6 +89,17 @@ struct PreparedRequest {
     /// relevant: an explicit non-empty caller header must never trigger
     /// transparent response decoding.
     auto_gzip: bool,
+}
+
+impl PreparedRequest {
+    fn take_packet(&mut self) -> Result<Bytes, XhttpTransportError> {
+        // For header and cookie placement the POST is bodyless but the
+        // encoded data still lives in HEADERS until submission succeeds.
+        if matches!(self.request.body, XhttpRequestBody::None) {
+            return Ok(Bytes::new());
+        }
+        take_fixed_packet_body(&mut self.request, self.reservation.take())
+    }
 }
 
 struct PacketWorkerContext {
@@ -860,7 +871,13 @@ impl XhttpTransport {
             .clamp(PACKET_RESPONSE_CAP_FALLBACK, MAX_PACKET_RESPONSE_TASKS);
         let budget = &self.xmux.h2_settings.budget;
         let mobile = budget.is_mobile() && self.http_version != XhttpHttpVersion::Http1;
-        let (uplink, worker_input) = if mobile && self.http_version == XhttpHttpVersion::Http3 {
+        let (uplink, worker_input) = if mobile
+            && matches!(
+                self.config.uplink_data.placement,
+                XhttpUplinkDataPlacement::Header | XhttpUplinkDataPlacement::Cookie
+            ) {
+            super::uplink_pipe::encoded_packet_pipe(max_packet, budget.clone())
+        } else if mobile && self.http_version == XhttpHttpVersion::Http3 {
             h3_packet_pipe(max_packet, budget.clone())
         } else if mobile {
             packet_pipe_with_budget(max_packet, Some(budget.clone()))
@@ -1214,7 +1231,7 @@ impl XhttpTransport {
         mut prepared: PreparedRequest,
         uploaded: oneshot::Sender<Result<(), StoredFailure>>,
     ) -> Result<(), XhttpTransportError> {
-        let body = take_fixed_packet_body(&mut prepared.request, prepared.reservation.take())?;
+        let body = prepared.take_packet()?;
         let auto_gzip = prepared.auto_gzip;
         let exchange = async {
             let mut force_fresh = false;
@@ -1347,7 +1364,7 @@ impl XhttpTransport {
         mut prepared: PreparedRequest,
         uploaded: oneshot::Sender<Result<(), StoredFailure>>,
     ) -> Result<(), XhttpTransportError> {
-        let body = take_fixed_packet_body(&mut prepared.request, prepared.reservation.take())?;
+        let body = prepared.take_packet()?;
         let auto_gzip = prepared.auto_gzip;
         let request = match h3_request(&prepared.request, &self.endpoint, Some(body.len())) {
             Ok(request) => request,
@@ -1356,6 +1373,7 @@ impl XhttpTransport {
                 return Err(error);
             }
         };
+        let header_guard = prepared.reservation.take();
         drop(prepared);
         let (mut upload, pending, _activity) =
             match client.h3_pool.open_packet(dial, request, body).await {
@@ -1366,50 +1384,27 @@ impl XhttpTransport {
                 }
             };
 
+        drop(header_guard);
+        // A server can start responding before the last request byte
+        // arrives. Drain it now so a full response channel cannot stall
+        // the upload. A completed upload still releases the next POST
+        // without waiting for its predecessor's response to finish.
         let mut uploaded = Some(uploaded);
-        let mut upload_future =
-            Box::pin(async move { upload.shutdown().await.map_err(XhttpTransportError::Io) });
-        let mut response_future = Box::pin(pending.open());
-        let mut response = None;
-
-        loop {
-            tokio::select! {
-                upload_result = &mut upload_future => {
-                    match upload_result {
-                        Ok(()) => {
-                            if let Some(sender) = uploaded.take() {
-                                let _ = sender.send(Ok(()));
-                            }
-                            break;
-                        }
-                        Err(error) => {
-                            if let Some(sender) = uploaded.take() {
-                                let _ = sender.send(Err(StoredFailure::from_error(&error)));
-                            }
-                            return Err(error);
-                        }
-                    }
-                }
-                response_result = &mut response_future, if response.is_none() => {
-                    match response_result {
-                        Ok(body) => response = Some(body),
-                        Err(error) => {
-                            let error = XhttpTransportError::Http3(error);
-                            if let Some(sender) = uploaded.take() {
-                                let _ = sender.send(Err(StoredFailure::from_error(&error)));
-                            }
-                            return Err(error);
-                        }
-                    }
-                }
+        let send = async {
+            upload.shutdown().await.map_err(XhttpTransportError::Io)?;
+            if let Some(sender) = uploaded.take() {
+                let _ = sender.send(Ok(()));
             }
-        }
-
-        let response = match response {
-            Some(response) => response,
-            None => response_future.await?,
+            Ok::<_, XhttpTransportError>(())
         };
-        drain_h3_response(response, auto_gzip).await
+        let receive = async { drain_h3_response(pending.open().await?, auto_gzip).await };
+        if let Err(error) = tokio::try_join!(send, receive) {
+            if let Some(sender) = uploaded {
+                let _ = sender.send(Err(StoredFailure::from_error(&error)));
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn compose_stream(
@@ -3305,50 +3300,68 @@ impl H3Pool {
         XhttpTransportError,
     > {
         if self.budget.is_mobile() {
-            let candidate = {
-                let state = self.state.lock().await;
-                let now = (self.clock)();
-                let timeout = self.mobile_timeout();
-                let max_active = if self.budget.is_low_memory() { 2 } else { 4 };
-                state
-                    .connections
-                    .iter()
-                    .filter(|entry| {
-                        entry.lifecycle.pool_idle.as_ref().is_some_and(|idle| {
-                            matches!(
-                                idle.pool,
-                                IdlePool::H3 {
-                                    leg: H3Leg::Upload,
-                                    ..
-                                }
-                            )
-                        }) && entry.client.is_live()
-                    })
-                    .filter_map(|entry| {
-                        let active = entry.lifecycle.active();
-                        if active >= max_active
-                            || (active == 0
-                                && (!entry.client.reusable_after_idle()
-                                    || entry.lifecycle.idle_for(now) >= timeout))
-                        {
-                            return None;
-                        }
-                        Some((entry, active))
-                    })
-                    .max_by_key(|(entry, active)| {
-                        h3_post_rank(entry.client.packet_send_window(), *active, body.len())
-                    })
-                    .map(|(entry, active)| {
-                        (
-                            H3Checkout {
-                                client: entry.client.clone(),
-                                activity: entry.lifecycle.checkout(),
-                            },
-                            active,
-                        )
-                    })
+            let mut tried = Vec::<std::sync::Weak<ConnectionLifecycle>>::new();
+            let mut attempts = None;
+            let size = if body.is_empty() {
+                request.headers().values().map(|value| value.len()).sum()
+            } else {
+                body.len()
             };
-            if let Some((checkout, active)) = candidate {
+            loop {
+                let candidate = {
+                    let state = self.state.lock().await;
+                    // Bound retries by the original pool size even if concurrent
+                    // handshakes keep adding members. A failed capacity probe
+                    // releases its activity lease before the next selection.
+                    if tried.len() >= *attempts.get_or_insert(state.connections.len()) {
+                        break;
+                    }
+                    let now = (self.clock)();
+                    let timeout = self.mobile_timeout();
+                    let max_active = if self.budget.is_low_memory() { 2 } else { 4 };
+                    state
+                        .connections
+                        .iter()
+                        .filter(|entry| {
+                            !tried.iter().any(|old| {
+                                std::ptr::eq(old.as_ptr(), Arc::as_ptr(&entry.lifecycle))
+                            }) && entry.lifecycle.pool_idle.as_ref().is_some_and(|idle| {
+                                matches!(
+                                    idle.pool,
+                                    IdlePool::H3 {
+                                        leg: H3Leg::Upload,
+                                        ..
+                                    }
+                                )
+                            }) && entry.client.is_live()
+                        })
+                        .filter_map(|entry| {
+                            let active = entry.lifecycle.active();
+                            if active >= max_active
+                                || (active == 0
+                                    && (!entry.client.reusable_after_idle()
+                                        || entry.lifecycle.idle_for(now) >= timeout))
+                            {
+                                return None;
+                            }
+                            Some((entry, active))
+                        })
+                        .max_by_key(|(entry, active)| {
+                            h3_post_rank(entry.client.packet_send_window(), *active, size)
+                        })
+                        .map(|(entry, active)| {
+                            (
+                                H3Checkout {
+                                    client: entry.client.clone(),
+                                    activity: entry.lifecycle.checkout(),
+                                },
+                                active,
+                            )
+                        })
+                };
+                let Some((checkout, active)) = candidate else {
+                    break;
+                };
                 if active == 0 {
                     let (upload, response) = checkout
                         .client
@@ -3363,6 +3376,7 @@ impl H3Pool {
                 {
                     return Ok((upload, response, checkout.activity));
                 }
+                tried.push(Arc::downgrade(&checkout.activity.lifecycle));
             }
         }
         let checkout = self.client(dial, H3Leg::Upload).await?;
@@ -3767,6 +3781,31 @@ mod packet_buffer_tests {
             .await
             .unwrap();
         assert!(closed.is_none());
+    }
+
+    #[tokio::test]
+    async fn encoded_post_keeps_quota_until_its_headers_are_submitted() {
+        for budget in [Budget::mobile(), Budget::low_memory()] {
+            let (mut writer, mut reader) =
+                super::super::uplink_pipe::encoded_packet_pipe(64 << 10, budget.clone());
+            writer.write_all(&[1; 8192]).await.unwrap();
+            let (body, reservation) = reader.take_reserved().await.unwrap();
+            assert_eq!(body.len(), 8192);
+            let mut prepared = PreparedRequest {
+                request: XhttpRequest {
+                    method: "POST".to_owned(),
+                    target: "/upload".to_owned(),
+                    headers: XhttpHeaderMap::new(),
+                    body: XhttpRequestBody::None,
+                },
+                reservation,
+                auto_gzip: false,
+            };
+            assert!(prepared.take_packet().unwrap().is_empty());
+            assert_eq!(budget.snapshot().used, 4 * body.len());
+            drop((body, prepared));
+            assert_eq!(budget.snapshot().used, 0);
+        }
     }
 
     #[tokio::test]

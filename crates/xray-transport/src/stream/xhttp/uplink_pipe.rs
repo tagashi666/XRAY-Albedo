@@ -55,6 +55,7 @@ struct PostBudget {
     budget: Budget,
     pool: Arc<PostPool>,
     first: usize,
+    encoded: bool,
 }
 
 /// Count a body only while it actually holds memory, including the time a
@@ -62,7 +63,18 @@ struct PostBudget {
 #[derive(Debug)]
 pub(super) struct PostReservation {
     charge: Reservation,
+    encoded: bool,
     pool: Arc<PostPool>,
+}
+
+impl PostReservation {
+    fn payload_capacity(&self) -> usize {
+        if self.encoded {
+            self.charge.bytes() / 4
+        } else {
+            self.charge.bytes()
+        }
+    }
 }
 
 impl Drop for PostReservation {
@@ -72,6 +84,16 @@ impl Drop for PostReservation {
 }
 
 impl PostBudget {
+    // Reserve room for raw input, its unpadded base64 text and the
+    // generated header values before any encoded POST is composed.
+    fn cost(&self, bytes: usize) -> usize {
+        if self.encoded {
+            bytes.saturating_mul(4)
+        } else {
+            bytes
+        }
+    }
+
     // Called with the per-Core pool locked through the actual charge so
     // concurrent growers cannot all spend the same headroom. The budget
     // still enforces the category and whole-Core limits on every charge.
@@ -96,17 +118,28 @@ impl PostBudget {
         desired.min(fair.min(room).max(self.first)).max(current)
     }
 
+    fn spare(&self, desired: usize) -> usize {
+        if self.first == H3_SMALL_BODY && desired > self.cost(self.first) {
+            POST_SLOTS * self.first
+        } else {
+            0
+        }
+    }
+
     fn start(&self, desired: usize, minimum: usize) -> Option<PostReservation> {
         let mut live = lock(&self.pool.live);
-        let target = self.target(*live + 1, 0, desired);
-        let held = match self.budget.try_reserve(Category::XhttpUpload, target) {
-            Some(held) => held,
-            None if target > minimum => self.budget.try_reserve(Category::XhttpUpload, minimum)?,
-            None => return None,
-        };
+        let target = self.target(*live + 1, 0, desired).max(minimum);
+        let spare = self.spare(desired);
+        let mut held = self.budget.try_reserve(Category::XhttpUpload, 0)?;
+        if !held.try_grow_preserving(target, spare)
+            && (target == minimum || !held.try_grow_preserving(minimum, spare))
+        {
+            return None;
+        }
         *live += 1;
         Some(PostReservation {
             charge: held,
+            encoded: self.encoded,
             pool: Arc::clone(&self.pool),
         })
     }
@@ -116,7 +149,7 @@ impl PostBudget {
         let current = held.bytes();
         let target = self.target(*live, current, desired);
         if target > current {
-            let _ = held.try_grow(target - current);
+            let _ = held.try_grow_preserving(target - current, self.spare(desired));
         }
     }
 }
@@ -132,23 +165,32 @@ pub(super) fn packet_pipe_with_budget(
     capacity: usize,
     budget: Option<Budget>,
 ) -> (PacketPipeWriter, PacketPipeReader) {
-    packet_pipe_with_opening(capacity, budget, FIRST_BODY_BYTES)
+    packet_pipe_with_opening(capacity, budget, FIRST_BODY_BYTES, false)
 }
 
 pub(super) fn h3_packet_pipe(
     capacity: usize,
     budget: Budget,
 ) -> (PacketPipeWriter, PacketPipeReader) {
-    packet_pipe_with_opening(capacity, Some(budget), H3_SMALL_BODY)
+    packet_pipe_with_opening(capacity, Some(budget), H3_SMALL_BODY, false)
+}
+
+pub(super) fn encoded_packet_pipe(
+    capacity: usize,
+    budget: Budget,
+) -> (PacketPipeWriter, PacketPipeReader) {
+    packet_pipe_with_opening(capacity, Some(budget), H3_SMALL_BODY, true)
 }
 
 fn packet_pipe_with_opening(
     capacity: usize,
     budget: Option<Budget>,
     first: usize,
+    encoded: bool,
 ) -> (PacketPipeWriter, PacketPipeReader) {
     let budget = budget.map(|budget| PostBudget {
         first,
+        encoded,
         pool: budget.shared(|| Arc::new(PostPool::default())),
         budget,
     });
@@ -195,9 +237,9 @@ impl State {
     /// Makes room for `additional` more bytes, which fit the capacity.
     fn reserve(&mut self, additional: usize) -> io::Result<()> {
         if let Some(reservation) = &self.reservation {
-            if self.body.capacity() < reservation.charge.bytes() {
+            if self.body.capacity() < reservation.payload_capacity() {
                 self.body
-                    .try_reserve_exact(reservation.charge.bytes() - self.body.len())
+                    .try_reserve_exact(reservation.payload_capacity() - self.body.len())
                     .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
             }
             return Ok(());
@@ -238,7 +280,7 @@ fn remember(slot: &mut Option<Waker>, waker: &Waker) {
 /// The flow's side: accepts bytes while fewer than the capacity are waiting.
 pub(super) struct PacketPipeWriter {
     budget: Option<PostBudget>,
-    waiting: Option<WaitForBody>,
+    waiting: Option<(usize, WaitForBody)>,
     shared: Arc<Mutex<State>>,
 }
 
@@ -294,12 +336,13 @@ impl AsyncWrite for PacketPipeWriter {
                 .max(first)
                 .max(state.body.capacity().saturating_mul(2))
                 .min(capacity);
+            let target = posts.cost(target);
             if let Some(held) = state.reservation.as_mut() {
-                if used + accepted > held.charge.bytes() {
+                if used + accepted > held.payload_capacity() {
                     posts.grow(&mut held.charge, target);
                     // The worker can send this partial POST. Waiting for more
                     // quota while holding it could starve all other writers.
-                    accepted = accepted.min(held.charge.bytes() - used);
+                    accepted = accepted.min(held.payload_capacity() - used);
                     if accepted == 0 {
                         remember(&mut state.writer, cx.waker());
                         return Poll::Pending;
@@ -309,9 +352,15 @@ impl AsyncWrite for PacketPipeWriter {
                 // A cancelled poll must not get a grant while the writer
                 // is dormant. Wait for the minimum useful POST so a smaller
                 // follow-up write never waits for the previous input's size.
-                let minimum = posts.first.min(capacity);
+                let minimum = posts.cost(posts.first.min(capacity));
+                let threshold = minimum + posts.spare(target);
+                // A cancelled bulk write can be followed by a short request
+                // which is allowed through the control reserve immediately.
+                if this.waiting.as_ref().is_some_and(|(n, _)| *n != threshold) {
+                    this.waiting = None;
+                }
                 let held = loop {
-                    if let Some(wait) = &mut this.waiting {
+                    if let Some((_, wait)) = &mut this.waiting {
                         remember(&mut state.writer, cx.waker());
                         let fits = ready!(wait.as_mut().poll(cx));
                         this.waiting = None;
@@ -323,12 +372,17 @@ impl AsyncWrite for PacketPipeWriter {
                     if let Some(held) = posts.start(target, minimum) {
                         break held;
                     }
-                    this.waiting = Some(Box::pin(
-                        posts.budget.wait_available(Category::XhttpUpload, minimum),
+                    this.waiting = Some((
+                        threshold,
+                        Box::pin(
+                            posts
+                                .budget
+                                .wait_available(Category::XhttpUpload, threshold),
+                        ),
                     ));
                 };
                 // A new call may present a different buffer after cancellation.
-                accepted = accepted.min(held.charge.bytes());
+                accepted = accepted.min(held.payload_capacity());
                 state.reservation = Some(held);
             }
         }
@@ -473,6 +527,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn h3_cancelled_bulk_wait_does_not_block_control_credit() {
+        for budget in [Budget::mobile(), Budget::low_memory()] {
+            let limit = budget.limit(Category::XhttpUpload);
+            let held = budget
+                .try_reserve(Category::XhttpUpload, limit - 4096)
+                .unwrap();
+            let (mut writer, mut reader) = h3_packet_pipe(CEILING, budget.clone());
+            assert!(writer.write(&[9; 2048]).now_or_never().is_none());
+            assert_eq!(writer.write(b"next").now_or_never().unwrap().unwrap(), 4);
+            let packet = reader.take_reserved().await.unwrap();
+            assert_eq!(packet.0, b"next");
+            drop((held, packet));
+            assert_eq!(budget.snapshot().used, 0);
+        }
+    }
+
+    #[tokio::test]
     async fn h3_small_requests_fit_beside_full_bulk_posts_and_release_on_cancel() {
         for budget in [Budget::mobile(), Budget::low_memory()] {
             let limit = budget.limit(Category::XhttpUpload);
@@ -481,10 +552,9 @@ mod tests {
                 .unwrap();
             let (mut bulk, mut source) = h3_packet_pipe(CEILING, budget.clone());
             let payload = vec![3; 128 << 10];
-            assert_eq!(bulk.write(&payload).await.unwrap(), H3_SMALL_BODY);
             assert!(bulk.write(&payload).now_or_never().is_none());
             let mut held = Vec::new();
-            for _ in 1..32 {
+            for _ in 0..32 {
                 let (mut writer, mut reader) = h3_packet_pipe(CEILING, budget.clone());
                 writer.write_all(b"query").await.unwrap();
                 let (body, charge) = reader.take_reserved().await.unwrap();
@@ -494,7 +564,7 @@ mod tests {
             }
             assert_eq!(budget.snapshot().used, limit);
             drop((occupied, held));
-            bulk.write_all(&payload[H3_SMALL_BODY..]).await.unwrap();
+            bulk.write_all(&payload).await.unwrap();
             assert_eq!(source.take_reserved().await.unwrap().0, payload);
             assert_eq!(budget.snapshot().used, 0);
         }
