@@ -554,6 +554,59 @@ async fn response_delivers_a_small_prefix_before_the_next_data_or_fin() {
 }
 
 #[tokio::test]
+async fn mobile_direct_get_preserves_mixed_read_sizes_frame_tails_and_trailers() {
+    use xray_transport::mobile_budget::Budget;
+    let budget = Budget::mobile();
+    let (client, server) = budget.scope(pair()).await;
+    let payload: Vec<u8> = (0..196_611).map(|i| (i % 251) as u8).collect();
+    let sent = Bytes::copy_from_slice(&payload);
+    let handler = tokio::spawn(async move {
+        let (_, mut stream) = server.accept().await;
+        assert!(drain_request(&mut stream).await.unwrap().is_empty());
+        stream
+            .send_response(response(StatusCode::OK))
+            .await
+            .unwrap();
+        let mut start = 0;
+        for size in [1, 17, 211, 8191, 65_537].into_iter().cycle() {
+            let end = (start + size).min(sent.len());
+            stream.send_data(sent.slice(start..end)).await.unwrap();
+            start = end;
+            if end == sent.len() {
+                break;
+            }
+        }
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-complete", "1".parse().unwrap());
+        stream.send_trailers(trailers).await.unwrap();
+        stream.finish().await.unwrap();
+        server
+    });
+    timeout(DEADLINE, async {
+        let mut body = client
+            .send_fixed(request(Method::GET, "/mixed"), Bytes::new())
+            .await
+            .unwrap();
+        let mut buffer = vec![0; 32768];
+        let mut received = 0;
+        for size in [1, 7, 1521, 32768, 13, 4095].into_iter().cycle() {
+            let count = body.read(&mut buffer[..size]).await.unwrap();
+            if count == 0 {
+                break;
+            }
+            assert_eq!(buffer[..count], payload[received..received + count]);
+            received += count;
+        }
+        assert_eq!(received, payload.len());
+        assert_eq!(body.trailers().unwrap()["x-complete"], "1");
+    })
+    .await
+    .expect("a partial GET chunk stalled");
+    drop((handler.await.unwrap(), client));
+    assert_eq!(budget.snapshot().used, 0);
+}
+
+#[tokio::test]
 async fn get_reports_a_reset_after_the_delivered_prefix_instead_of_eof() {
     let (client, server) = pair().await;
     let (read_prefix, reset) = tokio::sync::oneshot::channel();
@@ -2539,6 +2592,46 @@ async fn mobile_h3_busy_gets_share_only_real_peer_capacity_without_stalling_a_si
             );
         }
         drop(sibling);
+        if peer_limit == 1 {
+            // Same high-fanout budget, different QUIC limits on two
+            // members of one pool. Only the second can carry a sibling.
+            let (tls_two, addr_two, server_two) =
+                server_with_transport_options(None, Some(2), None).await;
+            let total = Arc::new(AtomicUsize::new(0));
+            let dial_two = h3_network_dial(tls_two, addr_two, total.clone());
+            let mixed = budget.sync_scope(|| {
+                xhttp_h3_transport(XhttpModeSelection::PacketUp, unlimited_xmux(), 4096)
+            });
+            let first = mixed.open_stream_with_h3_dial(dial.clone()).await.unwrap();
+            let first_reply = server.accept().await;
+            let second = mixed
+                .open_stream_with_h3_dial(dial_two.clone())
+                .await
+                .unwrap();
+            let second_reply = server_two.accept().await;
+            assert_eq!(total.load(Ordering::Acquire), 1);
+            let mut third = timeout(DEADLINE, mixed.open_stream_with_h3_dial(dial_two))
+                .await
+                .expect("a blocked first candidate hid a free sibling stream")
+                .unwrap();
+            assert_eq!(total.load(Ordering::Acquire), 1, "unexpected fresh dial");
+            let (get, mut reply) = server_two.accept().await;
+            assert_eq!(get.method(), Method::GET);
+            assert!(drain_request(&mut reply).await.unwrap().is_empty());
+            reply.send_response(response(StatusCode::OK)).await.unwrap();
+            reply
+                .send_data(Bytes::from_static(b"shared"))
+                .await
+                .unwrap();
+            reply.finish().await.unwrap();
+            let mut bytes = Vec::new();
+            timeout(DEADLINE, third.read_to_end(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(bytes, b"shared");
+            drop((first, first_reply, second, second_reply, third, mixed));
+        }
         if peer_limit == 3 {
             // There is room for a third stream ID even if the credit
             // update retiring the previous GET is still in flight.

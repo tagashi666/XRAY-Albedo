@@ -838,7 +838,9 @@ impl H3ConnectionDriver {
         if !tuning.can_share(active) {
             return Poll::Pending;
         }
-        let width = tuning.shared_width.max(active + 1);
+        // The advertised connection credit stays booked. A former
+        // sibling's share can be reused after it has closed.
+        let width = active + 1;
         let connection = tuning.shared_window(width, tuning.boosted);
         if connection > window.max_connection {
             return Poll::Pending;
@@ -860,7 +862,7 @@ impl H3ConnectionDriver {
                 tuning.connection = connection;
                 self.connection.set_receive_window(varint(connection));
             }
-            tuning.shared_width = width;
+            tuning.shared_width = tuning.shared_width.max(width);
             self.shared_gets.store(true, Ordering::Release);
         }
         result
@@ -876,7 +878,12 @@ impl H3ConnectionDriver {
         if tuning.stream != MOBILE_INITIAL_CREDIT || window.max_stream < SHARED_BULK_WINDOW {
             return false;
         }
-        let required = tuning.shared_window(tuning.shared_width, tuning.boosted + 1);
+        // An admitted GET may still be writing HEADERS before live_gets
+        // counts it. Read the opening guard first: its release publishes
+        // the increment. poll_pair serializes new admissions with this lock.
+        let opening = self.pair_opening.load(Ordering::Acquire);
+        let active = self.live_gets.load(Ordering::Acquire);
+        let required = tuning.shared_demand(active, opening);
         if required > window.max_connection {
             return false;
         }
@@ -975,6 +982,9 @@ impl QuicSendWindow {
 // their inbound opening, but fund substantial request bodies separately.
 // Windows must stay booked until the driver drops, even for an idle GET.
 const MOBILE_INITIAL_CREDIT: u64 = 8 * 1024;
+// A 20 KiB probe plus framing stays on the small window. A sustained
+// download can qualify within three 8 KiB flights, including wire headers.
+const SHARED_PROGRESS: usize = 21 << 10;
 const SHARED_BULK_WINDOW: u64 = 32 << 10;
 const MOBILE_INITIAL_SEND: u64 = 4 * 1024;
 const DEDICATED_RECEIVE_MAX: u64 = 5632 << 10;
@@ -1427,6 +1437,11 @@ struct ReceiveTuning {
 }
 
 impl ReceiveTuning {
+    fn shared_demand(&self, active: u64, opening: bool) -> u64 {
+        let width = self.shared_width.min(active + u64::from(opening));
+        self.shared_window(width, self.boosted + 1)
+    }
+
     fn shared_window(&self, width: u64, boosted: u64) -> u64 {
         // Quinn coalesces MAX_DATA until window / 8 bytes were consumed.
         // Leave that much credit in addition to *all* stream allowances
@@ -1571,18 +1586,9 @@ impl XhttpReceiveWindow {
             if !self.tunes || self.unsampled.fetch_add(bytes, Ordering::Relaxed) + bytes <= SAMPLE {
                 return;
             }
-            let mut tuning = lock_unpoisoned(&self.tuning);
             let bytes = self.unsampled.swap(0, Ordering::Relaxed);
             if bytes > 0 {
-                let old = tuning.connection;
-                let stream = tuning.stream;
-                self.tune_mobile(&mut tuning, bytes, credit, || connection.rtt());
-                if tuning.connection > old {
-                    connection.set_receive_window(varint(tuning.connection));
-                }
-                if tuning.stream > stream {
-                    connection.set_stream_receive_window(varint(tuning.stream));
-                }
+                self.mobile_sample(bytes, credit, connection);
             }
             return;
         }
@@ -1617,6 +1623,35 @@ impl XhttpReceiveWindow {
     /// keeps up, so its window waits in the network rather than in memory.
     fn on_caught_up(&self) {
         self.caught_up.store(true, Ordering::Relaxed);
+    }
+
+    // A GET owns its progress counter. After each sample tell it how
+    // much it must read before a window change is even possible, so a
+    // fast path does not take this lock for every 4 KiB of payload.
+    fn mobile_sample(
+        &self,
+        bytes: u64,
+        credit: &Mutex<MobileCredit>,
+        connection: &quinn::Connection,
+    ) -> usize {
+        let mut tuning = lock_unpoisoned(&self.tuning);
+        if tuning.shared_width > 1 {
+            return SHARED_PROGRESS;
+        }
+        let old = tuning.connection;
+        let stream = tuning.stream;
+        self.tune_mobile(&mut tuning, bytes, credit, || connection.rtt());
+        if tuning.connection > old {
+            connection.set_receive_window(varint(tuning.connection));
+        }
+        if tuning.stream > stream {
+            connection.set_stream_receive_window(varint(tuning.stream));
+        }
+        if tuning.stream >= self.max_stream.min(self.max_connection) {
+            return usize::MAX;
+        }
+        let progress = tuning.read - tuning.epoch_offset;
+        (tuning.stream / 2).saturating_sub(progress).max(4096) as usize
     }
 
     fn tune_mobile(
@@ -1770,10 +1805,14 @@ impl H3Client {
         .await
     }
 
-    pub(super) fn can_pair(&self) -> bool {
+    pub(super) fn pairing_cost(&self) -> Option<(bool, u64)> {
         let tuning = lock_unpoisoned(&self.driver.receive_window.tuning);
-        !self.driver.pair_opening.load(Ordering::Acquire)
-            && tuning.can_share(self.driver.live_gets.load(Ordering::Acquire))
+        let active = self.driver.live_gets.load(Ordering::Acquire);
+        if self.driver.pair_opening.load(Ordering::Acquire) || !tuning.can_share(active) {
+            return None;
+        }
+        let needs_credit = tuning.shared_window(active + 1, tuning.boosted) > tuning.connection;
+        Some((needs_credit, active))
     }
 
     // A previous opening may still be unwinding after the caller cancelled.
@@ -1788,6 +1827,19 @@ impl H3Client {
             // credit. Retire its endpoint before starting a new wave.
             && !(window.max_stream > 1 << 20 && tuning.stream > 128 << 10)
     }
+
+    // Keep at most one moderately warm endpoint across a dedicated
+    // download wave. A multi-MiB window still retires together with its
+    // connection so it cannot starve the next group of downloads.
+    pub(super) fn warm_get(&self) -> bool {
+        let window = &self.driver.receive_window;
+        if window.max_stream <= 1 << 20 || self.driver.live_gets.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        let tuning = lock_unpoisoned(&window.tuning);
+        tuning.shared_width == 1 && tuning.stream > 128 << 10 && tuning.stream <= 1 << 20
+    }
+
     /// A handle that opens request streams on the connection, for callers
     /// that read every status themselves, such as XDRIVE's storages.
     pub(crate) fn request_sender(&self) -> H3SendRequest {
@@ -1848,7 +1900,8 @@ impl H3Client {
             let download = Box::new(Download {
                 driver: Arc::clone(&self.driver),
                 recv,
-                shared_sample: 0,
+                unsampled: 0,
+                sample_at: 4 * 1024 + 1,
                 boosted: false,
                 capacity: None,
                 data_done: false,
@@ -2841,7 +2894,8 @@ enum ResponseSource {
 struct Download {
     driver: Arc<H3ConnectionDriver>,
     recv: H3RecvHalf,
-    shared_sample: usize,
+    unsampled: usize,
+    sample_at: usize,
     boosted: bool,
     capacity: Option<Arc<tokio::sync::Notify>>,
     data_done: bool,
@@ -2864,36 +2918,129 @@ impl Drop for Download {
     }
 }
 
+enum DownloadBatch {
+    Filled,
+    End(Option<HeaderMap>),
+    Failed(H3Error),
+}
+
 impl Download {
-    fn poll_event(&mut self, cx: &mut Context<'_>, driver: &H3ConnectionDriver) -> Poll<BodyEvent> {
-        if !self.data_done {
-            match self.recv.poll_recv_data(cx) {
-                Poll::Pending => {
-                    driver.record_caught_up();
-                    return Poll::Pending;
+    fn account(&mut self, bytes: usize) {
+        let window = &self.driver.receive_window;
+        let Some(credit) = &window.mobile else {
+            window.on_read(bytes, &self.driver.connection);
+            return;
+        };
+        if self.sample_at == usize::MAX || !window.tunes {
+            return;
+        }
+        self.unsampled += bytes;
+        if self.unsampled < self.sample_at {
+            return;
+        }
+        if self.driver.shared_gets.load(Ordering::Acquire) {
+            self.sample_at = SHARED_PROGRESS;
+            if self.unsampled >= self.sample_at {
+                self.unsampled = 0;
+                let id = varint(self.recv.id().into_inner()).into();
+                self.boosted = self.driver.grow_shared_get(id);
+                if self.boosted {
+                    self.sample_at = usize::MAX;
                 }
-                Poll::Ready(Ok(Some(mut data))) => {
-                    return Poll::Ready(BodyEvent::Data(data.copy_to_bytes(data.remaining())));
+            }
+        } else {
+            self.sample_at = window.mobile_sample(
+                std::mem::take(&mut self.unsampled) as u64,
+                credit,
+                &self.driver.connection,
+            );
+        }
+    }
+
+    // Preserve h3's frame, trailer and cancellation handling. Most QUIC
+    // chunks fit in the caller's ReadBuf and never need a second owned
+    // Bytes handle. Only a genuinely partial chunk survives the poll.
+    fn poll_batch(
+        &mut self,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+        pending: &mut Bytes,
+    ) -> Poll<DownloadBatch> {
+        let before = output.remaining();
+        let mut room = before.min(MAX_RESPONSE_BATCH_BYTES);
+        if !pending.is_empty() {
+            let take = pending.len().min(room);
+            output.put_slice(&pending[..take]);
+            room -= take;
+            if take == pending.len() {
+                *pending = Bytes::new();
+            } else {
+                pending.advance(take);
+            }
+        }
+        for index in 0..MAX_RESPONSE_BATCH_CHUNKS {
+            if room == 0 {
+                break;
+            }
+            if !self.data_done {
+                match self.recv.poll_recv_data(cx) {
+                    Poll::Pending => {
+                        self.driver.record_caught_up();
+                        break;
+                    }
+                    Poll::Ready(Ok(Some(mut data))) => {
+                        if !data.has_remaining()
+                            && index + 1 == MAX_RESPONSE_BATCH_CHUNKS
+                            && output.remaining() == before
+                        {
+                            // No Pending poll registered the reader on a
+                            // run of empty DATA. Yield instead of reporting EOF.
+                            cx.waker().wake_by_ref();
+                        }
+                        while data.has_remaining() && room > 0 {
+                            let chunk = data.chunk();
+                            let take = room.min(chunk.len());
+                            output.put_slice(&chunk[..take]);
+                            room -= take;
+                            if take == data.remaining() {
+                                break;
+                            }
+                            data.advance(take);
+                            if room == 0 {
+                                *pending = data.copy_to_bytes(data.remaining());
+                            }
+                        }
+                        continue;
+                    }
+                    Poll::Ready(Err(source)) => {
+                        return Poll::Ready(DownloadBatch::Failed(H3Error::Http3Stream {
+                            context: "response DATA could not be received",
+                            source,
+                        }));
+                    }
+                    Poll::Ready(Ok(None)) => self.data_done = true,
+                }
+            }
+            match self.recv.poll_recv_trailers(cx) {
+                Poll::Pending => break,
+                Poll::Ready(Ok(trailers)) => {
+                    self.complete = true;
+                    return Poll::Ready(DownloadBatch::End(trailers));
                 }
                 Poll::Ready(Err(source)) => {
-                    return Poll::Ready(BodyEvent::Error(H3Error::Http3Stream {
-                        context: "response DATA could not be received",
+                    return Poll::Ready(DownloadBatch::Failed(H3Error::Http3Stream {
+                        context: "response trailers could not be received",
                         source,
                     }));
                 }
-                Poll::Ready(Ok(None)) => self.data_done = true,
             }
         }
-        Poll::Ready(match ready!(self.recv.poll_recv_trailers(cx)) {
-            Ok(trailers) => {
-                self.complete = true;
-                BodyEvent::End(trailers)
-            }
-            Err(source) => BodyEvent::Error(H3Error::Http3Stream {
-                context: "response trailers could not be received",
-                source,
-            }),
-        })
+        let delivered = before - output.remaining();
+        if delivered == 0 {
+            return Poll::Pending;
+        }
+        self.account(delivered);
+        Poll::Ready(DownloadBatch::Filled)
     }
 }
 
@@ -3398,18 +3545,33 @@ impl AsyncRead for H3ResponseBody {
             )));
         }
 
-        let direct = matches!(this.body, Some(ResponseSource::Download(_)));
+        if let Some(ResponseSource::Download(download)) = this.body.as_mut() {
+            let before = output.remaining();
+            match ready!(download.poll_batch(cx, output, &mut this.pending)) {
+                DownloadBatch::Filled => {}
+                DownloadBatch::End(trailers) => {
+                    this.trailers = trailers;
+                    this.body = None;
+                    this.eof = true;
+                }
+                DownloadBatch::Failed(source) => {
+                    this.body = None;
+                    let error = this.fail(source.to_string());
+                    // Report any delivered prefix before surfacing its error.
+                    if before == output.remaining() {
+                        return Poll::Ready(Err(error));
+                    }
+                }
+            }
+            return Poll::Ready(Ok(()));
+        }
         let limit = output.remaining().min(MAX_RESPONSE_BATCH_BYTES);
         let mut delivered = 0;
-        // The worker already batches streaming responses. A GET instead
-        // copies immediately available chunks straight into the caller's
-        // buffer, holding at most the tail of one chunk between reads.
+        // The streaming response worker already batches DATA.
         for _ in 0..MAX_RESPONSE_BATCH_CHUNKS {
             if this.pending.is_empty() {
                 let event = match &mut this.body {
-                    Some(ResponseSource::Download(download)) => {
-                        download.poll_event(cx, &this.shared.driver).map(Some)
-                    }
+                    Some(ResponseSource::Download(_)) => unreachable!("GET handled above"),
                     Some(ResponseSource::Worker(body)) => body.poll_recv(cx),
                     None => Poll::Ready(None),
                 };
@@ -3449,7 +3611,7 @@ impl AsyncRead for H3ResponseBody {
                 this.pending.advance(copied);
             }
             delivered += copied;
-            if delivered == limit || (!direct && delivered > 0) {
+            if delivered > 0 {
                 break;
             }
         }
@@ -3459,21 +3621,8 @@ impl AsyncRead for H3ResponseBody {
             return Poll::Pending;
         }
         let driver = &this.shared.driver;
-        if delivered != 0 && (direct || driver.receive_window.mobile.is_some()) {
-            if driver.shared_gets.load(Ordering::Acquire) {
-                if let Some(ResponseSource::Download(download)) = this.body.as_mut() {
-                    if !download.boosted {
-                        download.shared_sample += delivered;
-                        if download.shared_sample >= 24 << 10 {
-                            download.shared_sample = 0;
-                            let id = varint(download.recv.id().into_inner()).into();
-                            download.boosted = driver.grow_shared_get(id);
-                        }
-                    }
-                }
-            } else {
-                driver.receive_window.on_read(delivered, &driver.connection);
-            }
+        if delivered != 0 && driver.receive_window.mobile.is_some() {
+            driver.receive_window.on_read(delivered, &driver.connection);
         }
         Poll::Ready(Ok(()))
     }
@@ -3501,6 +3650,22 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod mobile_tests {
     use super::*;
+
+    #[test]
+    fn retired_shared_slots_can_fund_a_progressing_reader_but_not_an_opening_one() {
+        let window = H3QuicConfig::default().receive_window(MemoryClass::Constrained);
+        let mut tuning = lock_unpoisoned(&window.tuning);
+        tuning.stream = MOBILE_INITIAL_CREDIT;
+        tuning.shared_width = 6;
+        let booked = tuning.shared_window(6, 0);
+        // Of six previously admitted GETs, three are still open. One
+        // may grow from 8 to 32 KiB without spending any more credit.
+        assert_eq!(tuning.shared_demand(3, false), booked);
+        assert!(tuning.shared_demand(3, true) > booked);
+        assert_eq!(tuning.shared_demand(6, true), tuning.shared_window(6, 1));
+        tuning.boosted = 1;
+        assert!(tuning.shared_demand(3, false) > booked);
+    }
 
     #[test]
     fn dedicated_mobile_h3_reserves_every_dial_and_upload_after_a_fast_download() {

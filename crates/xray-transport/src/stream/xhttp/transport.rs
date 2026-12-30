@@ -3259,6 +3259,35 @@ struct H3PoolConnection {
     fresh: bool,
 }
 
+impl H3PoolConnection {
+    fn is_download(&self) -> bool {
+        self.lifecycle.pool_idle.as_ref().is_some_and(|idle| {
+            matches!(
+                idle.pool,
+                IdlePool::H3 {
+                    leg: H3Leg::Download,
+                    ..
+                }
+            )
+        })
+    }
+
+    fn get_cost(&self) -> Option<(bool, u64)> {
+        if !self.lifecycle.is_active() || !self.is_download() {
+            return None;
+        }
+        let cost = self.client.pairing_cost()?;
+        self.client.is_live().then_some(cost)
+    }
+
+    fn checkout(&self) -> H3Checkout {
+        H3Checkout {
+            client: self.client.clone(),
+            activity: self.lifecycle.checkout(),
+        }
+    }
+}
+
 struct H3Checkout {
     client: H3Client,
     activity: ConnectionActivityLease,
@@ -3387,37 +3416,80 @@ impl H3Pool {
         Ok((upload, response, checkout.activity))
     }
 
-    async fn pair_candidate(&self) -> Option<H3Checkout> {
-        if !self.budget.is_mobile() {
-            return None;
-        }
+    async fn try_shared_get(
+        &self,
+        request: &Request<()>,
+    ) -> Result<Option<(super::h3::H3PendingResponse, ConnectionActivityLease)>, H3Error> {
         let admission = H3Slots::for_core(&self.budget);
         if admission.downloads.available_permits() > mobile_connection_limit(&self.budget) / 4 {
-            return None;
+            return Ok(None);
         }
-        let state = self.state.lock().await;
-        let entry = state
-            .connections
-            .iter()
-            .filter(|entry| {
-                entry.lifecycle.is_active()
-                    && entry.lifecycle.pool_idle.as_ref().is_some_and(|idle| {
-                        matches!(
-                            idle.pool,
-                            IdlePool::H3 {
-                                leg: H3Leg::Download,
-                                ..
-                            }
-                        )
-                    })
-                    && entry.client.is_live()
-                    && entry.client.can_pair()
-            })
-            .min_by_key(|entry| entry.lifecycle.active())?;
-        Some(H3Checkout {
-            client: entry.client.clone(),
-            activity: entry.lifecycle.checkout(),
-        })
+        // Most peers can open the best candidate immediately. Keep this
+        // path allocation-free and prefer already paid receive credit.
+        let (first, count) = {
+            let state = self.state.lock().await;
+            let Some((entry, _)) = state
+                .connections
+                .iter()
+                .filter_map(|entry| Some((entry, entry.get_cost()?)))
+                .min_by_key(|(_, cost)| *cost)
+            else {
+                return Ok(None);
+            };
+            (entry.checkout(), state.connections.len())
+        };
+        if let Some(response) = first.client.try_paired_get(request.clone()).await? {
+            return Ok(Some((response, first.activity)));
+        }
+        if count <= 1 {
+            return Ok(None);
+        }
+        // Only Ok(None) proves no HEADERS were written. Snapshot the
+        // remaining choices once, without pinning idle QUIC drivers or
+        // repeatedly rescanning them for a MAX_STREAMS=1 peer.
+        let rejected = Arc::downgrade(&first.activity.lifecycle);
+        drop(first);
+        let mut remaining = {
+            let state = self.state.lock().await;
+            state
+                .connections
+                .iter()
+                .enumerate()
+                .filter_map(|(i, entry)| {
+                    if std::ptr::eq(rejected.as_ptr(), Arc::as_ptr(&entry.lifecycle)) {
+                        return None;
+                    }
+                    Some((entry.get_cost()?, i, Arc::downgrade(&entry.lifecycle)))
+                })
+                .take(count - 1)
+                .collect::<Vec<_>>()
+        };
+        remaining.sort_unstable_by_key(|(cost, i, _)| (*cost, *i));
+        for (_, index, owner) in remaining {
+            let checkout = {
+                let state = self.state.lock().await;
+                // Retiring another member may have shifted the index.
+                let same = |entry: &H3PoolConnection| {
+                    std::ptr::eq(owner.as_ptr(), Arc::as_ptr(&entry.lifecycle))
+                };
+                let Some(entry) = state
+                    .connections
+                    .get(index)
+                    .filter(|entry| same(entry))
+                    .or_else(|| state.connections.iter().find(|entry| same(entry)))
+                else {
+                    continue;
+                };
+                if entry.get_cost().is_none() {
+                    continue;
+                }
+                entry.checkout()
+            };
+            if let Some(response) = checkout.client.try_paired_get(request.clone()).await? {
+                return Ok(Some((response, checkout.activity)));
+            }
+        }
+        Ok(None)
     }
 
     async fn open_get(
@@ -3436,13 +3508,9 @@ impl H3Pool {
                 let changed = self.get_capacity.notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
-                if let Some(checkout) = self.pair_candidate().await {
-                    if let Some(mut response) =
-                        checkout.client.try_paired_get(request.clone()).await?
-                    {
-                        response.notify_on_get_release(&self.get_capacity);
-                        return Ok((response, checkout.activity));
-                    }
+                if let Some((mut response, activity)) = self.try_shared_get(&request).await? {
+                    response.notify_on_get_release(&self.get_capacity);
+                    return Ok((response, activity));
                 }
                 tokio::select! {
                     biased;
@@ -3503,12 +3571,34 @@ impl H3Pool {
             {
                 let mut state = self.state.lock().await;
                 let now = (self.clock)();
+                // Take only one funded dedicated GET before retiring the
+                // other large idle windows. Keep the existing expiry,
+                // lease and per-leg isolation rules, including POSTs.
+                let allow_warm = leg == H3Leg::Download && !self.budget.under_pressure();
+                let mut warm = None;
                 state.connections.retain(|entry| {
-                    entry.client.is_live()
-                        && (entry.lifecycle.is_active()
-                            || (entry.client.reusable_after_idle()
-                                && entry.lifecycle.idle_for(now) < timeout))
+                    if !entry.client.is_live() {
+                        return false;
+                    }
+                    if entry.lifecycle.is_active() {
+                        return true;
+                    }
+                    if entry.lifecycle.idle_for(now) >= timeout {
+                        return false;
+                    }
+                    if allow_warm
+                        && warm.is_none()
+                        && entry.is_download()
+                        && entry.client.warm_get()
+                    {
+                        warm = Some(entry.checkout());
+                        return true;
+                    }
+                    entry.client.reusable_after_idle()
                 });
+                if let Some(checkout) = warm {
+                    return Ok(checkout);
+                }
                 if let Some(entry) = state.connections.iter().find(|entry| {
                     !entry.lifecycle.is_active()
                         // The last lease may have ended since retain().
