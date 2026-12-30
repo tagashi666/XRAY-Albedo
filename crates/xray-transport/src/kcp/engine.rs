@@ -125,6 +125,9 @@ struct Unacked {
 struct SendingWorker {
     budget: Budget,
     window: VecDeque<Unacked>,
+    // The configured rate is per connection. On mobile a burst of new
+    // uploads must not each inject a full send queue before the first ACK.
+    mobile_flight: Option<u32>,
     total_in_flight_size: u32,
     first_unacknowledged: u32,
     next_number: u32,
@@ -149,6 +152,7 @@ impl SendingWorker {
             window_size = window_size.min((cap / config.mtu.max(128)).saturating_sub(1));
         }
         Self {
+            mobile_flight: budget.is_mobile().then_some(8),
             budget,
             window: VecDeque::new(),
             total_in_flight_size: 0,
@@ -174,8 +178,25 @@ impl SendingWorker {
             .front()
             .is_some_and(|segment| segment.number < una)
         {
-            self.window.pop_front();
+            let segment = self.window.pop_front().expect("checked above");
+            if self.mobile_flight.is_some() {
+                self.acknowledged(segment.transmit);
+            }
         }
+    }
+
+    fn acknowledged(&mut self, transmit: u32) {
+        if let Some(flight) = &mut self.mobile_flight {
+            if transmit == 0 {
+                return;
+            }
+            // A first retry can be the 100 ms timer racing a longer RTT.
+            // Repeated retries free slots without undoing the backoff.
+            if transmit <= 2 {
+                *flight = (*flight + 1).min(self.window_size + 1);
+            }
+        }
+        self.total_in_flight_size = self.total_in_flight_size.saturating_sub(1);
     }
 
     fn find_first_unacknowledged(&mut self) {
@@ -200,10 +221,9 @@ impl SendingWorker {
                 return false;
             }
             if segment.number == number {
-                if self.total_in_flight_size > 0 {
-                    self.total_in_flight_size -= 1;
-                }
+                let transmit = segment.transmit;
                 self.window.remove(index);
+                self.acknowledged(transmit);
                 return true;
             }
         }
@@ -229,7 +249,10 @@ impl SendingWorker {
             if number == segment.number || number.wrapping_sub(segment.number) > 0x7FFF_FFFF {
                 break;
             }
-            if segment.transmit > 0 && segment.timeout > rto / 3 {
+            if segment.transmit > 0
+                && (self.mobile_flight.is_none() || segment.transmit == 1)
+                && segment.timeout > rto / 3
+            {
                 segment.timeout -= rto / 3;
             }
         }
@@ -248,6 +271,15 @@ impl SendingWorker {
         if self.remote_next_number < segment.receiving_window {
             self.remote_next_number = segment.receiving_window;
         }
+        // A cumulative ACK can remove the entire prefix before the
+        // selective ACK loop sees it (including packet zero). Retain a
+        // timing sample only for a newly covered, never retried segment.
+        let timed_prefix = self.mobile_flight.is_some()
+            && self.window.front().is_some_and(|first| {
+                first.number < segment.receiving_next
+                    && first.transmit == 1
+                    && first.timestamp == segment.timestamp
+            });
         self.process_receiving_next(segment.receiving_next);
         if segment.numbers.is_empty() {
             return;
@@ -263,6 +295,8 @@ impl SendingWorker {
         }
         if max_ack_removed {
             self.handle_fast_ack(max_ack, rto);
+        }
+        if max_ack_removed || timed_prefix {
             let rtt = current.wrapping_sub(segment.timestamp);
             if rtt < 10_000 {
                 round_trip.update(rtt, current);
@@ -278,11 +312,30 @@ impl SendingWorker {
             // Reserve before allocating. A datagram encoded by flush may
             // coexist with its original until the driver sends the batch.
             let bytes = payload.len().saturating_mul(2).saturating_add(128);
-            Some(
-                self.budget
-                    .try_reserve(Category::KcpTx, bytes)
-                    .ok_or(WriteBlocked::Budget(bytes))?,
-            )
+            if self.window.len() < 2 {
+                Some(
+                    self.budget
+                        .try_reserve(Category::KcpTx, bytes)
+                        .ok_or(WriteBlocked::Budget(bytes))?,
+                )
+            } else {
+                // First packets of new calls and short exchanges can use
+                // the reserve. Further bulk writes wait on their own ACKs
+                // instead of waking all blocked engines on every refund.
+                let spare = if self.budget.is_low_memory() {
+                    384
+                } else {
+                    448
+                } << 10;
+                let mut permit = self
+                    .budget
+                    .try_reserve(Category::KcpTx, 0)
+                    .expect("empty reservation");
+                if !permit.try_grow_preserving(bytes, spare) {
+                    return Err(WriteBlocked::Full);
+                }
+                Some(permit)
+            }
         } else {
             None
         };
@@ -304,6 +357,9 @@ impl SendingWorker {
         }
         if loss_rate >= 15 {
             self.control_window = 3u32.wrapping_mul(self.control_window) / 4;
+            if let Some(flight) = &mut self.mobile_flight {
+                *flight = (*flight / 2).max(2);
+            }
         }
         if loss_rate <= 5 {
             self.control_window = self.control_window.wrapping_add(self.control_window / 4);
@@ -472,10 +528,14 @@ impl ReceivingWorker {
                 && self.left_over.is_empty()
                 && segment.payload.len() <= self.gap_bytes;
             let charge = if self.budget.is_mobile() && !gap {
-                let Some(permit) = self
+                // Keep 20 ordinary mobile engines (12 KiB each) able to
+                // start even when bulk receivers fill the reorder queues.
+                let mut permit = self
                     .budget
-                    .try_reserve(Category::KcpRx, segment.payload.len().saturating_add(160))
-                else {
+                    .try_reserve(Category::KcpRx, 0)
+                    .expect("empty reservation");
+                if !permit.try_grow_preserving(segment.payload.len().saturating_add(160), 256 << 10)
+                {
                     // Withhold the ACK. The sender retains this segment and
                     // retries after another reader returns capacity.
                     return;
@@ -793,7 +853,11 @@ impl Engine {
                         self.input_ready = true;
                         self.output_ready = true;
                     }
+                    let queued = self.sending.window.len();
                     self.sending.process_receiving_next(segment.receiving_next);
+                    if self.sending.mobile_flight.is_some() && self.sending.window.len() < queued {
+                        self.output_ready = true;
+                    }
                     self.receiving.acks.clear(segment.sending_next);
                     self.round_trip.update_peer_rto(segment.peer_rto, current);
                 }
@@ -867,7 +931,23 @@ impl Engine {
         }
         let cwnd = cwnd.wrapping_mul(config.cwnd_multiplier);
         if !sending.window.is_empty() {
-            let rto = self.round_trip.rto;
+            // A flight limit per connection alone multiplies the burst by
+            // every simultaneous upload. On a long, busy path queue just a
+            // few unacknowledged packets per bulk sender. Probe traffic and
+            // latency once measured on a fast path are left alone.
+            let congested = sending.mobile_flight.is_some()
+                && sending.window.len() > 2
+                && (self.round_trip.srtt == 0 || self.round_trip.srtt >= 100)
+                && sending.budget.snapshot().by_category[Category::KcpTx as usize]
+                    >= sending.budget.limit(Category::KcpTx) / 4;
+            let flight = sending
+                .mobile_flight
+                .map(|n| if congested { n.min(3) } else { n });
+            let rto = if congested {
+                self.round_trip.rto.max(300)
+            } else {
+                self.round_trip.rto
+            };
             let mut lost = 0u32;
             let mut in_flight = 0u32;
             for segment in &mut sending.window {
@@ -875,11 +955,25 @@ impl Engine {
                     continue;
                 }
                 if segment.transmit == 0 {
+                    if flight.is_some_and(|limit| sending.total_in_flight_size >= limit) {
+                        break;
+                    }
                     sending.total_in_flight_size = sending.total_in_flight_size.wrapping_add(1);
                 } else {
                     lost = lost.wrapping_add(1);
                 }
-                segment.timeout = current.wrapping_add(rto);
+                // A slow link can have a longer RTT than the initial
+                // 100 ms timeout. Replaying a full set every tick keeps the
+                // queue congested even after the caller has stopped writing.
+                let retry = if sending.mobile_flight.is_some() && segment.transmit > 0 {
+                    rto.max(100)
+                        .saturating_mul(1 << segment.transmit.min(5))
+                        .min(2000)
+                        .max(rto)
+                } else {
+                    rto
+                };
+                segment.timeout = current.wrapping_add(retry);
                 segment.timestamp = current;
                 segment.transmit = segment.transmit.wrapping_add(1);
                 let mut datagram =

@@ -56,6 +56,126 @@ fn xdns_uplink_cap_preserves_receive_limits_and_never_raises_the_mtu() {
 }
 
 #[test]
+fn mobile_bulk_uploads_leave_transmit_space_for_new_calls() {
+    for budget in [Budget::mobile(), Budget::low_memory()] {
+        budget.sync_scope(|| {
+            let mut uploads: Vec<_> = (0..48).map(|_| Engine::new(7, config())).collect();
+            let batch = vec![3; 128 << 10];
+            for sender in &mut uploads {
+                assert!(sender.write(&batch).unwrap() >= 2 * 1332);
+            }
+            assert!(budget.snapshot().denied > 0);
+            let mut fresh: Vec<_> = (0..20).map(|_| Engine::new(8, config())).collect();
+            for sender in &mut fresh {
+                assert_eq!(sender.write(&batch[..2664]), Ok(2664));
+                sender.flush(0);
+                assert_eq!(data_numbers(&drop_out(sender)), [0, 1]);
+            }
+            assert!(budget.snapshot().used <= budget.limit(Category::KcpTx));
+        });
+        assert_eq!(budget.snapshot().used, 0);
+    }
+}
+
+#[test]
+fn busy_mobile_senders_sample_the_first_cumulative_ack_and_avoid_early_replays() {
+    let budget = Budget::mobile();
+    budget.sync_scope(|| {
+        let mut client = Engine::new(7, config());
+        let busy = budget.try_reserve(Category::KcpTx, 1 << 20).unwrap();
+        client.write(&[7; 32 * 1332]).unwrap();
+        client.flush(10);
+        assert_eq!(data_numbers(&drop_out(&mut client)), [0, 1, 2]);
+        client.flush(110);
+        assert!(drop_out(&mut client).is_empty());
+        let mut ack = AckSegment::new(8);
+        ack.conv = 7;
+        ack.receiving_next = 3;
+        ack.receiving_window = 64;
+        ack.numbers = vec![0, 1, 2];
+        ack.timestamp = 10;
+        client.input(vec![Segment::Ack(ack)], 145);
+        assert_eq!(client.round_trip.srtt, 135);
+        client.flush(150);
+        assert_eq!(data_numbers(&drop_out(&mut client)), [3, 4, 5]);
+        drop(busy);
+        client.flush(170);
+        assert!(data_numbers(&drop_out(&mut client)).len() > 3);
+    });
+}
+
+#[test]
+fn mobile_retries_back_off_and_cumulative_ack_reopens_the_sender() {
+    let budget = Budget::mobile();
+    budget.sync_scope(|| {
+        let mut client = Engine::new(7, config());
+        assert_eq!(client.write(&[1; 32 * 1332]), Ok(32 * 1332));
+        client.flush(0);
+        assert_eq!(
+            data_numbers(&drop_out(&mut client)),
+            [0, 1, 2, 3, 4, 5, 6, 7]
+        );
+        client.flush(100);
+        assert_eq!(
+            data_numbers(&drop_out(&mut client)),
+            [0, 1, 2, 3, 4, 5, 6, 7]
+        );
+        client.flush(200);
+        assert!(drop_out(&mut client).is_empty());
+        client.input(
+            vec![Segment::Cmd(CmdSegment {
+                conv: 7,
+                cmd: CMD_PING,
+                option: 0,
+                sending_next: 0,
+                receiving_next: 8,
+                peer_rto: 100,
+            })],
+            201,
+        );
+        assert!(client.output_ready);
+        assert_eq!(client.sending.total_in_flight_size, 0);
+        client.flush(202);
+        let next = data_numbers(&drop_out(&mut client));
+        assert_eq!(next[0], 8);
+        assert!(next.len() > 8);
+    });
+    assert_eq!(budget.snapshot().used, 0);
+}
+
+#[test]
+fn mobile_full_reorder_queue_preserves_new_receivers_and_the_missing_packet() {
+    let budget = Budget::low_memory();
+    budget.sync_scope(|| {
+        let mut client = Engine::new(7, config());
+        let segment = |number| DataSegment {
+            conv: 7,
+            option: 0,
+            timestamp: 0,
+            number,
+            sending_next: 0,
+            payload: vec![1; 1332],
+        };
+        let held = budget
+            .try_reserve(Category::KcpRx, budget.limit(Category::KcpRx) - (256 << 10))
+            .unwrap();
+        client.receiving.process_segment(segment(1));
+        assert!(client.receiving.window.is_empty());
+        assert!(client.receiving.acks.numbers.is_empty());
+        client.receiving.process_segment(segment(0));
+        assert_eq!(read_all(&mut client).unwrap(), [1; 1332]);
+        let opening = budget
+            .try_reserve(Category::KcpRx, 20 * (12 << 10))
+            .unwrap();
+        drop(held);
+        client.receiving.process_segment(segment(1));
+        assert_eq!(read_all(&mut client).unwrap(), [1; 1332]);
+        drop(opening);
+    });
+    assert_eq!(budget.snapshot().used, 0);
+}
+
+#[test]
 fn mobile_send_reservations_follow_bytes_until_ack_even_after_retransmit() {
     for budget in [Budget::mobile(), Budget::low_memory()] {
         for count in [24, 48] {
@@ -64,19 +184,35 @@ fn mobile_send_reservations_follow_bytes_until_ack_even_after_retransmit() {
                 for client in &mut clients {
                     client.write(&[7; 8192]).unwrap();
                     client.flush(0);
-                    drop_out(client); // drop every packet on the first attempt
+                    // A saturated mobile sender may send only a partial
+                    // flight. Drop all of it and verify both schedules.
+                    let sent = data_numbers(&drop_out(client));
+                    assert!(sent.len() == 3 || sent.len() == 7);
                 }
                 let held = budget.snapshot().used;
                 assert!(held >= count * 8192);
                 for client in &mut clients {
                     let before = budget.snapshot().used;
-                    client.flush(101);
+                    let limited = client.sending.total_in_flight_size == 3;
+                    let now = if limited { 301 } else { 101 };
+                    client.flush(now);
                     assert_eq!(before, budget.snapshot().used);
                     let mut peer = Engine::new(7, config());
-                    deliver(client, &mut peer, 102);
-                    assert_eq!(read_all(&mut peer).unwrap(), [7; 8192]);
-                    peer.flush(103);
-                    deliver(&mut peer, client, 104);
+                    let mut received = Vec::new();
+                    for step in 0..3 {
+                        let at = now + step * 5;
+                        if step > 0 {
+                            client.flush(at);
+                        }
+                        deliver(client, &mut peer, at + 1);
+                        received.extend(read_all(&mut peer).unwrap());
+                        peer.flush(at + 2);
+                        deliver(&mut peer, client, at + 3);
+                        if received.len() == 8192 {
+                            break;
+                        }
+                    }
+                    assert_eq!(received, [7; 8192]);
                     assert!(budget.snapshot().used < before);
                 }
                 assert_eq!(budget.snapshot().used, 0);
@@ -86,7 +222,7 @@ fn mobile_send_reservations_follow_bytes_until_ack_even_after_retransmit() {
                 assert!(budget.snapshot().used <= budget.limit(Category::KcpTx));
                 assert!(budget.snapshot().denied > 0);
                 for client in &mut clients {
-                    client.abort(105);
+                    client.abort(320);
                 }
                 assert_eq!(budget.snapshot().used, 0);
             });
