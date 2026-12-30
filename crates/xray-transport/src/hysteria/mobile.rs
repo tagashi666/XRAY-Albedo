@@ -23,23 +23,41 @@ pub(super) const FANOUT_THRESHOLD: usize = 4 * START;
 // MAX_DATA cannot be revoked when a download ends. Without independent
 // ceilings a warmed-up ChromeParrot session (15 MiB maximum) spends the
 // entire Core allowance on receive credit and future uploads stay at START.
-// Limit optional credit to 5 MiB (2000 KiB on LowMemory). Ordinary admission
+// Limit fan-out growth to 5 MiB (2000 KiB on LowMemory). Ordinary admission
 // can use the rest even while all the bulk permits are held. At 40 nodes,
 // 324 streams cost at most 40 * 40 + (324 - 40) * 5 KiB on Mobile.
 struct Growth {
     downloads: Arc<Semaphore>,
     uploads: Arc<Semaphore>,
-    unit: usize,
+    download_limit: usize,
+    upload_limit: usize,
 }
 
 impl Growth {
     fn new(budget: &Budget) -> Arc<Self> {
         let unit = if budget.is_low_memory() { 400 } else { 1024 } * KIB;
+        Self::with_limits(3 * unit, 2 * unit)
+    }
+
+    fn with_limits(download_limit: usize, upload_limit: usize) -> Arc<Self> {
         Arc::new(Self {
-            downloads: Arc::new(Semaphore::new(3 * unit)),
-            uploads: Arc::new(Semaphore::new(2 * unit)),
-            unit,
+            downloads: Arc::new(Semaphore::new(download_limit)),
+            uploads: Arc::new(Semaphore::new(upload_limit)),
+            download_limit,
+            upload_limit,
         })
+    }
+}
+
+/// Called once on a fresh Core budget when its configuration has exactly
+/// one Hysteria outbound. A single live dial on a multi-node profile does
+/// not qualify. Up to 128 openings need 640 KiB plus connection overhead.
+/// Keep 1 MiB for those and replacement handshakes, and the same independent
+/// 2 MiB upload pool. The total and category limits are unchanged.
+#[doc(hidden)]
+pub fn configure_single_outbound(budget: &Budget, max_streams: u32) {
+    if budget.is_mobile() && !budget.is_low_memory() && max_streams <= 128 {
+        budget.shared(|| Growth::with_limits(5 << 20, 2 << 20));
     }
 }
 
@@ -175,6 +193,8 @@ impl Windows {
         }
         let (first, max) = if self.budget.is_low_memory() {
             (48 * KIB, 1024 * KIB)
+        } else if self.growth.download_limit > 3 << 20 {
+            (96 * KIB, 4 << 20)
         } else {
             (96 * KIB, 2048 * KIB)
         };
@@ -196,13 +216,13 @@ impl Windows {
             (
                 &self.growth.uploads,
                 &self.upload_permit,
-                2 * self.growth.unit,
+                self.growth.upload_limit,
             )
         } else {
             (
                 &self.growth.downloads,
                 &self.download_permit,
-                3 * self.growth.unit,
+                self.growth.download_limit,
             )
         };
         let used = held.as_ref().map_or(0, OwnedSemaphorePermit::num_permits);
@@ -417,9 +437,32 @@ mod tests {
                 drop(nodes);
                 assert_eq!(budget.snapshot().used, 0);
                 let node = Windows::acquire(&config).unwrap().unwrap();
-                assert_eq!(node.allowance(false), 3 * node.growth.unit);
-                assert_eq!(node.allowance(true), 2 * node.growth.unit);
+                assert_eq!(node.allowance(false), node.growth.download_limit);
+                assert_eq!(node.allowance(true), node.growth.upload_limit);
             });
+        }
+    }
+
+    #[test]
+    fn dedicated_connection_keeps_every_opening_and_a_replacement_after_bulk() {
+        for (budget, streams, limit) in [
+            (Budget::mobile(), 128, 5 << 20),
+            (Budget::mobile(), 129, 3 << 20),
+            (Budget::low_memory(), 64, 1200 * KIB),
+        ] {
+            configure_single_outbound(&budget, streams);
+            budget.sync_scope(|| {
+                let mut node = Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap();
+                assert_eq!(node.allowance(false), limit);
+                assert!(node.grow(limit, false));
+                let up = node.growth.upload_limit;
+                assert_eq!(node.allowance(true), up);
+                assert!(node.grow(up, true));
+                assert!(node.charge.try_grow(streams as usize * OPENING * 5 / 4));
+                let _replacement = Windows::acquire(&H3QuicConfig::default()).unwrap().unwrap();
+                assert_eq!(budget.snapshot().denied, 0);
+            });
+            assert_eq!(budget.snapshot().used, 0);
         }
     }
 

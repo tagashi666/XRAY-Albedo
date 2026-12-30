@@ -5,6 +5,8 @@ pub(crate) mod carrier;
 mod client;
 mod gecko;
 mod mobile;
+#[doc(hidden)]
+pub use mobile::configure_single_outbound;
 pub(crate) use mobile::{mobile_quic_config, mobile_send_window};
 mod tcp;
 mod udp;

@@ -802,11 +802,34 @@ impl Core {
         // outbound's server. A phone's SRV and TXT lookups ask `dns.servers`
         // once a start has a query transport for them.
         let unconfigured_records = Arc::new(xray_transport::RecordResolverSlot::default());
+        let mobile_budget = tun_runtime_options.profile.mobile_budget();
+        if mobile_budget.is_mobile()
+            && config
+                .outbounds
+                .iter()
+                .filter(|outbound| {
+                    matches!(
+                        outbound.settings,
+                        xray_config::OutboundSettings::Hysteria(_)
+                    ) || matches!(
+                        outbound.stream.transport,
+                        xray_config::StreamTransport::Hysteria(_)
+                    )
+                })
+                .take(2)
+                .count()
+                == 1
+        {
+            xray_transport::hysteria::configure_single_outbound(
+                &mobile_budget,
+                tun_runtime_options.hysteria_stream_limits.max_tcp_streams(),
+            );
+        }
         let transport_dialer = Arc::new(
             transport_dialer
                 .as_ref()
                 .clone()
-                .with_mobile_budget(tun_runtime_options.profile.mobile_budget())
+                .with_mobile_budget(mobile_budget)
                 .with_realm_resolver(
                     dns.bootstrap
                         .clone()
