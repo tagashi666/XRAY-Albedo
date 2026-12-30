@@ -10,7 +10,7 @@ use budget::{charged_bytes, OpenSlot};
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::num::NonZeroUsize;
+use std::num::NonZeroU8;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -95,7 +95,8 @@ const STACK_EVENT_CHANNEL_DEPTH: usize = 64;
 const TCP_BRIDGE_CHANNEL_DEPTH: usize = 256;
 const MOBILE_TCP_BRIDGE_CHANNEL_DEPTH: usize = 128;
 const LOW_MEMORY_TCP_BRIDGE_CHANNEL_DEPTH: usize = 64;
-const PACKET_TRANSPORT_UPLOAD_QUEUE_PACKETS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+// This optional packet limit shares the flag bytes of every live TCP flow.
+const PACKET_TRANSPORT_UPLOAD_QUEUE_PACKETS: NonZeroU8 = NonZeroU8::new(8).unwrap();
 const PACKET_TRANSPORT_UPLOAD_BATCH_BYTES: usize = 64 * 1024;
 // Burst-heavy UDP (DNS fan-out, QUIC fallback retries) overflows a 64-deep
 // channel and surfaces as udp_channel_dropped_packets. The profile's byte
@@ -2109,7 +2110,7 @@ struct TcpFlow {
     to_remote: Option<mpsc::Sender<StackToRemoteData>>,
     task: Option<AbortHandle>,
     remote_open: bool,
-    upload_queue_packets: Option<NonZeroUsize>,
+    upload_queue_packets: Option<NonZeroU8>,
     /// Bytes read from smoltcp whose upload reservation is still live.
     upload_pending: Arc<AtomicUsize>,
     upload_max_bytes: usize,
@@ -2156,7 +2157,8 @@ impl TcpFlow {
     fn upload_queue_full(&self) -> bool {
         self.to_remote.as_ref().is_some_and(|sender| {
             self.upload_queue_packets.is_some_and(|limit| {
-                !sender.is_closed() && sender.max_capacity() - sender.capacity() >= limit.get()
+                !sender.is_closed()
+                    && sender.max_capacity() - sender.capacity() >= usize::from(limit.get())
             })
         })
     }
@@ -2736,7 +2738,7 @@ enum StackEvent {
     RemoteOpened {
         handle: SocketHandle,
         generation: u64,
-        upload_queue_packets: Option<NonZeroUsize>,
+        upload_queue_packets: Option<NonZeroU8>,
     },
     RemoteData {
         handle: SocketHandle,
