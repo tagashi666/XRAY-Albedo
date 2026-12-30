@@ -42,6 +42,9 @@ pub(super) const FIRST_BODY_BYTES: usize = 8 * 1024;
 // pending and an in-flight POST each, without permanently slicing the pool
 // into 32 equally small POSTs when fewer writers are active.
 const POST_SLOTS: usize = 32;
+// UDP-over-XHTTP and the first VLESS header usually fit in one KiB.
+// Do not make every short-lived H3 session occupy a full bulk block.
+const H3_SMALL_BODY: usize = 1024;
 
 #[derive(Debug, Default)]
 struct PostPool {
@@ -51,6 +54,7 @@ struct PostPool {
 struct PostBudget {
     budget: Budget,
     pool: Arc<PostPool>,
+    first: usize,
 }
 
 /// Count a body only while it actually holds memory, including the time a
@@ -75,7 +79,12 @@ impl PostBudget {
         let snapshot = self.budget.snapshot();
         let limit = self.budget.limit(Category::XhttpUpload);
         let available = limit.saturating_sub(snapshot.by_category[Category::XhttpUpload as usize]);
-        let headroom = POST_SLOTS.saturating_sub(live) * FIRST_BODY_BYTES;
+        let mut headroom = POST_SLOTS.saturating_sub(live) * FIRST_BODY_BYTES;
+        if self.first == H3_SMALL_BODY && desired > self.first {
+            // Even when every bulk writer has an outstanding body, leave
+            // a small opening for the next burst of control datagrams.
+            headroom = headroom.max(POST_SLOTS * self.first);
+        }
         // A single large upload must not monopolize the pool. Revert to
         // the conservative share under pressure, without truncating data.
         let fair = if snapshot.pressure {
@@ -84,9 +93,7 @@ impl PostBudget {
             limit.saturating_sub(headroom) / live.max(4)
         };
         let room = current.saturating_add(available.saturating_sub(headroom));
-        desired
-            .min(fair.min(room).max(FIRST_BODY_BYTES))
-            .max(current)
+        desired.min(fair.min(room).max(self.first)).max(current)
     }
 
     fn start(&self, desired: usize, minimum: usize) -> Option<PostReservation> {
@@ -125,7 +132,23 @@ pub(super) fn packet_pipe_with_budget(
     capacity: usize,
     budget: Option<Budget>,
 ) -> (PacketPipeWriter, PacketPipeReader) {
+    packet_pipe_with_opening(capacity, budget, FIRST_BODY_BYTES)
+}
+
+pub(super) fn h3_packet_pipe(
+    capacity: usize,
+    budget: Budget,
+) -> (PacketPipeWriter, PacketPipeReader) {
+    packet_pipe_with_opening(capacity, Some(budget), H3_SMALL_BODY)
+}
+
+fn packet_pipe_with_opening(
+    capacity: usize,
+    budget: Option<Budget>,
+    first: usize,
+) -> (PacketPipeWriter, PacketPipeReader) {
     let budget = budget.map(|budget| PostBudget {
+        first,
         pool: budget.shared(|| Arc::new(PostPool::default())),
         budget,
     });
@@ -262,8 +285,13 @@ impl AsyncWrite for PacketPipeWriter {
         if let Some(posts) = &this.budget {
             let used = state.body.len();
             let capacity = state.capacity;
+            let first = if used == 0 && accepted <= posts.first {
+                posts.first
+            } else {
+                FIRST_BODY_BYTES
+            };
             let target = (used + accepted)
-                .max(FIRST_BODY_BYTES)
+                .max(first)
                 .max(state.body.capacity().saturating_mul(2))
                 .min(capacity);
             if let Some(held) = state.reservation.as_mut() {
@@ -281,7 +309,7 @@ impl AsyncWrite for PacketPipeWriter {
                 // A cancelled poll must not get a grant while the writer
                 // is dormant. Wait for the minimum useful POST so a smaller
                 // follow-up write never waits for the previous input's size.
-                let minimum = FIRST_BODY_BYTES.min(capacity);
+                let minimum = posts.first.min(capacity);
                 let held = loop {
                     if let Some(wait) = &mut this.waiting {
                         remember(&mut state.writer, cx.waker());
@@ -442,6 +470,34 @@ mod tests {
     fn held(reader: &PacketPipeReader) -> usize {
         let state = lock(&reader.shared);
         state.body.capacity() + state.spare.capacity()
+    }
+
+    #[tokio::test]
+    async fn h3_small_requests_fit_beside_full_bulk_posts_and_release_on_cancel() {
+        for budget in [Budget::mobile(), Budget::low_memory()] {
+            let limit = budget.limit(Category::XhttpUpload);
+            let occupied = budget
+                .try_reserve(Category::XhttpUpload, limit - 32 * H3_SMALL_BODY)
+                .unwrap();
+            let (mut bulk, mut source) = h3_packet_pipe(CEILING, budget.clone());
+            let payload = vec![3; 128 << 10];
+            assert_eq!(bulk.write(&payload).await.unwrap(), H3_SMALL_BODY);
+            assert!(bulk.write(&payload).now_or_never().is_none());
+            let mut held = Vec::new();
+            for _ in 1..32 {
+                let (mut writer, mut reader) = h3_packet_pipe(CEILING, budget.clone());
+                writer.write_all(b"query").await.unwrap();
+                let (body, charge) = reader.take_reserved().await.unwrap();
+                assert_eq!(body, b"query");
+                assert_eq!(body.capacity(), H3_SMALL_BODY);
+                held.push((body, charge));
+            }
+            assert_eq!(budget.snapshot().used, limit);
+            drop((occupied, held));
+            bulk.write_all(&payload[H3_SMALL_BODY..]).await.unwrap();
+            assert_eq!(source.take_reserved().await.unwrap().0, payload);
+            assert_eq!(budget.snapshot().used, 0);
+        }
     }
 
     #[tokio::test]

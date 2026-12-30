@@ -49,7 +49,7 @@ use super::request::{
 };
 use super::session::{generate_session_id, XhttpSessionIdError};
 use super::uplink_pipe::{
-    packet_pipe, packet_pipe_with_budget, Packet, PacketPipeReader, PostReservation,
+    h3_packet_pipe, packet_pipe, packet_pipe_with_budget, Packet, PacketPipeReader, PostReservation,
 };
 use crate::mobile_budget::Budget;
 use crate::{
@@ -860,7 +860,9 @@ impl XhttpTransport {
             .clamp(PACKET_RESPONSE_CAP_FALLBACK, MAX_PACKET_RESPONSE_TASKS);
         let budget = &self.xmux.h2_settings.budget;
         let mobile = budget.is_mobile() && self.http_version != XhttpHttpVersion::Http1;
-        let (uplink, worker_input) = if mobile {
+        let (uplink, worker_input) = if mobile && self.http_version == XhttpHttpVersion::Http3 {
+            h3_packet_pipe(max_packet, budget.clone())
+        } else if mobile {
             packet_pipe_with_budget(max_packet, Some(budget.clone()))
         } else {
             packet_pipe(max_packet)
@@ -3267,7 +3269,24 @@ struct H3Checkout {
     activity: ConnectionActivityLease,
 }
 
+// QUIC's send window is per connection, held until its driver exits.
+// Prefer already funded POSTs to opening a new, credit-starved sender.
+// Small control requests need no extra credit and prefer fewer siblings.
+fn h3_post_rank(window: u64, active: usize, body: usize) -> (u64, std::cmp::Reverse<usize>) {
+    let useful = window.min(body as u64);
+    (useful / (active as u64 + 1), std::cmp::Reverse(active))
+}
+
 impl H3Pool {
+    fn mobile_timeout(&self) -> Duration {
+        self.idle_timeout
+            .min(Duration::from_secs(if self.budget.is_low_memory() {
+                1
+            } else {
+                2
+            }))
+    }
+
     // Packet-up starts a new POST as soon as the previous body is sent.
     // Reuse a warm connection while its status is pending, but only when
     // the peer can open the real request stream immediately. A blocked
@@ -3286,8 +3305,11 @@ impl H3Pool {
         XhttpTransportError,
     > {
         if self.budget.is_mobile() {
-            let busy = {
+            let candidate = {
                 let state = self.state.lock().await;
+                let now = (self.clock)();
+                let timeout = self.mobile_timeout();
+                let max_active = if self.budget.is_low_memory() { 2 } else { 4 };
                 state
                     .connections
                     .iter()
@@ -3302,14 +3324,38 @@ impl H3Pool {
                             )
                         }) && entry.client.is_live()
                     })
-                    .min_by_key(|entry| entry.lifecycle.active())
-                    .filter(|entry| entry.lifecycle.active() == 1)
-                    .map(|entry| H3Checkout {
-                        client: entry.client.clone(),
-                        activity: entry.lifecycle.checkout(),
+                    .filter_map(|entry| {
+                        let active = entry.lifecycle.active();
+                        if active >= max_active
+                            || (active == 0
+                                && (!entry.client.reusable_after_idle()
+                                    || entry.lifecycle.idle_for(now) >= timeout))
+                        {
+                            return None;
+                        }
+                        Some((entry, active))
+                    })
+                    .max_by_key(|(entry, active)| {
+                        h3_post_rank(entry.client.packet_send_window(), *active, body.len())
+                    })
+                    .map(|(entry, active)| {
+                        (
+                            H3Checkout {
+                                client: entry.client.clone(),
+                                activity: entry.lifecycle.checkout(),
+                            },
+                            active,
+                        )
                     })
             };
-            if let Some(checkout) = busy {
+            if let Some((checkout, active)) = candidate {
+                if active == 0 {
+                    let (upload, response) = checkout
+                        .client
+                        .start_with_packet(request, Some(body))
+                        .await?;
+                    return Ok((upload, response, checkout.activity));
+                }
                 if let Some((upload, response)) = checkout
                     .client
                     .try_paired_packet(request.clone(), body.clone())
@@ -3418,13 +3464,7 @@ impl H3Pool {
     ) -> Result<H3Checkout, XhttpTransportError> {
         let admission = H3Slots::for_core(&self.budget);
         let slots = admission.for_leg(leg);
-        let timeout = self
-            .idle_timeout
-            .min(Duration::from_secs(if self.budget.is_low_memory() {
-                1
-            } else {
-                2
-            }));
+        let timeout = self.mobile_timeout();
         let deadline = tokio::time::sleep(Duration::from_secs(10));
         // Keep our queue position when an unrelated stream finishes. If a
         // matching member becomes reusable while we are waiting for TLS
@@ -3774,6 +3814,15 @@ mod packet_buffer_tests {
             assert_eq!(budget.snapshot().used, 0);
             assert_eq!(budget.snapshot().peak, ceiling);
         }
+    }
+
+    #[test]
+    fn h3_post_selection_uses_paid_credit_without_delaying_small_requests() {
+        let bulk = 256 << 10;
+        assert!(h3_post_rank(256 << 10, 1, bulk) > h3_post_rank(4 << 10, 0, bulk));
+        assert!(h3_post_rank(128 << 10, 0, bulk) > h3_post_rank(256 << 10, 1, bulk));
+        assert!(h3_post_rank(4 << 10, 0, 100) > h3_post_rank(256 << 10, 1, 100));
+        assert!(h3_post_rank(4 << 10, 1, 0) > h3_post_rank(256 << 10, 2, 0));
     }
 
     #[tokio::test]

@@ -2307,7 +2307,10 @@ async fn mobile_h3_packet_upload_and_stalled_download_are_independent() {
 #[tokio::test]
 async fn mobile_packet_posts_probe_peer_capacity_before_sending_headers() {
     use xray_transport::mobile_budget::Budget;
-    for (limit, expected) in [(1, 3), (2, 2)] {
+    // Keep every status outstanding. Four POSTs need four, two, two or
+    // one upload connection as the peer raises its bidi stream limit.
+    // The persistent GET always has its own independent connection.
+    for (limit, expected) in [(1, 5), (2, 3), (3, 3), (4, 2)] {
         let budget = Budget::mobile();
         let (tls, addr, server) = server_with_transport_options(None, Some(limit), None).await;
         let dials = Arc::new(AtomicUsize::new(0));
@@ -2324,7 +2327,7 @@ async fn mobile_packet_posts_probe_peer_capacity_before_sending_headers() {
                 .await
                 .unwrap();
             let mut waiting = Vec::new();
-            for payload in [b"abcd", b"efgh"] {
+            for payload in [b"abcd", b"efgh", b"ijkl", b"mnop"] {
                 flow.write_all(payload).await.unwrap();
                 let (post, mut upload) = server.accept().await;
                 assert_eq!(post.method(), Method::POST);

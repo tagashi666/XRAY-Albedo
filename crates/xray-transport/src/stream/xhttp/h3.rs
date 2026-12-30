@@ -1132,14 +1132,16 @@ impl MobileCredit {
         if target <= *current {
             return wanted.min(*current);
         }
-        // A POST must drain for its application stream to make progress.
-        // Leave it a small first flight from the independent upload pool
-        // even if sustained downloads latched the internal high mark.
+        // The first flight comes from the independently reserved POST
+        // pool. The initial VLESS header can be much smaller than the
+        // first body, and may have already earned a partial grant. Let
+        // the connection finish that share under automatic pressure.
+        // Never tap surplus, override a host warning or grow at 7/8 load.
         let target = if self.budget.under_pressure() {
-            if !send || *current != MOBILE_INITIAL_SEND || !self.budget.permits_small_opening() {
+            if !send || *current >= post || !self.budget.permits_small_opening() {
                 return *current;
             }
-            target.min(32 << 10)
+            target.min(post)
         } else {
             target
         };
@@ -1713,6 +1715,11 @@ impl Drop for H3ConnectionDriver {
 }
 
 impl H3Client {
+    /// Connection credit already paid for until the QUIC driver exits.
+    pub(super) fn packet_send_window(&self) -> u64 {
+        self.driver.send_window.window.load(Ordering::Relaxed)
+    }
+
     pub(super) async fn try_paired_get(
         &self,
         request: Request<()>,
@@ -3554,8 +3561,9 @@ mod mobile_tests {
             let allowed = if budget.is_low_memory() {
                 MOBILE_INITIAL_SEND
             } else {
-                32 << 10
+                MOBILE_INITIAL_SEND + (64 << 10)
             };
+            assert_eq!(posts.grant(true, 12 << 10), allowed.min(12 << 10));
             assert_eq!(posts.grant(true, 128 << 10), allowed);
             assert_eq!(posts.grant(true, 128 << 10), allowed);
             budget.set_pressure(true);
@@ -3565,6 +3573,36 @@ mod mobile_tests {
             budget.set_pressure(false);
             assert_eq!(budget.snapshot().used, 0);
         }
+    }
+
+    #[test]
+    fn pressured_h3_uploaders_share_the_reserved_pool_and_keep_dial_room() {
+        let budget = Budget::mobile();
+        let open = || MobileCredit::new(budget.clone(), MOBILE_INITIAL_CREDIT).unwrap();
+        let mut clients: Vec<_> = (0..mobile_connection_limit(&budget))
+            .map(|_| open())
+            .collect();
+        let _tcp = budget.try_reserve(Category::TunTcp, 12 << 20).unwrap();
+        let _bodies = budget.try_reserve(Category::XhttpUpload, 3 << 20).unwrap();
+        assert!(budget.under_pressure());
+        let surplus = clients[0].pool.surplus.available_permits();
+        for client in clients.iter_mut().take(32) {
+            assert_eq!(client.grant(true, 12 << 10), 12 << 10);
+            assert_eq!(
+                client.grant(true, 128 << 10),
+                MOBILE_INITIAL_SEND + (64 << 10)
+            );
+        }
+        assert_eq!(clients[32].grant(true, 128 << 10), MOBILE_INITIAL_SEND);
+        assert_eq!(clients[0].pool.surplus.available_permits(), surplus);
+        assert_eq!(budget.snapshot().denied, 0);
+        clients.pop();
+        clients.push(open());
+        let _extra = budget.try_reserve(Category::XhttpUpload, 1 << 20).unwrap();
+        let _other = budget.try_reserve(Category::Grpc, 128 << 10).unwrap();
+        assert!(!budget.permits_small_opening());
+        clients.remove(0);
+        assert_eq!(clients[32].grant(true, 128 << 10), MOBILE_INITIAL_SEND);
     }
 
     #[test]
