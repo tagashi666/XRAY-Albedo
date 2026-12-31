@@ -1726,6 +1726,7 @@ impl StreamUnread {
             let effective = state.effective();
             let growth = room.saturating_sub(effective) / 2;
             let mobile_xhttp = self.connection.gate.growth.as_ref().filter(|_| max > 0);
+            let mut awaiting_drain = false;
             let estimate = if let Some(pool) = mobile_xhttp {
                 // Only readers that consume more than a short response
                 // compete for the bulk allowance. Count them until reset
@@ -1746,12 +1747,17 @@ impl StreamUnread {
                     // reader, an opening, or another bulk flow keeps the
                     // ordinary ceiling. No credit bypasses gate.grant().
                     const SHARED: usize = 3 << 20;
-                    let ceiling = if active == 1
+                    let long_path = active == 1
                         && effective >= SHARED
+                        && effective < max.min(pool.initial + share)
                         && state.ran_dry
-                        && state.unread == 0
-                        && state.withheld == 0
-                    {
+                        && state.withheld == 0;
+                    // A read can cross the full-window mark a few bytes
+                    // before the queue drains. Keep its progress until
+                    // an actual drain within this growth interval, rather
+                    // than requiring the two boundaries to coincide.
+                    awaiting_drain = long_path && state.unread != 0;
+                    let ceiling = if long_path && !awaiting_drain {
                         max
                     } else {
                         max.min(SHARED)
@@ -1778,7 +1784,8 @@ impl StreamUnread {
                         .load
                         .fetch_add(grant, Ordering::Relaxed);
                 }
-            } else if state.ran_dry
+            } else if !awaiting_drain
+                && state.ran_dry
                 && state.taken_since_growth >= effective
                 && now.saturating_duration_since(state.growth_from) <= GROW_WITHIN
             {
@@ -2452,6 +2459,38 @@ mod tests {
             drop(first);
             assert_eq!(pool.available.load(Ordering::Relaxed), extra);
         }
+    }
+
+    #[test]
+    fn lone_xhttp_reader_can_drain_after_crossing_the_shared_window() {
+        let limit = 9 << 20;
+        let extra = (limit - limit / 8) - 28 * (1 << 16);
+        let gate = ReadGate::mobile(limit - limit / 8, PROTOCOL_WINDOW, extra);
+        let max = 4 << 20;
+        let conn = ConnectionStreams::with_stream_windows(gate.clone(), limit, max);
+        let stream = conn.register(1);
+        let mut window = PROTOCOL_WINDOW + stream.opening_grant();
+        while window < 3 << 20 {
+            conn.received(1, window);
+            let grant = stream.consumed(window).1;
+            assert_ne!(grant, 0);
+            window += grant;
+        }
+        assert_eq!(window, 3 << 20);
+        stream.ran_dry();
+        conn.received(1, window);
+        assert_eq!(stream.consumed(window - 1), (window - 1, 0));
+        conn.received(1, 1);
+        assert_eq!(stream.consumed(1), (1, 0), "the queue still holds a byte");
+        assert_eq!(stream.consumed(1), (1, max as usize - window));
+        assert_eq!(gate.unread(), 0);
+        let pool = gate.growth.as_ref().unwrap();
+        assert_eq!(
+            pool.available.load(Ordering::Relaxed),
+            extra - (max as usize - PROTOCOL_WINDOW)
+        );
+        drop(stream);
+        assert_eq!(pool.available.load(Ordering::Relaxed), extra);
     }
 
     #[test]

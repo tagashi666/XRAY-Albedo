@@ -1530,6 +1530,9 @@ pub struct H2ResponseBody {
 /// process footprint on a phone profile, as measured on macOS. Frames copied end to end into
 /// blocks of one size need fewer allocations, which the allocator reuses.
 const RECEIVED_BLOCK_SIZE: usize = 16 * 1024;
+/// A batch of tiny DATA frames triggers compaction by frame count long
+/// before it needs a full block. Keep only the first such block small.
+const SHORT_BLOCK_SIZE: usize = 1024;
 
 /// A pending read and the compactor never poll one receive stream
 /// concurrently. The handoff happens only inside the spawned task, under
@@ -1575,13 +1578,27 @@ impl Drop for ReceiveDrain {
 #[derive(Debug, Default)]
 struct ReceivedBody {
     inline: Option<RecvStream>,
-    /// The first frame and sealed blocks. A burst of many tiny DATA
-    /// frames must not retain a separate queue entry per frame.
-    chunks: VecDeque<Bytes>,
-    /// Unsealed tail, readable immediately even before the block is full.
-    block: BytesMut,
+    data: ReceivedData,
     end: Option<ReceivedEnd>,
     reader: Option<Waker>,
+}
+
+/// An inline reader can leave at most one partial frame. Keep that
+/// slice directly, without allocating a queue that would stay with the
+/// stream after the caller reads the rest of the frame.
+#[derive(Debug)]
+enum ReceivedData {
+    Single(Bytes),
+    Buffered {
+        chunks: VecDeque<Bytes>,
+        block: BytesMut,
+    },
+}
+
+impl Default for ReceivedData {
+    fn default() -> Self {
+        Self::Single(Bytes::new())
+    }
 }
 
 impl ReceivedBody {
@@ -1651,21 +1668,36 @@ impl ReceivedBody {
     /// Queues a frame for the reader. One that has to wait behind others is
     /// copied out of h2's read buffer, end to end into shared blocks.
     fn push(&mut self, chunk: Bytes) {
-        if self.chunks.is_empty() && self.block.is_empty() {
-            self.chunks.push_back(chunk);
-            return;
+        if let ReceivedData::Single(first) = &mut self.data {
+            if first.is_empty() {
+                *first = chunk;
+                return;
+            }
+            let mut chunks = VecDeque::new();
+            let mut block = BytesMut::new();
+            if first.len() + chunk.len() <= SHORT_BLOCK_SIZE {
+                // Release the first frame's parser page too. In particular
+                // a burst of 64 single-byte frames needs no deque at all.
+                block = BytesMut::with_capacity(SHORT_BLOCK_SIZE);
+                block.extend_from_slice(first);
+            } else {
+                chunks.push_back(std::mem::take(first));
+            }
+            self.data = ReceivedData::Buffered { chunks, block };
         }
+        let ReceivedData::Buffered { chunks, block } = &mut self.data else {
+            unreachable!()
+        };
         let mut data = &chunk[..];
         while !data.is_empty() {
-            if self.block.capacity() == 0 {
-                self.block = BytesMut::with_capacity(RECEIVED_BLOCK_SIZE);
+            if block.capacity() == 0 {
+                *block = BytesMut::with_capacity(RECEIVED_BLOCK_SIZE);
             }
-            let take = (self.block.capacity() - self.block.len()).min(data.len());
-            self.block.extend_from_slice(&data[..take]);
+            let take = (block.capacity() - block.len()).min(data.len());
+            block.extend_from_slice(&data[..take]);
             data = &data[take..];
-            if self.block.len() == self.block.capacity() {
-                self.chunks
-                    .push_back(std::mem::take(&mut self.block).freeze());
+            if block.len() == block.capacity() {
+                chunks.push_back(std::mem::take(block).freeze());
             }
         }
     }
@@ -1673,37 +1705,52 @@ impl ReceivedBody {
     /// Drain one batch under a single lock. A partial read leaves the
     /// remaining bytes visible to the reset handler, including the tail.
     fn read_into(&mut self, output: &mut ReadBuf<'_>) -> usize {
+        let (chunks, block) = match &mut self.data {
+            ReceivedData::Single(head) => {
+                if head.is_empty() {
+                    return 0;
+                }
+                let take = head.len().min(output.remaining());
+                output.put_slice(&head[..take]);
+                if take == head.len() {
+                    *head = Bytes::new();
+                } else {
+                    head.advance(take);
+                }
+                return take;
+            }
+            ReceivedData::Buffered { chunks, block } => (chunks, block),
+        };
         let before = output.remaining();
         while output.remaining() > 0 {
-            if let Some(chunk) = self.chunks.front_mut() {
+            if let Some(chunk) = chunks.front_mut() {
                 let take = chunk.len().min(output.remaining());
                 output.put_slice(&chunk[..take]);
                 if take == chunk.len() {
-                    self.chunks.pop_front();
+                    chunks.pop_front();
                 } else {
                     chunk.advance(take);
                 }
-            } else if !self.block.is_empty() {
-                let take = self.block.len().min(output.remaining());
-                output.put_slice(&self.block[..take]);
-                if take == self.block.len() {
-                    self.block = BytesMut::new();
-                } else {
-                    self.block.advance(take);
-                }
-                break;
             } else {
+                let take = block.len().min(output.remaining());
+                output.put_slice(&block[..take]);
+                block.advance(take);
                 break;
             }
+        }
+        if chunks.is_empty() && block.is_empty() {
+            self.data = ReceivedData::default();
         }
         before - output.remaining()
     }
 
     fn discard(&mut self) -> usize {
-        let count = self.block.len() + self.chunks.iter().map(Bytes::len).sum::<usize>();
-        self.chunks = VecDeque::new();
-        self.block = BytesMut::new();
-        count
+        match std::mem::take(&mut self.data) {
+            ReceivedData::Single(head) => head.len(),
+            ReceivedData::Buffered { chunks, block } => {
+                block.len() + chunks.iter().map(Bytes::len).sum::<usize>()
+            }
+        }
     }
 }
 
@@ -2189,6 +2236,10 @@ mod tests {
             body.read_exact(&mut first).await.unwrap();
             assert_eq!(first, *b"ab");
             assert_eq!(gate.unread(), 4);
+            assert!(matches!(
+                &lock_received(body.received.as_ref().unwrap()).data,
+                ReceivedData::Single(head) if head.as_ref() == b"cdef"
+            ));
             for i in 0..40 {
                 send.send_data(Bytes::from(vec![i]), false).unwrap();
             }
@@ -2389,6 +2440,36 @@ mod tests {
     }
 
     #[test]
+    fn short_compacted_burst_releases_the_parser_and_stays_small() {
+        let mut body = ReceivedBody::default();
+        let page = Bytes::from(vec![b'x'; RECEIVED_BLOCK_SIZE]);
+        body.push(page.slice(..1));
+        let mut expected = vec![b'x'];
+        for i in 1..64 {
+            body.push(Bytes::from(vec![i]));
+            expected.push(i);
+        }
+        assert!(page.is_unique());
+        let ReceivedData::Buffered { chunks, block } = &body.data else {
+            panic!("tiny frames should share one allocation")
+        };
+        assert_eq!(chunks.capacity(), 0);
+        assert_eq!(block.capacity(), SHORT_BLOCK_SIZE);
+        assert_eq!(&block[..], expected);
+
+        let mut bytes = vec![0; 31];
+        assert_eq!(body.read_into(&mut ReadBuf::new(&mut bytes)), 31);
+        assert_eq!(bytes, expected[..31]);
+        let next = vec![0x99; RECEIVED_BLOCK_SIZE + 10];
+        expected.extend_from_slice(&next);
+        body.push(Bytes::from(next));
+        let mut rest = vec![0; expected.len() - 31];
+        assert_eq!(body.read_into(&mut ReadBuf::new(&mut rest)), rest.len());
+        assert_eq!(rest, expected[31..]);
+        assert!(matches!(&body.data, ReceivedData::Single(b) if b.is_empty()));
+    }
+
+    #[test]
     fn waiting_frames_share_blocks_and_an_idle_body_keeps_none() {
         let mut body = ReceivedBody::default();
         let frames: Vec<Vec<u8>> = (0..6u8).map(|i| vec![i; 7 * 1024]).collect();
@@ -2397,21 +2478,27 @@ mod tests {
         }
         // The first frame passes through; the next five (35 KiB) are copied
         // end to end into two full 16 KiB blocks and an unsealed tail.
-        assert_eq!(body.chunks.len(), 3);
-        assert_eq!(body.chunks[1].len(), RECEIVED_BLOCK_SIZE);
-        assert_eq!(body.chunks[2].len(), RECEIVED_BLOCK_SIZE);
-        assert_eq!(body.block.len(), 3 * 1024);
+        let ReceivedData::Buffered { chunks, block } = &body.data else {
+            panic!("expected buffered frames")
+        };
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[1].len(), RECEIVED_BLOCK_SIZE);
+        assert_eq!(chunks[2].len(), RECEIVED_BLOCK_SIZE);
+        assert_eq!(block.len(), 3 * 1024);
         let mut bytes = vec![0; 48 * 1024];
         let mut output = ReadBuf::new(&mut bytes);
         assert_eq!(body.read_into(&mut output), 42 * 1024);
         assert_eq!(output.filled(), frames.concat());
-        assert_eq!(body.block.capacity(), 0, "an idle body holds no block");
+        assert!(matches!(&body.data, ReceivedData::Single(b) if b.is_empty()));
         // A frame larger than a block is split over blocks.
         body.push(Bytes::from_static(b"first"));
         body.push(Bytes::from(vec![9u8; 40 * 1024]));
-        assert_eq!(body.chunks.len(), 1 + 2);
-        assert_eq!(body.block.len(), 8 * 1024);
-        assert!(body.chunks.iter().all(|c| c.len() <= RECEIVED_BLOCK_SIZE));
+        let ReceivedData::Buffered { chunks, block } = &body.data else {
+            panic!("expected buffered frames")
+        };
+        assert_eq!(chunks.len(), 1 + 2);
+        assert_eq!(block.len(), 8 * 1024);
+        assert!(chunks.iter().all(|c| c.len() <= RECEIVED_BLOCK_SIZE));
     }
 
     #[test]
@@ -2421,7 +2508,13 @@ mod tests {
         for _ in 0..count {
             body.push(Bytes::from_static(b"x"));
         }
-        assert_eq!(body.chunks.len(), 3);
+        let ReceivedData::Buffered { chunks, block } = &body.data else {
+            panic!("expected buffered frames")
+        };
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), SHORT_BLOCK_SIZE);
+        assert_eq!(chunks[1].len(), RECEIVED_BLOCK_SIZE);
+        assert_eq!(block.len(), count - SHORT_BLOCK_SIZE - RECEIVED_BLOCK_SIZE);
         let mut bytes = vec![0; count - 30];
         let mut output = ReadBuf::new(&mut bytes);
         assert_eq!(body.read_into(&mut output), count - 30);
@@ -2435,8 +2528,7 @@ mod tests {
         body.push(Bytes::from(vec![0; RECEIVED_BLOCK_SIZE]));
         assert_eq!(body.discard(), 2 + RECEIVED_BLOCK_SIZE);
         assert_eq!(body.discard(), 0);
-        assert_eq!(body.block.capacity(), 0);
-        assert_eq!(body.chunks.capacity(), 0);
+        assert!(matches!(&body.data, ReceivedData::Single(b) if b.is_empty()));
     }
 
     fn config(window: Option<u32>) -> XhttpConfig {
