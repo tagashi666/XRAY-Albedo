@@ -634,11 +634,7 @@ impl H3QuicConfig {
         if !budget.is_mobile() {
             return;
         }
-        let max = if GrowthPool::for_core(budget).dedicated {
-            DEDICATED_RECEIVE_MAX
-        } else {
-            mobile_window_limit(budget)
-        };
+        let max = GrowthPool::for_core(budget).receive_max;
         let clamp = |initial: &mut u64, ceiling: &mut Option<u64>| {
             *ceiling = Some(ceiling.unwrap_or(*initial).min(max));
             *initial = (*initial).min(MOBILE_INITIAL_CREDIT);
@@ -989,12 +985,15 @@ const SHARED_BULK_WINDOW: u64 = 32 << 10;
 const MOBILE_INITIAL_SEND: u64 = 4 * 1024;
 const DEDICATED_SEND_MAX: u64 = 256 << 10;
 const DEDICATED_RECEIVE_MAX: u64 = 5632 << 10;
+const LOW_SINGLE_RECEIVE_MAX: u64 = 2 << 20;
+const LOW_SINGLE_SEND_MAX: u64 = 100 << 10;
 
-/// Use the dedicated split only on a fresh Mobile Core with one XHTTP/3
-/// outbound. The first user of the budget fixes its policy for its lifetime.
+/// Only a fresh Core with a single XHTTP/3 outbound can share its
+/// available bulk allowance this way. Both profiles protect every dial
+/// and their original upload pool. Never change a live Core's policy.
 #[doc(hidden)]
 pub fn configure_single_h3_outbound(budget: &Budget) {
-    if budget.is_mobile() && !budget.is_low_memory() {
+    if budget.is_mobile() {
         budget.shared(|| GrowthPool::new(budget, true));
     }
 }
@@ -1011,6 +1010,8 @@ pub(super) fn mobile_connection_limit(budget: &Budget) -> usize {
 // the remaining space, keep GETs and POSTs independently admissible.
 struct GrowthPool {
     dedicated: bool,
+    receive_max: u64,
+    send_max: u64,
     connections: usize,
     bulk_size: usize,
     quick: Arc<Semaphore>,
@@ -1031,8 +1032,13 @@ impl GrowthPool {
         // GETs for one-stream peers. The other 8 MiB fund downloads
         // (6 MiB) and POSTs (2 MiB). A dedicated outbound may use the
         // path's entire BDP on one stream. Fan-out protects 40 first
-        // shares and 24 larger follow-up grants. LowMemory is unchanged.
-        let (connections, downloads, bulk, uploads) = if budget.is_low_memory() {
+        // shares and 24 larger follow-up grants.
+        let (connections, downloads, bulk, uploads) = if budget.is_low_memory() && dedicated {
+            // Inside 5 MiB keep 160 x 12 KiB for handshakes, eight
+            // 20 KiB short grants and the same 800 KiB for uploads.
+            // That leaves 2240 KiB for all simultaneous bulk readers.
+            (160, 160 << 10, 2240 << 10, 800 << 10)
+        } else if budget.is_low_memory() {
             let part = limit / 8;
             (160, part * 5 / 4, part * 3 / 2, part * 5 / 4)
         } else if dedicated {
@@ -1043,8 +1049,15 @@ impl GrowthPool {
         let openings = connections * (MOBILE_INITIAL_CREDIT + MOBILE_INITIAL_SEND) as usize;
         let surplus = limit - openings - downloads - bulk - uploads;
         let pool = |size| Arc::new(Semaphore::new(size));
+        let (receive_max, send_max) = match (dedicated, budget.is_low_memory()) {
+            (true, true) => (LOW_SINGLE_RECEIVE_MAX, LOW_SINGLE_SEND_MAX),
+            (true, false) => (DEDICATED_RECEIVE_MAX, DEDICATED_SEND_MAX),
+            (false, _) => (mobile_window_limit(budget), 0),
+        };
         Arc::new(Self {
             dedicated,
+            receive_max,
+            send_max,
             connections,
             bulk_size: bulk,
             quick: pool(8),
@@ -1124,9 +1137,9 @@ impl MobileCredit {
                 64 << 10
             };
         let (pool, held, maximum) = if self.pool.dedicated && send {
-            (&self.pool.uploads, &mut self.upload, DEDICATED_SEND_MAX)
+            (&self.pool.uploads, &mut self.upload, self.pool.send_max)
         } else if self.pool.dedicated && !short {
-            let mut next = (*current * 2).clamp(128 << 10, DEDICATED_RECEIVE_MAX);
+            let mut next = (*current * 2).clamp(128 << 10, self.pool.receive_max);
             // A whole doubling near saturation can leave half the
             // readers one RTT behind for the life of the connection.
             // Each paid bulk grant owns one Arc after merge. Use that
@@ -1223,7 +1236,7 @@ struct XhttpSendWindow {
     // At most the in-flight fixed POST bodies on this QUIC connection.
     // A reply may be pending while the next POST is already transmitting.
     packet_bytes: AtomicU64,
-    dedicated: bool,
+    single_send_max: u64,
     mobile: Option<Arc<Mutex<MobileCredit>>>,
     window: AtomicU64,
     /// The activity period in which this connection last counted.
@@ -1245,9 +1258,9 @@ impl XhttpSendWindow {
         connection.set_send_window(initial);
         Self {
             packet_bytes: AtomicU64::new(0),
-            dedicated: mobile
+            single_send_max: mobile
                 .as_ref()
-                .is_some_and(|credit| lock_unpoisoned(credit).pool.dedicated),
+                .map_or(0, |credit| lock_unpoisoned(credit).pool.send_max),
             mobile,
             window: AtomicU64::new(initial),
             period: AtomicU64::new(0),
@@ -1278,7 +1291,7 @@ impl XhttpSendWindow {
             let cap = body_len
                 .unwrap_or(u64::MAX)
                 .saturating_add(MOBILE_INITIAL_SEND);
-            if cap <= current || (self.dedicated && current >= DEDICATED_SEND_MAX) {
+            if cap <= current || (self.single_send_max != 0 && current >= self.single_send_max) {
                 return;
             }
             let wanted = if current < 128 << 10 {
@@ -2018,7 +2031,9 @@ impl H3Client {
 
         let cancel = matches!(kind, ExchangeKind::Streaming).then(|| watch::channel(false).0);
         let packet_bytes = match kind {
-            ExchangeKind::Packet(bytes) if self.driver.send_window.dedicated => bytes as u64,
+            ExchangeKind::Packet(bytes) if self.driver.send_window.single_send_max != 0 => {
+                bytes as u64
+            }
             _ => 0,
         };
         if packet_bytes != 0 {
@@ -2918,7 +2933,7 @@ impl H3PacketUpload {
         let len = self.body.len();
         let expected = self.expected_content_length;
         let demand = || {
-            if window.dedicated {
+            if window.single_send_max != 0 {
                 Some(window.packet_bytes.load(Ordering::Relaxed).max(len as u64))
             } else {
                 expected
@@ -3974,16 +3989,63 @@ mod mobile_tests {
     }
 
     #[test]
-    fn dedicated_h3_policy_never_changes_a_live_or_low_memory_budget() {
+    fn dedicated_h3_policy_never_changes_a_live_budget() {
         for budget in [Budget::mobile(), Budget::low_memory()] {
-            if budget.is_low_memory() {
-                configure_single_h3_outbound(&budget);
-            }
             let pool = GrowthPool::for_core(&budget);
             configure_single_h3_outbound(&budget);
             assert!(Arc::ptr_eq(&pool, &GrowthPool::for_core(&budget)));
             assert!(!pool.dedicated);
         }
+    }
+
+    #[test]
+    fn low_memory_single_h3_keeps_all_dials_and_uploads_within_five_mib() {
+        let budget = Budget::low_memory();
+        configure_single_h3_outbound(&budget);
+        let pool = GrowthPool::for_core(&budget);
+        assert!(pool.dedicated);
+        assert_eq!(pool.connections, 160);
+        assert_eq!(pool.uploads.available_permits(), 800 << 10);
+        assert_eq!(pool.bulk.available_permits(), 2240 << 10);
+        assert_eq!(pool.surplus.available_permits(), 0);
+        let mut quic = H3QuicConfig {
+            chrome_parrot: true,
+            ..H3QuicConfig::default()
+        }
+        .populated()
+        .into_owned();
+        quic.apply_xhttp_limits(&budget);
+        assert_eq!(quic.max_stream_receive_window, Some(2 << 20));
+        assert_eq!(quic.max_connection_receive_window, Some(2 << 20));
+        assert_eq!(quic.initial_stream_receive_window, MOBILE_INITIAL_CREDIT);
+        let open = || MobileCredit::new(budget.clone(), MOBILE_INITIAL_CREDIT).unwrap();
+        let mut first = open();
+        budget.set_pressure(true);
+        assert_eq!(first.grant(false, 8 << 20), MOBILE_INITIAL_CREDIT);
+        assert_eq!(first.grant(true, 8 << 20), MOBILE_INITIAL_SEND);
+        budget.set_pressure(false);
+        for _ in 0..10 {
+            first.grant(false, 8 << 20);
+        }
+        assert_eq!(first.receive, 2 << 20);
+        let mut siblings: Vec<_> = (1..160).map(|_| open()).collect();
+        for post in siblings.iter_mut().take(8) {
+            assert_eq!(post.grant(true, 512 << 10), 100 << 10);
+        }
+        for short in siblings.iter_mut().skip(8).take(8) {
+            assert_eq!(short.short_response_grant(128 << 10), 28 << 10);
+        }
+        for other in &mut siblings {
+            other.grant(false, 8 << 20);
+            other.grant(true, 8 << 20);
+        }
+        assert_eq!(budget.snapshot().limit, 16 << 20);
+        assert_eq!(budget.snapshot().used, 5 << 20);
+        assert_eq!(budget.snapshot().denied, 0);
+        drop((first, siblings));
+        assert_eq!(budget.snapshot().used, 0);
+        assert_eq!(pool.bulk.available_permits(), 2240 << 10);
+        assert_eq!(pool.uploads.available_permits(), 800 << 10);
     }
 
     #[test]
