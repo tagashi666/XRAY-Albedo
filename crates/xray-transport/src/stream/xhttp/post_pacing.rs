@@ -170,7 +170,21 @@ impl Pacer {
             .store(new.clamp(MIN, MAX), Ordering::Relaxed);
     }
 
-    pub(super) fn body_limit(&self, first: bool) -> usize {
+    // A VLESS header and one or two MSS can already exceed CONTROL.
+    // The writer is free to fill the *next* body before the worker gets
+    // its first ticket. With a cold queue that body could be a megabyte,
+    // a size the pacer cannot take back or split after admission.
+    pub(super) fn pipe_limit(&self, last: usize, opening_bytes: u16) -> usize {
+        let opening = self.quic && opening_bytes < u16::MAX;
+        let limit = self.body_limit(opening || last <= CONTROL);
+        if opening && limit != usize::MAX {
+            limit.min(START / 8)
+        } else {
+            limit
+        }
+    }
+
+    fn body_limit(&self, first: bool) -> usize {
         let window = self.lane.window.load(Ordering::Relaxed);
         if window == 0
             || !self.long_path()
@@ -417,6 +431,42 @@ mod tests {
         assert!(!pacer.long_path());
         tokio::time::advance(EXPIRE).await;
         assert!(pacer.admit(32 << 10).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_long_h3_start_cannot_prebuild_a_bulk_body_before_other_tickets_arrive() {
+        for version in [XhttpHttpVersion::Http2, XhttpHttpVersion::Http3] {
+            let budget = Budget::mobile();
+            let pacer = Pacer::for_core(&budget, version).unwrap();
+            let (mut writer, mut reader) = mobile_packet_pipe(1 << 20, budget.clone());
+            writer.pacing = Some(pacer.clone());
+            let bytes = vec![0x4a; 256 << 10];
+            train(&pacer);
+            writer.write_all(&bytes[..2927]).await.unwrap();
+            assert_eq!(reader.take_reserved().await.unwrap().0, bytes[..2927]);
+            if version == XhttpHttpVersion::Http3 {
+                // Simulate the writer running before even the first admit().
+                for _ in 0..4 {
+                    assert_eq!(writer.write(&bytes).await.unwrap(), START / 8);
+                    assert!(writer.write(b"x").now_or_never().is_none());
+                    assert_eq!(reader.take_reserved().await.unwrap().0, bytes[..START / 8]);
+                }
+            }
+            assert_eq!(writer.write(&bytes).await.unwrap(), bytes.len());
+            assert_eq!(reader.take_reserved().await.unwrap().0, bytes);
+            drop((writer, reader));
+            assert_eq!(budget.snapshot().used, 0);
+        }
+    }
+
+    #[test]
+    fn short_rtt_and_unclassified_h3_writers_keep_the_full_configured_post() {
+        let p = Pacer::for_core(&Budget::mobile(), XhttpHttpVersion::Http3).unwrap();
+        assert_eq!(p.pipe_limit(4096, 4096), usize::MAX);
+        train(&p);
+        assert!(p.pipe_limit(4096, 4096) <= START / 8);
+        p.observe(true, LONG / 2);
+        assert_eq!(p.pipe_limit(4096, 4096), usize::MAX);
     }
 
     #[tokio::test]

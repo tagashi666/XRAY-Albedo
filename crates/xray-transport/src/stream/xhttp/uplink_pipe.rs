@@ -226,6 +226,7 @@ fn packet_pipe_with_opening(
         body: Vec::new(),
         spare: Vec::new(),
         last_body_len: 0,
+        opening_bytes: 0,
         staged: false,
         capacity: capacity.max(1),
         writer_closed: false,
@@ -257,6 +258,8 @@ struct State {
     spare: Vec<u8>,
     /// The length of the body taken last, which sizes the next one.
     last_body_len: usize,
+    /// Saturates once the worker has taken the first 64 KiB.
+    opening_bytes: u16,
     staged: bool,
     capacity: usize,
     /// The writer was shut down or dropped: what is left is the end.
@@ -355,7 +358,7 @@ impl AsyncWrite for PacketPipeWriter {
         let capacity = this.pacing.as_ref().map_or(state.capacity, |pacer| {
             state
                 .capacity
-                .min(pacer.body_limit(state.last_body_len <= 2048))
+                .min(pacer.pipe_limit(state.last_body_len, state.opening_bytes))
         });
         let staged = state.staged;
         let capacity = if staged {
@@ -565,6 +568,9 @@ impl PacketPipeReader {
         let body = std::mem::take(&mut state.body);
         let reservation = state.reservation.take();
         state.last_body_len = body.len();
+        state.opening_bytes = state
+            .opening_bytes
+            .saturating_add(u16::try_from(body.len()).unwrap_or(u16::MAX));
         state.staged = body.len() >= SUSTAINED_POST && !self.fill_delay.is_zero();
         self.fill_at = state.staged.then(|| Instant::now() + self.fill_delay);
         let writer = state.writer.take();
