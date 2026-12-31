@@ -1119,6 +1119,7 @@ struct MobileCredit {
     upload: Option<OwnedSemaphorePermit>,
     surplus: Option<OwnedSemaphorePermit>,
     send_surplus: Option<OwnedSemaphorePermit>,
+    send_wait: Option<tokio::time::Instant>,
     send: u64,
     receive: u64,
 }
@@ -1140,6 +1141,7 @@ impl MobileCredit {
             upload: None,
             surplus: None,
             send_surplus: None,
+            send_wait: None,
             send,
             receive,
         })
@@ -1152,7 +1154,7 @@ impl MobileCredit {
         let Ok(slot) = self.pool.quick.clone().try_acquire_owned() else {
             return self.receive;
         };
-        let received = self.grant_inner(false, wanted, true);
+        let received = self.grant_inner(false, wanted, true, false);
         if self.download.is_some() {
             self.quick = Some(slot);
         }
@@ -1174,10 +1176,36 @@ impl MobileCredit {
     }
 
     fn grant(&mut self, send: bool, wanted: u64) -> u64 {
-        self.grant_inner(send, wanted, false)
+        self.grant_inner(send, wanted, false, false)
     }
 
-    fn grant_inner(&mut self, send: bool, wanted: u64, short: bool) -> u64 {
+    // An upload-only long path may need more bytes in flight than the
+    // permanent POST share can cover. Only probe once that share is
+    // exhausted. Give racing GETs two minimum RTTs to become bulk readers.
+    // Previously issued credit stays charged through ACKs and teardown.
+    fn grant_upload(&mut self, wanted: u64, min_rtt: impl FnOnce() -> Duration) -> u64 {
+        let blocked = self.send >= MOBILE_INITIAL_SEND + MOBILE_POST_SHARE
+            && self
+                .pool
+                .send_surplus
+                .as_ref()
+                .is_some_and(|p| p.available_permits() == 0)
+            && self.pool.bulk.available_permits() == self.pool.bulk_size
+            && !self.budget.under_pressure();
+        let borrow = if blocked {
+            let rtt = min_rtt();
+            let now = tokio::time::Instant::now();
+            let since = *self.send_wait.get_or_insert(now);
+            rtt >= Duration::from_millis(90)
+                && now.saturating_duration_since(since) >= rtt.saturating_mul(2)
+        } else {
+            self.send_wait = None;
+            false
+        };
+        self.grant_inner(true, wanted, false, borrow)
+    }
+
+    fn grant_inner(&mut self, send: bool, wanted: u64, short: bool, borrow: bool) -> u64 {
         let current = if send {
             &mut self.send
         } else {
@@ -1262,7 +1290,7 @@ impl MobileCredit {
         // competing senders may all have observed the same headroom.
         // Take both permits before committing any change. An unsuccessful
         // reservation releases both, including on a racing host warning.
-        let send_permit = if send && *current >= post {
+        let send_permit = if send && *current >= post && !borrow {
             if let Some(cap) = &self.pool.send_surplus {
                 delta = delta.min(cap.available_permits() as u32);
                 if delta == 0 {
@@ -1421,11 +1449,10 @@ impl XhttpSendWindow {
             if cap <= current || (self.single_send_max != 0 && current >= self.single_send_max) {
                 return;
             }
-            let wanted = if current < 128 << 10 {
-                128 << 10
-            } else {
-                connection.stats().path.cwnd.saturating_mul(2).max(current)
-            };
+            let path = (current >= 128 << 10).then(|| connection.stats().path);
+            let wanted = path
+                .as_ref()
+                .map_or(128 << 10, |p| p.cwnd.saturating_mul(2).max(current));
             if wanted <= current {
                 return;
             }
@@ -1433,7 +1460,10 @@ impl XhttpSendWindow {
             // Publish credit under its lock, so the smaller grant never wins
             // a race with a later, larger grant.
             let mut credit = lock_unpoisoned(credit);
-            let target = credit.grant(true, wanted.min(cap));
+            let target = credit.grant_upload(wanted.min(cap), || {
+                path.as_ref()
+                    .map_or_else(|| connection.stats().path.min_rtt, |p| p.min_rtt)
+            });
             if target > self.window.load(Ordering::Relaxed) {
                 connection.set_send_window(target);
                 self.window.store(target, Ordering::Relaxed);
@@ -3997,6 +4027,48 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod mobile_tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn long_upload_borrows_only_after_get_grace_and_stops_on_competition() {
+        let budget = Budget::mobile();
+        let pool = GrowthPool::for_core(&budget);
+        let gate = pool.send_surplus.as_ref().unwrap();
+        let held = gate
+            .clone()
+            .try_acquire_many_owned(gate.available_permits() as u32)
+            .unwrap();
+        let mut writer = MobileCredit::new(budget.clone(), MOBILE_INITIAL_CREDIT).unwrap();
+        let long = || Duration::from_millis(120);
+        let first = MOBILE_INITIAL_SEND + MOBILE_POST_SHARE;
+        let before = pool.surplus.available_permits();
+        assert_eq!(writer.grant_upload(1 << 20, long), first);
+        assert_eq!(writer.grant_upload(1 << 20, long), first);
+        tokio::time::advance(Duration::from_millis(239)).await;
+        assert_eq!(writer.grant_upload(1 << 20, long), first);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            writer.grant_upload(1 << 20, || Duration::from_millis(40)),
+            first
+        );
+        let grown = writer.grant_upload(1 << 20, long);
+        assert_eq!(grown, first * 2);
+        assert_eq!(pool.surplus.available_permits(), before - first as usize);
+        let mut reader = MobileCredit::new(budget.clone(), MOBILE_INITIAL_CREDIT).unwrap();
+        reader.progressing_receive(1 << 20);
+        assert_eq!(writer.grant_upload(1 << 20, long), grown);
+        drop(reader);
+        assert_eq!(writer.grant_upload(1 << 20, long), grown);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        budget.set_pressure(true);
+        assert_eq!(writer.grant_upload(1 << 20, long), grown);
+        budget.set_pressure(false);
+        assert_eq!(writer.grant_upload(1 << 20, long), grown);
+        tokio::time::advance(Duration::from_millis(240)).await;
+        assert!(writer.grant_upload(1 << 20, long) > grown);
+        drop((writer, held));
+        assert_eq!(pool.surplus.available_permits(), before);
+        assert_eq!(budget.snapshot().used, 0);
+    }
 
     #[test]
     fn concurrent_mobile_posts_cannot_spend_the_readers_share_of_surplus() {
