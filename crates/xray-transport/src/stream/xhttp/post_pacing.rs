@@ -35,6 +35,7 @@ pub(super) struct Pacer {
     slow_until: AtomicU64,
     fast_until: AtomicU64,
     lane: Arc<Lane>,
+    quic: bool,
 }
 
 #[derive(Default)]
@@ -42,6 +43,10 @@ struct Lane {
     // Zero disables both pacing and the provisional body limit.
     window: AtomicUsize,
     outstanding: AtomicUsize,
+    // Unlike outstanding, this excludes the FIFO and includes bodies
+    // whose HTTP status has not arrived yet, even after the final DATA.
+    submitted: AtomicUsize,
+    returned: tokio::sync::Notify,
     state: Mutex<Feedback>,
     // FIFO waiters own no slot in advance. Cancelling one cannot leave
     // a virtual train of cancelled requests ahead of a live upload.
@@ -72,6 +77,7 @@ impl Pacer {
             slow_until: AtomicU64::new(0),
             fast_until: AtomicU64::new(0),
             lane,
+            quic: version == XhttpHttpVersion::Http3,
         }))
     }
 
@@ -124,6 +130,17 @@ impl Pacer {
         if !self.long_path() {
             return;
         }
+        // Long, continuous uploads need not have another control request.
+        // Do not suddenly drop all pacing ten seconds into a slow transfer.
+        // A fast control response still clears only its own route.
+        if self.quic && elapsed >= LONG {
+            state.last = Some(now);
+            self.slow_until.store(
+                (now.saturating_duration_since(self.origin).as_millis() as u64)
+                    .saturating_add(EXPIRE.as_millis() as u64),
+                Ordering::Relaxed,
+            );
+        }
         let old = self.lane.window.load(Ordering::Relaxed);
         if self.lane.outstanding.load(Ordering::Relaxed) < PARALLEL
             || old == 0
@@ -135,7 +152,12 @@ impl Pacer {
         }
         // Probe spare bandwidth once per two round trips. Back off when
         // successful requests spend a further round trip in queues.
-        let new = if elapsed >= base * 2 {
+        // A single fast completion amid a queue of unacknowledged
+        // uploads must not multiply the send rate on every sample.
+        let backed_up = self.quic
+            && self.lane.outstanding.load(Ordering::Relaxed) >= PARALLEL * 2
+            && self.lane.submitted.load(Ordering::Relaxed) > old * 2;
+        let new = if elapsed >= base * 2 || backed_up {
             old * 3 / 4
         } else if elapsed < base + base / 2 {
             old + old / 2
@@ -165,6 +187,7 @@ impl Pacer {
             return Some(Receipt {
                 pacer: self.clone(),
                 short: true,
+                submitted: 0,
             });
         }
         if self.lane.window.load(Ordering::Relaxed) == 0 || !self.long_path() {
@@ -174,11 +197,12 @@ impl Pacer {
         let receipt = Receipt {
             pacer: self.clone(),
             short: false,
+            submitted: 0,
         };
         // Include pending responses, but never block on a status. The
         // next ticket expires in bounded time even if a peer stalls.
         let mut next = self.lane.next.lock().await;
-        let spacing = {
+        let (spacing, base, window) = {
             let mut state = self.lane.state.lock().unwrap_or_else(|e| e.into_inner());
             self.expire(&mut state, Instant::now());
             let window = self.lane.window.load(Ordering::Relaxed);
@@ -191,29 +215,64 @@ impl Pacer {
             }
             if self.lane.outstanding.load(Ordering::Relaxed) < PARALLEL {
                 *next = None;
-                return Some(receipt);
+                return Some(receipt.submit(bytes));
             }
             let delay = state.base.unwrap_or(LONG);
-            delay
+            let spacing = delay
                 .mul_f64((bytes as f64 + 512.0) / window as f64)
-                .min(delay / 2)
+                .min(delay / 2);
+            (spacing, delay, window)
         };
         if let Some(at) = *next {
             if at > Instant::now() {
                 tokio::time::sleep_until(at).await;
             }
         }
+        // QUIC has independently paced connections. Even with paced
+        // starts their pending bodies can add up to many flights across
+        // a single mobile link. Only the FIFO head waits. A missing
+        // status must never block all other connections, so allow a
+        // probe on a bounded deadline even if no credit is returned.
+        if self.quic && self.lane.outstanding.load(Ordering::Relaxed) >= PARALLEL * 2 {
+            self.wait_for_flight(window, base).await;
+        }
         *next = Some(Instant::now() + spacing);
-        Some(receipt)
+        Some(receipt.submit(bytes))
+    }
+
+    async fn wait_for_flight(&self, window: usize, base: Duration) {
+        let cap = window.saturating_add(window / 2).max(96 << 10);
+        let deadline = Instant::now() + base / 4;
+        loop {
+            let returned = self.lane.returned.notified();
+            if self.lane.submitted.load(Ordering::Acquire) < cap
+                || Instant::now() >= deadline
+                || tokio::time::timeout_at(deadline, returned).await.is_err()
+            {
+                return;
+            }
+        }
     }
 }
 
 pub(super) struct Receipt {
     pacer: Arc<Pacer>,
     short: bool,
+    submitted: usize,
 }
 
 impl Receipt {
+    fn submit(mut self, bytes: usize) -> Self {
+        if self.pacer.quic {
+            self.pacer
+                .lane
+                .submitted
+                .fetch_add(bytes, Ordering::Relaxed);
+            self.submitted = bytes;
+        }
+        self
+    }
+
     pub(super) fn complete(self, elapsed: Duration) {
         self.pacer.observe(self.short, elapsed);
     }
@@ -221,6 +280,13 @@ impl Receipt {
 
 impl Drop for Receipt {
     fn drop(&mut self) {
+        if self.submitted != 0 {
+            self.pacer
+                .lane
+                .submitted
+                .fetch_sub(self.submitted, Ordering::Release);
+            self.pacer.lane.returned.notify_one();
+        }
         if !self.short {
             self.pacer.lane.outstanding.fetch_sub(1, Ordering::Relaxed);
         }
@@ -304,6 +370,53 @@ mod tests {
         assert!(pacer.body_limit(false) > START * 3 / 4 / 8);
         drop(pending);
         assert_eq!(pacer.lane.outstanding.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submitted_flights_exclude_waiters_wake_on_abort_and_allow_timed_probes() {
+        let pacer = Pacer::for_core(&Budget::mobile(), XhttpHttpVersion::Http3).unwrap();
+        train(&pacer);
+        let mut pending = Vec::new();
+        for _ in 0..10 {
+            pending.push(pacer.admit(24 << 10).await.unwrap());
+        }
+        let held = || pacer.lane.submitted.load(Ordering::Relaxed);
+        assert_eq!(held(), 240 << 10);
+        tokio::time::advance(Duration::from_millis(40)).await;
+        assert!(pacer.admit(16 << 10).now_or_never().is_none());
+        assert_eq!(held(), 240 << 10);
+        assert_eq!(pacer.lane.outstanding.load(Ordering::Relaxed), 10);
+        let start = Instant::now();
+        let probe = pacer.admit(16 << 10).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(30));
+        assert_eq!(held(), 256 << 10);
+        tokio::time::advance(Duration::from_millis(20)).await;
+        let ticket = pacer.admit(16 << 10);
+        tokio::pin!(ticket);
+        assert!(futures_util::poll!(&mut ticket).is_pending());
+        assert!(pacer.admit(CONTROL).now_or_never().unwrap().is_some());
+        assert_eq!(held(), 256 << 10);
+        pending.truncate(7);
+        let next = ticket.now_or_never().unwrap().unwrap();
+        assert_eq!(held(), 200 << 10);
+        drop((pending, probe, next));
+        assert_eq!(held(), 0);
+        assert_eq!(pacer.lane.outstanding.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_bulk_progress_keeps_classification_but_cannot_reenable_after_a_fast_control() {
+        let pacer = Pacer::for_core(&Budget::mobile(), XhttpHttpVersion::Http3).unwrap();
+        train(&pacer);
+        tokio::time::advance(EXPIRE / 2).await;
+        pacer.observe(false, LONG);
+        tokio::time::advance(EXPIRE / 2).await;
+        assert!(pacer.long_path());
+        pacer.observe(true, LONG / 2);
+        pacer.observe(false, LONG * 3);
+        assert!(!pacer.long_path());
+        tokio::time::advance(EXPIRE).await;
+        assert!(pacer.admit(32 << 10).await.is_none());
     }
 
     #[tokio::test]

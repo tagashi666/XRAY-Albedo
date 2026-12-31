@@ -1416,7 +1416,10 @@ impl XhttpSendWindow {
     }
 
     fn packet_demand(&self, len: usize, expected: Option<u64>) -> Option<u64> {
-        if self.overlap_limit == 0 {
+        // A train of small, independently paced bodies is not demand
+        // for a larger persistent window. In particular do not turn
+        // queued statuses on a slow route into new send credit.
+        if self.overlap_limit == 0 || (self.overlap_limit == MOBILE_POST_SHARE && len < 32 << 10) {
             return expected;
         }
         let pending = self.packet_bytes.load(Ordering::Relaxed);
