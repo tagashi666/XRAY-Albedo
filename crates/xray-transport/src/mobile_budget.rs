@@ -53,16 +53,79 @@ pub struct Snapshot {
 struct State {
     counters: Snapshot,
     warning: bool,
+    #[cfg(any(target_os = "ios", test))]
+    process: ProcessHeadroom,
     waiting: VecDeque<Request>,
 }
 
+// This signal covers the entire iOS process, including the host, TLS,
+// stacks and allocator overhead outside our byte counters. Only keep
+// a pressure *state*, never use a previous byte reading to grant credit.
+#[cfg(any(target_os = "ios", test))]
+#[derive(Debug, Default)]
+struct ProcessHeadroom {
+    sampled: Option<std::time::Instant>,
+    activity: usize,
+    supported: bool,
+    low: bool,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl ProcessHeadroom {
+    fn sample(&mut self, now: std::time::Instant, bytes: usize, available: impl FnOnce() -> usize) {
+        self.activity = self.activity.saturating_add(bytes);
+        // No idle timer. Check again on an allocation burst or on the
+        // next reservation after a pause, not for each packet.
+        if self.activity < MIB
+            && self.sampled.is_some_and(|then| {
+                now.saturating_duration_since(then) < std::time::Duration::from_millis(100)
+            })
+        {
+            return;
+        }
+        self.sampled = Some(now);
+        self.activity = 0;
+        let free = available();
+        // Non-app hosts may always report zero. Once a usable reading
+        // was seen, zero can mean the limit has already been reached.
+        self.supported |= free != 0;
+        self.low = self.supported
+            && if self.low {
+                free < 12 * MIB
+            } else {
+                free <= 8 * MIB
+            };
+    }
+}
+
 impl State {
+    fn constrained(&self) -> bool {
+        #[cfg(any(target_os = "ios", test))]
+        if self.process.low {
+            return true;
+        }
+        self.warning
+    }
+
+    #[cfg(target_os = "ios")]
+    fn sample_headroom(&mut self, bytes: usize) {
+        unsafe extern "C" {
+            fn os_proc_available_memory() -> usize;
+        }
+        self.process.sample(std::time::Instant::now(), bytes, || {
+            // SAFETY: os/proc.h declares a parameterless size_t function
+            // available since iOS 13. The Apple SDK targets iOS 15+.
+            unsafe { os_proc_available_memory() }
+        });
+    }
+
     fn update(&mut self) -> bool {
+        let constrained = self.constrained();
         let c = &mut self.counters;
         let old = c.pressure;
         c.peak = c.peak.max(c.used);
         // Hysteresis keeps transport policies stable around the high mark.
-        c.pressure = self.warning
+        c.pressure = constrained
             || if c.pressure {
                 c.used > c.limit / 2
             } else {
@@ -186,7 +249,13 @@ impl Budget {
     pub(crate) fn permits_small_opening(&self) -> bool {
         let state = self.0.state.lock().unwrap();
         let c = &state.counters;
-        !state.warning && (!c.pressure || (!self.is_low_memory() && c.used < c.limit - c.limit / 8))
+        !state.constrained()
+            && (!c.pressure || (!self.is_low_memory() && c.used < c.limit - c.limit / 8))
+    }
+
+    pub(crate) fn upload_snapshot(&self) -> (Snapshot, bool) {
+        let state = self.0.state.lock().unwrap();
+        (state.counters, state.constrained())
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -257,16 +326,23 @@ impl Budget {
             return true;
         }
         let mut s = self.0.state.lock().unwrap();
+        #[cfg(target_os = "ios")]
+        s.sample_headroom(bytes);
         // Recheck the optional step while holding the accounting lock. A
         // host warning can arrive between sampling and taking the credit.
         if let Some(step) = pressure_step {
             let c = &s.counters;
-            if s.warning
+            if s.constrained()
                 || (c.pressure
                     && (self.is_low_memory()
                         || bytes > step
                         || c.used.saturating_add(bytes) > c.limit - c.limit / 8))
             {
+                #[cfg(target_os = "ios")]
+                if s.update() {
+                    drop(s);
+                    self.0.pressure.notify_waiters();
+                }
                 return false;
             }
         }
@@ -379,9 +455,12 @@ impl Budget {
         }
         let (ready, pressure) = {
             let mut s = self.0.state.lock().unwrap();
+            #[cfg(target_os = "ios")]
+            s.sample_headroom(bytes);
             let fits = self.claim(&mut s.counters, category, bytes, spare, reserve);
+            let pressure = (cfg!(target_os = "ios") || (fits && reserve)) && s.update();
             if fits {
-                (None, reserve && s.update())
+                (None, pressure)
             } else {
                 if reserve {
                     s.counters.denied = s.counters.denied.saturating_add(1);
@@ -394,7 +473,7 @@ impl Budget {
                     reserve,
                     ready: ready.clone(),
                 });
-                (Some(ready), false)
+                (Some(ready), pressure)
             }
         };
         if pressure {
@@ -572,6 +651,50 @@ mod tests {
         assert_eq!(grants.iter().map(Reservation::bytes).sum::<usize>(), MIB);
         let admission = budget.try_reserve(Hy2, spare).unwrap();
         drop((admission, grants, existing));
+        assert_eq!(budget.snapshot().used, 0);
+    }
+
+    #[test]
+    fn process_headroom_handles_unknown_zero_bursts_and_hysteresis() {
+        let mut p = ProcessHeadroom::default();
+        let now = std::time::Instant::now();
+        p.sample(now, 1, || 0);
+        assert!(!p.low);
+        p.sample(now, MIB - 1, || panic!("duplicate probe"));
+        p.sample(now, 1, || 8 * MIB);
+        assert!(p.low);
+        p.sample(now, MIB, || 10 * MIB);
+        assert!(p.low);
+        p.sample(now + std::time::Duration::from_millis(101), 1, || 12 * MIB);
+        assert!(!p.low);
+        p.sample(now + std::time::Duration::from_secs(2), 1, || 0);
+        assert!(p.low);
+    }
+
+    #[tokio::test]
+    async fn process_headroom_and_explicit_warnings_cannot_clear_each_other() {
+        let budget = Budget::mobile();
+        let mut held = budget.try_reserve(H3, 4096).unwrap();
+        let set_process = |free| {
+            let mut state = budget.0.state.lock().unwrap();
+            state
+                .process
+                .sample(std::time::Instant::now(), MIB, || free);
+            state.update();
+        };
+        set_process(6 * MIB);
+        budget.set_pressure(false);
+        assert!(budget.under_pressure());
+        assert!(!budget.permits_small_opening());
+        assert!(!held.try_grow_guarded(4096, 0, Some(8192)));
+        assert!(budget.reserve(TunPacket, 1500).await.is_some());
+        budget.set_pressure(true);
+        set_process(14 * MIB);
+        assert!(budget.under_pressure());
+        budget.set_pressure(false);
+        assert!(!budget.under_pressure());
+        assert!(held.try_grow_guarded(4096, 0, Some(8192)));
+        drop(held);
         assert_eq!(budget.snapshot().used, 0);
     }
 

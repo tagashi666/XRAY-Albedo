@@ -109,7 +109,14 @@ impl PostBudget {
     // concurrent growers cannot all spend the same headroom. The budget
     // still enforces the category and whole-Core limits on every charge.
     fn target(&self, live: usize, current: usize, desired: usize) -> usize {
-        let snapshot = self.budget.snapshot();
+        let (snapshot, constrained) = self.budget.upload_snapshot();
+        // On a process warning, keep enough for one normal DATA frame
+        // per mobile writer. Never truncate a previously accepted body.
+        let desired = if constrained && self.first == SMALL_BODY {
+            desired.min(STAGED_PREFIX)
+        } else {
+            desired
+        };
         let limit = self.budget.limit(Category::XhttpUpload);
         let available = limit.saturating_sub(snapshot.by_category[Category::XhttpUpload as usize]);
         let mut headroom = POST_SLOTS.saturating_sub(live) * FIRST_BODY_BYTES;
@@ -763,6 +770,27 @@ mod tests {
             let (mut writer, _reader) = packet_pipe_with_budget(CEILING, Some(budget.clone()));
             assert!(writer.write(&payload).await.unwrap() > share);
         }
+    }
+
+    #[tokio::test]
+    async fn process_warning_limits_future_posts_but_delivers_existing_bytes() {
+        let budget = Budget::mobile();
+        let (mut writer, mut reader) = mobile_packet_pipe(CEILING, budget.clone());
+        let payload = vec![7; 128 << 10];
+        writer.write_all(&payload).await.unwrap();
+        budget.set_pressure(true);
+        assert!(writer.write(b"more").now_or_never().is_none());
+        assert_eq!(reader.take_reserved().await.unwrap().0, payload);
+        assert_eq!(writer.write(&payload).await.unwrap(), STAGED_PREFIX);
+        assert_eq!(budget.snapshot().used, STAGED_PREFIX);
+        assert_eq!(
+            reader.take_reserved().await.unwrap().0,
+            payload[..STAGED_PREFIX]
+        );
+        budget.set_pressure(false);
+        assert_eq!(writer.write(&payload).await.unwrap(), payload.len());
+        drop((writer, reader));
+        assert_eq!(budget.snapshot().used, 0);
     }
 
     #[tokio::test]
