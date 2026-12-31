@@ -44,6 +44,16 @@ for HTTP/3 requests whose receive halves are owned by the HTTP library.
 The setter accepts a stream ID on an established connection, rejects
 unidirectional and peer-initiated streams and leaves the connection default unchanged.
 
+`Connection::notify_on_bidi_capacity` lets HTTP/3 pools subscribe once to
+the peer granting more bidirectional streams. The connection driver keeps
+Quinn's regular stream notifications and wakes the pool waiters after
+releasing its lock. Only `StreamEvent::Available` for `Dir::Bi` triggers
+this hook. Several grants in one driver turn can share a wakeup. A pool
+arms its waiter before probing and rechecks capacity after each wakeup.
+No probe stream, timer or task is created. The subscriber list is allocated
+on first registration. Subscriptions are weak, deduplicated and pruned on
+registration and dispatch.
+
 Single-slot endpoints prepare only one metadata entry and one input
 descriptor on each poll. The GRO buffer and wire limits are unchanged.
 

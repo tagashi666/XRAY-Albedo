@@ -6,7 +6,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker, ready},
@@ -260,7 +260,7 @@ impl Future for ConnectionDriver {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let conn = &mut *this.conn.state.lock("poll");
+        let mut conn = this.conn.state.lock("poll");
         let _guard = this.span.enter();
 
         let mut keep_going = match conn.process_conn_events(&mut this.events, &this.conn.shared, cx)
@@ -276,21 +276,28 @@ impl Future for ConnectionDriver {
         // might need to reset a timer. Hence, we must loop until neither happens.
         keep_going |= conn.drive_timer(cx);
         conn.forward_endpoint_events();
-        conn.forward_app_events(&this.conn.shared);
+        let capacity = conn.forward_app_events(&this.conn.shared);
 
-        if !conn.inner.is_drained() {
+        let result = if !conn.inner.is_drained() {
             if keep_going {
                 // If the connection hasn't processed all tasks, schedule it again
                 cx.waker().wake_by_ref();
             } else {
                 conn.driver = Some(cx.waker().clone());
             }
-            return Poll::Pending;
+            Poll::Pending
+        } else {
+            if conn.error.is_none() {
+                unreachable!("drained connections always have an error");
+            }
+            Poll::Ready(Ok(()))
+        };
+        // A pool's waker can itself poll this connection.
+        drop(conn);
+        if let Some(listeners) = capacity {
+            wake_bidi_listeners(&listeners);
         }
-        if conn.error.is_none() {
-            unreachable!("drained connections always have an error");
-        }
-        Poll::Ready(Ok(()))
+        result
     }
 }
 
@@ -340,6 +347,20 @@ impl Connection {
             conn: &self.0,
             notify: self.0.shared.stream_budget_available[Dir::Bi as usize].notified(),
         }
+    }
+
+    /// Wake a pool's waiters when the peer grants more bidirectional streams.
+    ///
+    /// Register once before testing capacity. Like [`Notify::notify_waiters`],
+    /// this is an edge notification: arm a waiter before each probe and
+    /// recheck capacity when woken. No stream is opened or reserved.
+    /// Registrations are weak, persistent and deduplicated.
+    pub fn notify_on_bidi_capacity(&self, notify: &Arc<Notify>) {
+        self.0
+            .state
+            .lock("notify_on_bidi_capacity")
+            .bidi_subscribers
+            .register(notify);
     }
 
     /// Accept the next incoming uni-directional stream
@@ -950,6 +971,7 @@ impl ConnectionRef {
                 blocked_writers: FxHashMap::default(),
                 blocked_readers: FxHashMap::default(),
                 stopped: FxHashMap::default(),
+                bidi_subscribers: BidiSubscribers::default(),
                 error: None,
                 io_poller: socket.clone().create_io_poller(),
                 socket,
@@ -1018,6 +1040,46 @@ pub(crate) struct Shared {
     ref_count: AtomicUsize,
 }
 
+// The common case stores only a null pointer. A snapshot can outlive
+// the connection lock without keeping any of the subscribing pools alive.
+type BidiListeners = Arc<Vec<Weak<Notify>>>;
+
+#[derive(Default)]
+struct BidiSubscribers(Option<BidiListeners>);
+
+impl BidiSubscribers {
+    fn register(&mut self, notify: &Arc<Notify>) {
+        let listeners = Arc::make_mut(self.0.get_or_insert_default());
+        let mut found = false;
+        listeners.retain(|entry| {
+            found |= std::ptr::eq(entry.as_ptr(), Arc::as_ptr(notify));
+            entry.strong_count() != 0
+        });
+        if !found {
+            listeners.push(Arc::downgrade(notify));
+        }
+    }
+
+    fn available(&mut self, dir: Dir) -> Option<BidiListeners> {
+        if dir != Dir::Bi {
+            return None;
+        }
+        let listeners = self.0.as_mut()?;
+        Arc::make_mut(listeners).retain(|entry| entry.strong_count() != 0);
+        if listeners.is_empty() {
+            self.0 = None;
+            return None;
+        }
+        Some(Arc::clone(listeners))
+    }
+}
+
+fn wake_bidi_listeners(listeners: &[Weak<Notify>]) {
+    for target in listeners.iter().filter_map(Weak::upgrade) {
+        target.notify_waiters();
+    }
+}
+
 pub(crate) struct State {
     pub(crate) inner: proto::Connection,
     driver: Option<Waker>,
@@ -1031,6 +1093,7 @@ pub(crate) struct State {
     pub(crate) blocked_writers: FxHashMap<StreamId, Waker>,
     pub(crate) blocked_readers: FxHashMap<StreamId, Waker>,
     pub(crate) stopped: FxHashMap<StreamId, Arc<Notify>>,
+    bidi_subscribers: BidiSubscribers,
     /// Always set to Some before the connection becomes drained
     pub(crate) error: Option<ConnectionError>,
     socket: Arc<dyn AsyncUdpSocket>,
@@ -1157,7 +1220,8 @@ impl State {
         Ok(true)
     }
 
-    fn forward_app_events(&mut self, shared: &Shared) {
+    fn forward_app_events(&mut self, shared: &Shared) -> Option<BidiListeners> {
+        let mut capacity = None;
         while let Some(event) = self.inner.poll() {
             use proto::Event::*;
             match event {
@@ -1200,6 +1264,9 @@ impl State {
                 Stream(StreamEvent::Available { dir }) => {
                     // Might mean any number of streams are ready, so we wake up everyone
                     shared.stream_budget_available[dir as usize].notify_waiters();
+                    if capacity.is_none() {
+                        capacity = self.bidi_subscribers.available(dir);
+                    }
                 }
                 Stream(StreamEvent::Finished { id }) => wake_stream_notify(id, &mut self.stopped),
                 Stream(StreamEvent::Stopped { id, .. }) => {
@@ -1208,6 +1275,7 @@ impl State {
                 }
             }
         }
+        capacity
     }
 
     fn drive_timer(&mut self, cx: &mut Context<'_>) -> bool {
@@ -1375,3 +1443,56 @@ const MAX_TRANSMIT_DATAGRAMS: usize = 64;
 /// memory allocations when calling `poll_transmit()`. Benchmarks have shown
 /// that numbers around 10 are a good compromise.
 const MAX_TRANSMIT_SEGMENTS: usize = 10;
+
+#[cfg(test)]
+mod bidi_capacity_tests {
+    use super::*;
+
+    #[test]
+    fn only_bidi_capacity_wakes_all_live_pools_and_all_waiters() {
+        let mut subscribers = BidiSubscribers::default();
+        assert!(subscribers.available(Dir::Bi).is_none());
+        assert!(subscribers.0.is_none());
+        let a = Arc::new(Notify::new());
+        let b = Arc::new(Notify::new());
+        subscribers.register(&a);
+        subscribers.register(&a);
+        subscribers.register(&b);
+        assert_eq!(Arc::strong_count(&a), 1);
+        assert_eq!(Arc::weak_count(&a), 1);
+        let mut first = std::pin::pin!(a.notified());
+        let mut second = std::pin::pin!(a.notified());
+        let mut third = std::pin::pin!(b.notified());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert!(third.as_mut().poll(&mut cx).is_pending());
+        assert!(subscribers.available(Dir::Uni).is_none());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        let listeners = subscribers.available(Dir::Bi).unwrap();
+        assert_eq!(listeners.len(), 2);
+        wake_bidi_listeners(&listeners);
+        assert!(first.as_mut().poll(&mut cx).is_ready());
+        assert!(second.as_mut().poll(&mut cx).is_ready());
+        assert!(third.as_mut().poll(&mut cx).is_ready());
+        drop(listeners);
+        // The same registration survives successive capacity events.
+        // A late waiter must not consume a stored permit.
+        let mut later = std::pin::pin!(a.notified());
+        assert!(later.as_mut().poll(&mut cx).is_pending());
+        wake_bidi_listeners(&subscribers.available(Dir::Bi).unwrap());
+        assert!(later.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn stale_subscriptions_are_pruned_on_register_and_dispatch() {
+        let mut subscribers = BidiSubscribers::default();
+        for _ in 0..100 {
+            let pool = Arc::new(Notify::new());
+            subscribers.register(&pool);
+            assert_eq!(subscribers.0.as_ref().unwrap().len(), 1);
+        }
+        assert!(subscribers.available(Dir::Bi).is_none());
+        assert!(subscribers.0.is_none());
+    }
+}
