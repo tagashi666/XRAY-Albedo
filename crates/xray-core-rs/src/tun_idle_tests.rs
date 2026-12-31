@@ -476,14 +476,22 @@ async fn released_upload_bytes_leave_the_statistics_with_no_other_input() {
     core.stop().await.unwrap();
 }
 
-/// A flow whose remote went quiet gives back its send buffer about five
-/// seconds after its last bytes: the loop wakes once for that and then sleeps,
-/// where a tick looked at the flow every second. The remote's next bytes
-/// still reach the app.
+/// Desktop gives the send buffer back about five seconds after the last
+/// bytes. Mobile reclaims it on the first housekeeping turn after the ACK
+/// and needs no extra wakeup. In either case the next bytes reach the app.
 #[tokio::test]
 async fn quiet_tcp_flow_gives_back_its_send_buffer_on_one_turn() {
+    check_idle_send_buffer(TunRuntimeProfile::Desktop, 1).await;
+}
+
+#[tokio::test]
+async fn mobile_send_buffer_reclaim_needs_no_extra_timer() {
+    check_idle_send_buffer(TunRuntimeProfile::Mobile, 0).await;
+}
+
+async fn check_idle_send_buffer(profile: TunRuntimeProfile, extra_turns: u64) {
     let (stream, mut peer) = tokio::io::duplex(1_024);
-    let mut core = core_dialing(stream, "", TunRuntimeProfile::Default).await;
+    let mut core = core_dialing(stream, "", profile).await;
     let tun = core.tun();
     let server = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 22), 443);
 
@@ -511,8 +519,8 @@ async fn quiet_tcp_flow_gives_back_its_send_buffer_on_one_turn() {
     .expect("the remote's bytes reach the app");
 
     // Nothing else happens from here on. The turn after the ACK, within a
-    // second, finds the buffer idle; the one that gives it back follows
-    // TCP_SEND_BUFFER_IDLE later.
+    // second, finds the buffer idle. Only desktop keeps the allocation
+    // for TCP_SEND_BUFFER_IDLE beyond that turn.
     tokio::time::pause();
     let start = TokioInstant::now();
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -520,8 +528,8 @@ async fn quiet_tcp_flow_gives_back_its_send_buffer_on_one_turn() {
     tokio::time::sleep_until(start + TCP_SEND_BUFFER_IDLE + Duration::from_secs(3)).await;
     assert_eq!(
         loop_turns() - settled,
-        1,
-        "the loop did not wake once to give the send buffer back"
+        extra_turns,
+        "unexpected wakeup count while reclaiming the {profile:?} send buffer"
     );
     let settled = loop_turns();
     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -801,6 +809,11 @@ async fn mobile_dropped_first_udp_datagrams_leave_no_tasks_or_flow_evictions() {
         let mut data = [0; 8];
         let (len, _) = echo.recv_from(&mut data).await.unwrap();
         assert_eq!(&data[..len], b"udp");
+        // The socket remains open for later datagrams. The initial send
+        // must not keep the payload or its charge for that whole lifetime.
+        while tun.stats().await.tun_udp_budget_bytes != 0 {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(tun.stats().await.active_udp_flows, 1);
     })
     .await

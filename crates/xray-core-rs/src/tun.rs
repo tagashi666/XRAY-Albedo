@@ -155,11 +155,12 @@ const TCP_REMOTE_DRAIN_MAX_BYTES_PER_TICK: usize = 4 * 1024 * 1024;
 /// close-wait sweep, the DNS connection pool prune and the buffer statistics.
 /// It is not a tick: see [`TunHousekeeping`].
 const TUN_FLOW_STATS_INTERVAL: Duration = Duration::from_secs(1);
-/// How long a TCP flow's send buffer must sit empty, with nothing from the
+/// How long a desktop TCP flow's send buffer must sit empty, with nothing from the
 /// remote waiting for it, before the socket gives the buffer back, counted from
 /// the first housekeeping turn that finds it so. That turn runs at most a
 /// second after the flow's last activity, so the buffer goes four to five
-/// seconds after it: a flow that pauses between bursts keeps it.
+/// seconds after it: a flow that pauses between bursts keeps it. Mobile
+/// sockets give it back on the first turn that finds it empty.
 const TCP_SEND_BUFFER_IDLE: Duration = Duration::from_secs(4);
 const TUN_BACKPRESSURE_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 /// How long a TUN TCP socket whose side is closed waits for the app to close
@@ -210,10 +211,9 @@ struct TcpRemoteBufferPolicy {
     /// What the flows that are downloading may hold together in the TUN:
     /// bytes read from their remotes that the app has not taken into a
     /// socket yet, and bytes such a flow was allowed to read and has not
-    /// delivered yet. A flow is downloading while its reads fill what they
-    /// may take ([`read_filled_its_limit`]): such flows share the budget,
-    /// each up to `download_budget_bytes /
-    /// flows`, at most [`TCP_REMOTE_PREFETCH_LIMIT`]. Every other flow (one
+    /// delivered yet. Consecutive full reads ([`DownloadRun`]) share the
+    /// budget, each up to `download_budget_bytes / flows`, at most
+    /// [`TCP_REMOTE_PREFETCH_LIMIT`]. Every other flow (one
     /// that has just opened, waits on its remote or sits idle) reads
     /// [`TCP_DOWNLOAD_MIN_GRANT`] at a time once its queue is empty, outside
     /// the budget, so idle flows take none of it and the downloads of `n`
@@ -507,7 +507,7 @@ impl TcpRemoteBufferState {
     /// How many bytes a flow may read from its remote next, and whether the
     /// grant counts against the download budget, or `None` while it is to
     /// wait. `pending`: the bytes in its queue; `granted`: its counted grant
-    /// not yet delivered; `downloading`: what its last read says, as
+    /// not yet delivered; `run`: what its recent reads say, as
     /// [`TcpRemoteBufferPolicy::download_budget_bytes`] defines it.
     ///
     /// Without a download budget, a full chunk once the queue has room for
@@ -519,20 +519,27 @@ impl TcpRemoteBufferState {
         &self,
         pending: usize,
         granted: usize,
-        downloading: bool,
+        run: DownloadRun,
     ) -> Option<(usize, bool)> {
         let Some(budget) = self.policy.download_budget_bytes else {
             return (pending <= TCP_REMOTE_PREFETCH_LIMIT - TCP_DOWNLOAD_CHUNK_SIZE)
                 .then_some((TCP_DOWNLOAD_CHUNK_SIZE, false));
         };
         let held = pending.saturating_add(granted);
-        if downloading {
+        if run == DownloadRun::Bulk || (run == DownloadRun::FirstFull && held > 0) {
             let flows = self.download_flow_count + usize::from(held == 0);
             let share =
                 (budget / flows.max(1)).clamp(TCP_DOWNLOAD_MIN_GRANT, TCP_REMOTE_PREFETCH_LIMIT);
             // Two reads in flight per share keep a flow's queue from running
             // dry while its next read is on the way.
-            let mut grant = (share / 2).clamp(TCP_DOWNLOAD_MIN_GRANT, TCP_DOWNLOAD_CHUNK_SIZE);
+            // The first full read could be one exact-size reply. Pipeline
+            // another read, but only at the guaranteed minimum. Once the
+            // queue drains this grant fits outside the shared budget.
+            let mut grant = if run == DownloadRun::FirstFull {
+                TCP_DOWNLOAD_MIN_GRANT
+            } else {
+                (share / 2).clamp(TCP_DOWNLOAD_MIN_GRANT, TCP_DOWNLOAD_CHUNK_SIZE)
+            };
             // After the first read, the next one tops the queue up to a whole
             // grant, so the reads after it fill the share exactly.
             if held < grant && grant - held >= TCP_DOWNLOAD_MIN_GRANT {
@@ -1722,8 +1729,12 @@ pub(crate) async fn serve_tun_endpoint(
         if housekeeping_due {
             let pool = &runtime_context.dns_tcp_connection_pool;
             pool.prune_expired(TokioInstant::now());
-            let send_buffer_release =
-                release_idle_tcp_send_buffers(&mut sockets, &mut tcp_flows, housekeeping_now);
+            let send_buffer_release = release_idle_tcp_send_buffers(
+                &mut sockets,
+                &mut tcp_flows,
+                housekeeping_now,
+                &flow_budget_state.mobile,
+            );
             flow_budget_state
                 .socket_credits
                 .reconcile(&sockets, &flow_budget_state.tcp_half_closed);
@@ -2136,9 +2147,8 @@ struct TcpFlow {
     /// The most the flow's outstanding read may take. Both read sizes
     /// are bounded by `TCP_DOWNLOAD_CHUNK_SIZE`.
     remote_read_limit: u32,
-    /// The flow is downloading, by what its last read found (see
-    /// [`TcpRemoteBufferPolicy::download_budget_bytes`]).
-    remote_read_full: bool,
+    /// Full reads in a row determine whether to grant bulk prefetch.
+    download_run: DownloadRun,
     has_deferred_remote_data: bool,
     pending_remote_delivery: Option<DownloadDelivery>,
     // A close drains queued bytes, an abort resets immediately. A failed
@@ -3089,7 +3099,7 @@ fn open_ready_tcp_flows(
                 remote_granted_bytes: 0,
                 remote_read_limit: first_download_read(context.runtime_policy.flows.tcp_remote)
                     as u32,
-                remote_read_full: false,
+                download_run: DownloadRun::Idle,
                 has_deferred_remote_data: false,
                 pending_remote_delivery: None,
                 remote_closed: false,
@@ -3259,7 +3269,7 @@ fn insert_aborted_tcp_flow(
             pending_remote_bytes: 0,
             remote_granted_bytes: 0,
             remote_read_limit: 0,
-            remote_read_full: false,
+            download_run: DownloadRun::Idle,
             has_deferred_remote_data: false,
             pending_remote_delivery: None,
             remote_closed: false,
@@ -3492,13 +3502,13 @@ fn try_apply_stack_event(
             let pending_before = flow.pending_remote_bytes;
             let held_before = pending_before.saturating_add(flow.remote_granted_bytes as usize);
             // A grant is for one read, however much the read found: what it
-            // did not use goes back to the budget. A read that took all its
-            // limit allowed says the remote had more; a DNS frame, which
-            // does not follow the limit, does not.
+            // did not use goes back to the budget. Consecutive full reads
+            // indicate sustained demand.
             let grant = std::mem::take(&mut flow.remote_granted_bytes) as usize;
             flow_budget_state.tcp_remote.release_download_grant(grant);
-            flow.remote_read_full =
-                read_filled_its_limit(flow.remote_read_limit as usize, data.len());
+            flow.download_run = flow
+                .download_run
+                .after(flow.remote_read_limit as usize, data.len());
             let next_pending_bytes = pending_before.saturating_add(data.len());
             flow.pending_remote_bytes = next_pending_bytes;
             flow_budget_state.record_pending_remote_enqueue(pending_before, data.len());
@@ -3784,6 +3794,12 @@ fn write_remote_flow(
             break;
         }
     }
+    if flow.pending_remote_bytes == 0 && flow.download_run == DownloadRun::FirstFull {
+        // The outstanding read is now covered by the per-flow minimum.
+        // Its limit is unchanged, and the actual bytes still carry their
+        // TunTcp reservation from first read through final delivery.
+        release_remote_grant(flow, flow_budget_state);
+    }
     acknowledge_remote_data(flow, flow_budget_state);
     if flow.remote_closed
         && !flow.remote_aborted
@@ -3824,7 +3840,7 @@ fn acknowledge_remote_data(flow: &mut TcpFlow, flow_budget_state: &mut FlowBudge
     let Some((grant, counted)) = flow_budget_state.tcp_remote.download_grant(
         flow.pending_remote_bytes,
         flow.remote_granted_bytes as usize,
-        flow.remote_read_full,
+        flow.download_run,
     ) else {
         return;
     };
@@ -3846,12 +3862,26 @@ fn acknowledge_remote_data(flow: &mut TcpFlow, flow_budget_state: &mut FlowBudge
     }
 }
 
-/// Whether a read that was allowed `limit` bytes and found `len` says its
-/// flow is downloading: it took all it was allowed, so the remote had more.
-/// A read that found less, however much, says the remote is the slower side,
-/// and a flow that then goes idle must not keep a share of the budget.
-fn read_filled_its_limit(limit: usize, len: usize) -> bool {
-    limit > 0 && len == limit
+/// An exact-size first response alone is not evidence of a bulk transfer.
+/// A short read (or a DNS frame outside the normal relay) ends the run.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum DownloadRun {
+    #[default]
+    Idle,
+    FirstFull,
+    Bulk,
+}
+
+impl DownloadRun {
+    fn after(self, limit: usize, len: usize) -> Self {
+        if limit == 0 || len != limit {
+            Self::Idle
+        } else if self == Self::Idle {
+            Self::FirstFull
+        } else {
+            Self::Bulk
+        }
+    }
 }
 
 /// What a TCP flow's first read from its remote may take: on a profile with
@@ -3864,7 +3894,7 @@ fn first_download_read(policy: TcpRemoteBufferPolicy) -> usize {
     }
 }
 
-/// Gives back what a flow whose remote has ended was allowed to read.
+/// Releases a counted grant on close, or when it fits the uncounted floor.
 fn release_remote_grant(flow: &mut TcpFlow, flow_budget_state: &mut FlowBudgetState) {
     let granted = std::mem::take(&mut flow.remote_granted_bytes) as usize;
     if granted == 0 {
@@ -6379,16 +6409,10 @@ fn open_udp_flow<B>(
     to_remote
         .try_send(QueuedDatagram::new(first, Arc::clone(&queued)))
         .expect("a new UDP queue has room for its first datagram");
-    // Boxed so the task holds the bridge once: `close_udp_flow_after` keeps
-    // its argument and the `catch_unwind` wrapper around it, and inline the
-    // bridge would take its size in both.
+    // The production bridge only holds the setup or relay pointer here.
+    // Keep cancellation, panic handling and the completion event around both.
     let budget = flow_budget_state.mobile.clone();
-    let relay = close_udp_flow_after(
-        stack_tx.clone(),
-        key,
-        generation,
-        Box::pin(bridge(from_stack.into())),
-    );
+    let relay = close_udp_flow_after(stack_tx.clone(), key, generation, bridge(from_stack.into()));
     let task = udp_tasks.spawn(budget.scope(relay));
     flows.insert(
         key,
@@ -6494,7 +6518,42 @@ async fn close_udp_flow_after(
     clippy::too_many_arguments,
     reason = "UDP bridge owns flow identity, routing, cancellation, and timing state"
 )]
-async fn bridge_udp_flow(
+fn bridge_udp_flow(
+    key: UdpFlowKey,
+    generation: u64,
+    route: dns_routes::Route,
+    first_packet: Bytes,
+    context: TunRuntimeContext,
+    from_stack: UdpIngress,
+    shutdown: watch::Receiver<bool>,
+    udp_timing_start: Option<StdInstant>,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    // The setup future owns sniffing, route selection and chain dialing.
+    // Box it before constructing the task, and drop it before polling the
+    // selected relay. A quiet leg need only keep the relay it actually uses.
+    let setup = Box::pin(prepare_udp_relay(
+        key,
+        generation,
+        route,
+        first_packet,
+        context,
+        from_stack,
+        shutdown,
+        udp_timing_start,
+    ));
+    async move {
+        let relay = setup.await;
+        if let Some(relay) = relay {
+            relay.await;
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "UDP bridge owns flow identity, routing, cancellation, and timing state"
+)]
+async fn prepare_udp_relay(
     key: UdpFlowKey,
     generation: u64,
     route: dns_routes::Route,
@@ -6503,22 +6562,16 @@ async fn bridge_udp_flow(
     mut from_stack: UdpIngress,
     mut shutdown: watch::Receiver<bool>,
     udp_timing_start: Option<StdInstant>,
-) {
-    let Some(first_payload) = read_first_tun_udp_payload(&mut from_stack, &mut shutdown).await
-    else {
-        return;
-    };
+) -> Option<futures_util::future::BoxFuture<'static, ()>> {
+    let first_payload = read_first_tun_udp_payload(&mut from_stack, &mut shutdown).await?;
     let (node, target, sniffed_target, from_stack) = match route {
         dns_routes::Route::Selected(choice) => {
             let (node, target, sniffed) = choice.into_targets(key);
             (node, target, sniffed, from_stack)
         }
         dns_routes::Route::Ordinary(_policy) => {
-            let Some(restored) = context
-                .restored_target_from_endpoint(key.target.into_endpoint(), RoutingNetwork::Udp)
-            else {
-                return;
-            };
+            let restored = context
+                .restored_target_from_endpoint(key.target.into_endpoint(), RoutingNetwork::Udp)?;
             let (mut sniffed, mut from_stack) = sniff_tun_udp_target(
                 &context,
                 &restored.target,
@@ -6563,7 +6616,7 @@ async fn bridge_udp_flow(
                         error,
                     );
                     context.tun.record_udp_open_error();
-                    return;
+                    return None;
                 }
             };
             sniffed.route_target = routed.route_target;
@@ -6590,7 +6643,7 @@ async fn bridge_udp_flow(
                 &route_target,
                 error,
             );
-            return;
+            return None;
         }
     };
     if matches!(selected.outbound, UdpSessionOutbound::Dns(_)) {
@@ -6605,7 +6658,7 @@ async fn bridge_udp_flow(
             &route_target,
             "no pending DNS route was free",
         );
-        return;
+        return None;
     }
     if context.runtime_logger.is_enabled() {
         let selected_outbound =
@@ -6653,11 +6706,12 @@ async fn bridge_udp_flow(
             }
             drop(first_payload);
             drop(first_packet);
-            blackhole::absorb_blackholed_udp_flow(
-                key, generation, blackhole, &context, from_stack, shutdown, connection,
-            )
-            .await;
-            return;
+            return Some(Box::pin(async move {
+                blackhole::absorb_blackholed_udp_flow(
+                    key, generation, blackhole, &context, from_stack, shutdown, connection,
+                )
+                .await;
+            }));
         }
     };
 
@@ -6687,7 +6741,7 @@ async fn bridge_udp_flow(
                 );
             }
             context.tun.record_udp_open_error();
-            return;
+            return None;
         }
     };
     if dial_target.port == 443 {
@@ -6711,7 +6765,7 @@ async fn bridge_udp_flow(
                     });
                 }
                 context.tun.record_udp_vision_udp443_rejection();
-                return;
+                return None;
             }
         }
     }
@@ -6719,12 +6773,12 @@ async fn bridge_udp_flow(
     // for minutes.
     drop(first_packet);
 
-    match outbound {
+    Some(match outbound {
         UdpOutbound::Freedom(freedom) => {
             let domain_strategy = freedom.domain_strategy().for_original_ip(key.target.addr);
             // Replies still come from the flow's own destination.
             let dial_target = freedom.redirect(&dial_target).unwrap_or(dial_target);
-            bridge_udp_freedom_flow(
+            Box::pin(bridge_udp_freedom_flow(
                 key,
                 generation,
                 dial_target,
@@ -6738,11 +6792,10 @@ async fn bridge_udp_flow(
                 first_payload,
                 connection,
                 connection_close,
-            )
-            .await;
+            ))
         }
         UdpOutbound::Vless(outbound) if !outbound.udp_uses_mux(&dial_target) => {
-            bridge_udp_vless_flow(
+            Box::pin(bridge_udp_vless_flow(
                 key,
                 generation,
                 dial_target,
@@ -6755,28 +6808,24 @@ async fn bridge_udp_flow(
                 first_payload,
                 connection,
                 connection_close,
-            )
-            .await;
+            ))
         }
         // Trojan, SOCKS, VMess, Shadowsocks, Hysteria, WireGuard, and VLESS
         // flows owned by its Mux pool share the datagram relay.
-        outbound => {
-            datagram::bridge(
-                key,
-                generation,
-                dial_target,
-                outbound,
-                selected.node,
-                context,
-                from_stack,
-                shutdown,
-                first_payload,
-                connection,
-                connection_close,
-            )
-            .await
-        }
-    }
+        outbound => Box::pin(datagram::bridge(
+            key,
+            generation,
+            dial_target,
+            outbound,
+            selected.node,
+            context,
+            from_stack,
+            shutdown,
+            first_payload,
+            connection,
+            connection_close,
+        )),
+    })
 }
 
 async fn read_first_tun_udp_payload(
@@ -7084,7 +7133,7 @@ async fn bridge_udp_freedom_flow(
             target_addr,
             socket,
             rules,
-            context,
+            &context,
             from_stack,
             shutdown,
             &mut timing,
@@ -7104,7 +7153,7 @@ async fn bridge_udp_freedom_flow(
             target_addr,
             socket,
             rules,
-            context,
+            &context,
             from_stack,
             shutdown,
             &mut timing,
@@ -7126,7 +7175,7 @@ async fn bridge_udp_freedom_flow_loop<T>(
     target_addr: SocketAddr,
     socket: crate::outbound::FreedomUdpSocket,
     rules: &[xray_config::FreedomFinalRule],
-    context: TunRuntimeContext,
+    context: &TunRuntimeContext,
     mut from_stack: UdpIngress,
     mut shutdown: watch::Receiver<bool>,
     timing: &mut T,
@@ -7155,6 +7204,9 @@ async fn bridge_udp_freedom_flow_loop<T>(
             socket.send_to(&first_payload, target_addr).await
         } => result,
     };
+    // A long-lived leg must not pin the first datagram and its TunUdp
+    // reservation until its last response.
+    drop(first_payload);
     match first_sent {
         Ok(_) => {
             context.tun.record_udp_remote_written(first_payload_len);
@@ -7226,7 +7278,7 @@ async fn bridge_udp_freedom_flow_loop<T>(
                         break;
                     }
                     if let Some((original, joined_generation)) = joined {
-                        forget_udp_destination(&context, key.client, original, joined_generation);
+                        forget_udp_destination(context, key.client, original, joined_generation);
                     }
                     rearm_idle = false;
                     continue;
@@ -7256,7 +7308,7 @@ async fn bridge_udp_freedom_flow_loop<T>(
                     match udp_leg_reply_addr(key, source, several) {
                         Some(source) => source,
                         None => {
-                            log_dropped_udp_leg_reply(&context);
+                            log_dropped_udp_leg_reply(context);
                             continue;
                         }
                     }
@@ -7264,7 +7316,7 @@ async fn bridge_udp_freedom_flow_loop<T>(
                 timing.record_first_response(context.tun.as_ref(), &target, len);
                 context.tun.record_udp_remote_read(len);
                 traffic.record_downlink(len as u64);
-                let Some(payload)=budget::charge_udp_reply(&context,payload) else { continue; };
+                let Some(payload)=budget::charge_udp_reply(context,payload) else { continue; };
                 if context
                     .stack_tx
                     .send(StackEvent::UdpDatagram {
@@ -7397,7 +7449,7 @@ async fn bridge_udp_vless_flow(
             generation,
             cone_node,
             target,
-            context,
+            &context,
             from_stack,
             shutdown,
             framing,
@@ -7417,7 +7469,7 @@ async fn bridge_udp_vless_flow(
             generation,
             cone_node,
             target,
-            context,
+            &context,
             from_stack,
             shutdown,
             framing,
@@ -7493,7 +7545,7 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
     generation: u64,
     cone_node: u64,
     target: Target,
-    context: TunRuntimeContext,
+    context: &TunRuntimeContext,
     mut from_stack: UdpIngress,
     mut shutdown: watch::Receiver<bool>,
     framing: VlessUdpFraming,
@@ -7518,7 +7570,7 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
     // An oversize first datagram is dropped like any later one; the stream
     // then opens with the next datagram that fits.
     let frame = if first_payload_len > VLESS_UDP_MAX_PAYLOAD {
-        reject_oversize_udp_datagram(&context, key, &first_payload, VLESS_UDP_MAX_PAYLOAD).await;
+        reject_oversize_udp_datagram(context, key, &first_payload, VLESS_UDP_MAX_PAYLOAD).await;
         None
     } else {
         let frame = match framing {
@@ -7537,6 +7589,8 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
         };
         Some(frame)
     };
+    // Framing has copied the data. Release the original payload and its
+    // charge as soon as the first send completes, even on a silent peer.
     if let Some(frame) = frame {
         let first_write = tokio::select! {
             biased;
@@ -7568,6 +7622,7 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
         traffic.record_uplink(first_payload_len as u64);
         timing.record_written(first_payload_len);
     }
+    drop(first_payload);
 
     // The read below loses to every other branch it is still waiting in;
     // the bytes it took wait here for the next one.
@@ -7608,7 +7663,7 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
                         (payload, Some(original))
                     }
                     Ingress::To(original, joined_generation, _) => {
-                        forget_udp_destination(&context, key.client, original, joined_generation);
+                        forget_udp_destination(context, key.client, original, joined_generation);
                         continue;
                     }
                 };
@@ -7623,7 +7678,7 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
                 let payload_len = payload.len();
                 if payload_len > VLESS_UDP_MAX_PAYLOAD {
                     let key = joined_flow_key(key, joined);
-                    reject_oversize_udp_datagram(&context, key, &payload, VLESS_UDP_MAX_PAYLOAD)
+                    reject_oversize_udp_datagram(context, key, &payload, VLESS_UDP_MAX_PAYLOAD)
                         .await;
                     continue;
                 }
@@ -7683,12 +7738,12 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
                     match udp_leg_reply_source(key, source.as_ref(), several) {
                         Some(source) => source,
                         None => {
-                            log_dropped_udp_leg_reply(&context);
+                            log_dropped_udp_leg_reply(context);
                             continue;
                         }
                     }
                 };
-                let Some(payload)=budget::charge_udp_reply(&context,payload) else { continue; };
+                let Some(payload)=budget::charge_udp_reply(context,payload) else { continue; };
                 if context
                     .stack_tx
                     .send(StackEvent::UdpDatagram {
@@ -7803,7 +7858,7 @@ fn grow_tcp_send_buffer(socket: &mut tcp::Socket<'static>) {
 }
 
 /// Gives back the send buffer of each flow whose remote has had nothing for
-/// it for [`TCP_SEND_BUFFER_IDLE`] and whose bytes the app has all
+/// it for [`TCP_SEND_BUFFER_IDLE`] (immediately on mobile) and whose bytes the app has all
 /// acknowledged, on the housekeeping turn at `now`. A long-lived quiet flow (a
 /// push channel, a keep-alive connection) otherwise holds its 32 KiB until it
 /// closes; [`grow_tcp_send_buffer`] gives it a new one with the remote's next
@@ -7817,6 +7872,7 @@ fn release_idle_tcp_send_buffers(
     sockets: &mut SocketSet<'static>,
     flows: &mut HashMap<SocketHandle, TcpFlow>,
     now: TokioInstant,
+    mobile: &Budget,
 ) -> Option<TokioInstant> {
     let mut next_release: Option<TokioInstant> = None;
     for (handle, flow) in flows {
@@ -7832,11 +7888,16 @@ fn release_idle_tcp_send_buffers(
             flow.send_buffer_idle_since = None;
             continue;
         }
-        let idle_since = *flow.send_buffer_idle_since.get_or_insert(now);
-        let due = idle_since + TCP_SEND_BUFFER_IDLE;
-        if now < due {
-            next_release = Some(next_release.map_or(due, |next| next.min(due)));
-            continue;
+        // A wave of 200 idle 16 KiB responses would otherwise keep 3 MiB
+        // for four more seconds. Reuse the existing housekeeping turn.
+        // Never shrink on the packet path between consecutive ACKs.
+        if !mobile.is_mobile() {
+            let idle_since = *flow.send_buffer_idle_since.get_or_insert(now);
+            let due = idle_since + TCP_SEND_BUFFER_IDLE;
+            if now < due {
+                next_release = Some(next_release.map_or(due, |next| next.min(due)));
+                continue;
+            }
         }
         // The send queue is empty, so smoltcp takes the empty buffer.
         sockets
@@ -9053,10 +9114,10 @@ mod tests {
         A13
     );
 
-    /// The most the future of a UDP flow's bridge may take: what a flow's
-    /// task holds, beside the task's own header, for as long as the flow is
-    /// open. It was 10,144 bytes before UDP legs went full cone, which the
-    /// allocator of macOS and iOS makes 10,240, and is held to that.
+    /// Maximum persistent UDP bridge future storage, excluding the outer
+    /// task header. Count both copies of the wrapper (the argument and
+    /// catch_unwind), plus only the selected relay. The setup allocation
+    /// lives only through the handoff.
     const UDP_FLOW_BRIDGE_LIMIT: usize = 10240;
 
     #[test]
@@ -9067,12 +9128,16 @@ mod tests {
             ("vless", returned_size_12(bridge_udp_vless_flow)),
             ("datagram", returned_size_11(datagram::bridge)),
         ];
-        println!("UDP flow bridge futures: {sizes:?}");
-        assert!(
-            sizes[0].1 <= UDP_FLOW_BRIDGE_LIMIT,
-            "the future of a UDP flow's bridge takes {} bytes",
-            sizes[0].1
-        );
+        let setup = returned_size_8(prepare_udp_relay);
+        println!("UDP flow bridge futures: {sizes:?}, temporary setup {setup}");
+        let shell = 2 * sizes[0].1;
+        for (name, size) in &sizes[1..] {
+            assert!(
+                shell + size <= UDP_FLOW_BRIDGE_LIMIT,
+                "{name} relay {size} + {shell}"
+            );
+        }
+        assert!(shell + sizes[2].1 <= 6 * 1024, "VLESS relay {sizes:?}");
     }
 
     #[test]
@@ -9785,7 +9850,7 @@ mod tests {
         pending: usize,
         granted: usize,
         limit: usize,
-        full: bool,
+        run: DownloadRun,
         reading: bool,
     }
 
@@ -9806,7 +9871,7 @@ mod tests {
             let before = self.pending + self.granted;
             let granted = std::mem::take(&mut self.granted);
             state.release_download_grant(granted);
-            self.full = read_filled_its_limit(self.limit, len);
+            self.run = self.run.after(self.limit, len);
             if len > 0 {
                 state.record_pending_remote_enqueue(self.pending, len);
             }
@@ -9824,6 +9889,9 @@ mod tests {
             let before = self.pending + self.granted;
             state.record_pending_remote_dequeue(self.pending, bytes);
             self.pending -= bytes;
+            if self.pending == 0 && self.run == DownloadRun::FirstFull {
+                state.release_download_grant(std::mem::take(&mut self.granted));
+            }
             state.record_download_held(before, self.pending + self.granted);
         }
 
@@ -9832,8 +9900,7 @@ mod tests {
             if self.reading {
                 return false;
             }
-            let Some((grant, counted)) =
-                state.download_grant(self.pending, self.granted, self.full)
+            let Some((grant, counted)) = state.download_grant(self.pending, self.granted, self.run)
             else {
                 return false;
             };
@@ -9919,6 +9986,36 @@ mod tests {
         assert_eq!(bulk[0].limit, TCP_DOWNLOAD_CHUNK_SIZE);
     }
 
+    #[test]
+    fn exact_first_replies_leave_no_prefetch_credit_stranded() {
+        for policy in MOBILE_BUDGETS {
+            let mut state = TcpRemoteBufferState::new(policy);
+            let mut idle = vec![SimFlow::new(policy); 200];
+            for flow in &mut idle {
+                flow.deliver(&mut state, TCP_DOWNLOAD_MIN_GRANT);
+                assert!(flow.acknowledge(&mut state));
+                assert_eq!(flow.limit, TCP_DOWNLOAD_MIN_GRANT);
+                // The next read overlaps the tail of the first, so until
+                // the last byte drains, both must count against the budget.
+                flow.drain(&mut state, TCP_DOWNLOAD_MIN_GRANT - 1);
+                assert_eq!(state.download_held_bytes(), TCP_DOWNLOAD_MIN_GRANT + 1);
+                flow.drain(&mut state, 1);
+            }
+            assert_eq!(state.download_held_bytes(), 0);
+            assert_eq!(state.download_flow_count, 0);
+            // A new download alongside the quiet readers gets its full share.
+            let mut bulk = [SimFlow::new(policy)];
+            fill(&mut state, &mut bulk);
+            assert_eq!(bulk[0].pending, TCP_REMOTE_PREFETCH_LIMIT);
+            // Every outstanding read can still deliver without a new grant.
+            fill(&mut state, &mut idle);
+            assert!(
+                state.download_held_bytes()
+                    <= policy.download_budget_bytes.unwrap() + idle.len() * TCP_DOWNLOAD_MIN_GRANT
+            );
+        }
+    }
+
     /// Idle flows that all wake at once with remotes that have more stay
     /// within the bound.
     #[test]
@@ -9967,12 +10064,12 @@ mod tests {
             assert_eq!(policy.download_budget_bytes, None);
             assert_eq!(first_download_read(policy), TCP_DOWNLOAD_CHUNK_SIZE);
             let state = TcpRemoteBufferState::new(policy);
-            for full in [false, true] {
+            for run in [DownloadRun::Idle, DownloadRun::FirstFull, DownloadRun::Bulk] {
                 assert_eq!(
-                    state.download_grant(192 * 1024, 0, full),
+                    state.download_grant(192 * 1024, 0, run),
                     Some((TCP_DOWNLOAD_CHUNK_SIZE, false))
                 );
-                assert_eq!(state.download_grant(192 * 1024 + 1, 0, full), None);
+                assert_eq!(state.download_grant(192 * 1024 + 1, 0, run), None);
             }
         }
         assert_eq!(
@@ -11776,7 +11873,7 @@ mod tests {
                 pending_remote_bytes: 0,
                 remote_granted_bytes: 0,
                 remote_read_limit: 0,
-                remote_read_full: false,
+                download_run: DownloadRun::Idle,
                 has_deferred_remote_data: false,
                 pending_remote_delivery: None,
                 remote_closed: false,
@@ -11891,7 +11988,7 @@ mod tests {
                 pending_remote_bytes: 0,
                 remote_granted_bytes: 0,
                 remote_read_limit: 0,
-                remote_read_full: false,
+                download_run: DownloadRun::Idle,
                 has_deferred_remote_data: false,
                 pending_remote_delivery: None,
                 remote_closed: false,
@@ -11946,7 +12043,7 @@ mod tests {
                 pending_remote_bytes: NORMAL_TCP_REMOTE_PENDING_LIMIT,
                 remote_granted_bytes: 0,
                 remote_read_limit: 0,
-                remote_read_full: false,
+                download_run: DownloadRun::Idle,
                 has_deferred_remote_data: false,
                 pending_remote_delivery: None,
                 remote_closed: false,
@@ -12006,7 +12103,7 @@ mod tests {
                 pending_remote_bytes: 0,
                 remote_granted_bytes: 0,
                 remote_read_limit: 0,
-                remote_read_full: false,
+                download_run: DownloadRun::Idle,
                 has_deferred_remote_data: false,
                 pending_remote_delivery: None,
                 remote_closed: false,
@@ -12020,14 +12117,15 @@ mod tests {
         let start = TokioInstant::now();
         let at = |seconds: u64| start + Duration::from_secs(seconds);
 
+        let standard = Budget::standard();
         // The first turn that finds the flow idle starts the wait and asks for
         // the turn that gives the buffer back.
         assert_eq!(
-            release_idle_tcp_send_buffers(&mut sockets, &mut tcp_flows, at(0)),
+            release_idle_tcp_send_buffers(&mut sockets, &mut tcp_flows, at(0), &standard),
             Some(at(0) + TCP_SEND_BUFFER_IDLE)
         );
         assert_eq!(
-            release_idle_tcp_send_buffers(&mut sockets, &mut tcp_flows, at(1)),
+            release_idle_tcp_send_buffers(&mut sockets, &mut tcp_flows, at(1), &standard),
             Some(at(0) + TCP_SEND_BUFFER_IDLE)
         );
         assert_eq!(send_capacity(&sockets), TCP_BUFFER_SIZE);
@@ -12035,13 +12133,13 @@ mod tests {
         // Data from the remote starts the wait again.
         tcp_flows.get_mut(&handle).unwrap().has_deferred_remote_data = true;
         assert_eq!(
-            release_idle_tcp_send_buffers(&mut sockets, &mut tcp_flows, at(3)),
+            release_idle_tcp_send_buffers(&mut sockets, &mut tcp_flows, at(3), &standard),
             None
         );
         assert_eq!(tcp_flows[&handle].send_buffer_idle_since, None);
         tcp_flows.get_mut(&handle).unwrap().has_deferred_remote_data = false;
         assert_eq!(
-            release_idle_tcp_send_buffers(&mut sockets, &mut tcp_flows, at(5)),
+            release_idle_tcp_send_buffers(&mut sockets, &mut tcp_flows, at(5), &standard),
             Some(at(5) + TCP_SEND_BUFFER_IDLE)
         );
         assert_eq!(send_capacity(&sockets), TCP_BUFFER_SIZE);
@@ -12049,7 +12147,8 @@ mod tests {
             release_idle_tcp_send_buffers(
                 &mut sockets,
                 &mut tcp_flows,
-                at(5) + TCP_SEND_BUFFER_IDLE
+                at(5) + TCP_SEND_BUFFER_IDLE,
+                &standard,
             ),
             None
         );
@@ -12058,7 +12157,7 @@ mod tests {
 
         // A flow without a send buffer asks for no turn.
         assert_eq!(
-            release_idle_tcp_send_buffers(&mut sockets, &mut tcp_flows, at(60)),
+            release_idle_tcp_send_buffers(&mut sockets, &mut tcp_flows, at(60), &standard),
             None
         );
 
@@ -12096,7 +12195,7 @@ mod tests {
                 pending_remote_bytes: 0,
                 remote_granted_bytes: 0,
                 remote_read_limit: 0,
-                remote_read_full: false,
+                download_run: DownloadRun::Idle,
                 has_deferred_remote_data: false,
                 pending_remote_delivery: None,
                 remote_closed: false,
@@ -12183,7 +12282,7 @@ mod tests {
                 pending_remote_bytes: 0,
                 remote_granted_bytes: 0,
                 remote_read_limit: 0,
-                remote_read_full: false,
+                download_run: DownloadRun::Idle,
                 has_deferred_remote_data: false,
                 pending_remote_delivery: None,
                 remote_closed: false,
@@ -12262,7 +12361,7 @@ mod tests {
             pending_remote_bytes: 0,
             remote_granted_bytes: 0,
             remote_read_limit: 0,
-            remote_read_full: false,
+            download_run: DownloadRun::Idle,
             has_deferred_remote_data: false,
             pending_remote_delivery: None,
             remote_closed: false,
@@ -12323,7 +12422,7 @@ mod tests {
                 pending_remote_bytes: 1024 * 1024,
                 remote_granted_bytes: 0,
                 remote_read_limit: 0,
-                remote_read_full: false,
+                download_run: DownloadRun::Idle,
                 has_deferred_remote_data: false,
                 pending_remote_delivery: None,
                 remote_closed: false,
@@ -12386,7 +12485,7 @@ mod tests {
                 pending_remote_bytes: 0,
                 remote_granted_bytes: 0,
                 remote_read_limit: 0,
-                remote_read_full: false,
+                download_run: DownloadRun::Idle,
                 has_deferred_remote_data: false,
                 pending_remote_delivery: None,
                 remote_closed: false,
@@ -12472,7 +12571,7 @@ mod tests {
                 pending_remote_bytes: PRESSURE_TCP_REMOTE_PENDING_LIMIT,
                 remote_granted_bytes: 0,
                 remote_read_limit: 0,
-                remote_read_full: false,
+                download_run: DownloadRun::Idle,
                 has_deferred_remote_data: false,
                 pending_remote_delivery: None,
                 remote_closed: false,
@@ -12575,7 +12674,7 @@ mod tests {
                 pending_remote_bytes: TCP_BUFFER_SIZE,
                 remote_granted_bytes: 0,
                 remote_read_limit: 0,
-                remote_read_full: false,
+                download_run: DownloadRun::Idle,
                 has_deferred_remote_data: false,
                 pending_remote_delivery: None,
                 remote_closed: false,
@@ -12715,7 +12814,7 @@ mod tests {
                 pending_remote_bytes: 0,
                 remote_granted_bytes: 0,
                 remote_read_limit: 0,
-                remote_read_full: false,
+                download_run: DownloadRun::Idle,
                 has_deferred_remote_data: false,
                 pending_remote_delivery: None,
                 remote_closed: true,
@@ -12815,7 +12914,7 @@ mod tests {
                     pending_remote_bytes: 0,
                     remote_granted_bytes: 0,
                     remote_read_limit: 0,
-                    remote_read_full: false,
+                    download_run: DownloadRun::Idle,
                     has_deferred_remote_data: false,
                     pending_remote_delivery: None,
                     remote_closed: false,
@@ -12911,6 +13010,79 @@ mod tests {
                 &mut self.flow_budget_state,
             );
             sent_reset && self.tcp_flows.is_empty()
+        }
+    }
+
+    #[test]
+    fn mobile_releases_only_drained_send_rings_and_can_resume_after_reclaim() {
+        for mobile in [Budget::mobile(), Budget::low_memory()] {
+            let mut h = TcpCloseHarness::established();
+            let credit = budget::SocketCredit::new(&mobile, 1500).unwrap();
+            let floor = mobile.snapshot().used;
+            h.flow_budget_state.mobile = mobile.clone();
+            h.flow_budget_state.socket_credits.insert(h.handle, credit);
+            h.tcp_flows.get_mut(&h.handle).unwrap().remote_read_limit =
+                TCP_DOWNLOAD_MIN_GRANT as u32;
+
+            let mut udp = HashMap::new();
+            let feed = |h: &mut TcpCloseHarness, udp: &mut HashMap<_, _>| {
+                let (delivery, mut grant) = DownloadDelivery::test_channel();
+                try_apply_stack_event(
+                    StackEvent::RemoteData {
+                        generation: TcpCloseHarness::GENERATION,
+                        handle: h.handle,
+                        data: Bytes::from(vec![1; TCP_DOWNLOAD_MIN_GRANT]),
+                        delivery,
+                    },
+                    &mut h.tcp_flows,
+                    &mut h.flow_budget_state,
+                    udp,
+                    &mut h.device,
+                )
+                .unwrap();
+                assert_eq!(
+                    write_remote_data_to_sockets(
+                        &mut h.sockets,
+                        &mut h.tcp_flows,
+                        &mut h.flow_budget_state,
+                    ),
+                    TCP_DOWNLOAD_MIN_GRANT
+                );
+                grant.try_recv().unwrap()
+            };
+            let sweep = |h: &mut TcpCloseHarness| {
+                assert!(release_idle_tcp_send_buffers(
+                    &mut h.sockets,
+                    &mut h.tcp_flows,
+                    TokioInstant::now(),
+                    &mobile,
+                )
+                .is_none());
+                h.flow_budget_state
+                    .socket_credits
+                    .reconcile(&h.sockets, &h.flow_budget_state.tcp_half_closed);
+            };
+            assert_eq!(feed(&mut h, &mut udp), TCP_DOWNLOAD_MIN_GRANT);
+            assert_eq!(h.flow_budget_state.tcp_remote.download_held_bytes(), 0);
+            assert_eq!(h.flow_budget_state.tcp_remote.download_flow_count, 0);
+            h.iface.poll(Instant::now(), &mut h.device, &mut h.sockets);
+            while h.device.pop_outbound().is_some() {}
+            sweep(&mut h);
+            assert!(mobile.snapshot().used > floor);
+            assert_eq!(
+                h.sockets.get::<tcp::Socket>(h.handle).send_queue(),
+                TCP_DOWNLOAD_MIN_GRANT
+            );
+            h.client_acknowledges(1 + TCP_DOWNLOAD_MIN_GRANT as u32);
+            sweep(&mut h);
+            assert_eq!(h.sockets.get::<tcp::Socket>(h.handle).send_capacity(), 0);
+            assert_eq!(mobile.snapshot().used, floor);
+            assert!(feed(&mut h, &mut udp) > TCP_DOWNLOAD_MIN_GRANT);
+            assert_eq!(
+                h.sockets.get::<tcp::Socket>(h.handle).send_queue(),
+                TCP_DOWNLOAD_MIN_GRANT
+            );
+            assert!(h.flow_budget_state.tcp_remote.download_held_bytes() > 0);
         }
     }
 
