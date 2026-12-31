@@ -791,6 +791,25 @@ pub struct H3Client {
     diagnostics: H3Diagnostics,
 }
 
+/// A pool timer may inspect the credit, never keep it or the QUIC
+/// driver alive. Large, dedicated windows cannot be lent to another
+/// connection until their owner is retired.
+pub(super) struct IdleReceiveCredit(std::sync::Weak<Mutex<MobileCredit>>);
+
+impl IdleReceiveCredit {
+    pub(super) fn holds_bulk(&self) -> bool {
+        let Some(credit) = self.0.upgrade() else {
+            return false;
+        };
+        // Called with the idle-timer lock held. Do not wait for a reader
+        // finishing a grant. A concurrent checkout cancels the timer.
+        let Ok(current) = credit.try_lock() else {
+            return true;
+        };
+        current.bulk.is_some()
+    }
+}
+
 impl fmt::Debug for H3Client {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -2044,6 +2063,14 @@ impl H3Client {
         let needs_credit =
             tuning.shared_window(active + 1, tuning.shared_extra) > tuning.connection;
         Some((needs_credit, active))
+    }
+
+    pub(super) fn dedicated_receive_credit(&self) -> Option<IdleReceiveCredit> {
+        let credit = self.driver.receive_window.mobile.as_ref()?;
+        lock_unpoisoned(credit)
+            .pool
+            .dedicated
+            .then(|| IdleReceiveCredit(Arc::downgrade(credit)))
     }
 
     // A previous opening may still be unwinding after the caller cancelled.

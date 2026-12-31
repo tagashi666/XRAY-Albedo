@@ -2763,6 +2763,12 @@ const DESKTOP_H3_IDLE_LIMIT: usize = 32;
 // destroying every surplus endpoint makes the allocator repeatedly clear
 // the whole receive buffer for the next burst.
 const DESKTOP_H3_BURST_GRACE: Duration = Duration::from_secs(5);
+
+// A successor can check out its own GET just before the old reader
+// drops. With no further checkout the old window used to pin the shared
+// bulk quota for the entire (normally 300 s) keepalive timeout. Allow
+// adjacent waves to reuse a warm connection, then pay the credit back.
+const MOBILE_H3_BULK_IDLE_GRACE: Duration = Duration::from_millis(250);
 struct DesktopH3IdleSlots(Arc<Semaphore>);
 
 enum IdlePool {
@@ -2772,6 +2778,7 @@ enum IdlePool {
         state: std::sync::Weak<AsyncMutex<H3PoolState>>,
         _slot: OwnedSemaphorePermit,
         leg: H3Leg,
+        credit: Option<super::h3::IdleReceiveCredit>,
     },
 }
 
@@ -2829,6 +2836,15 @@ impl PoolIdle {
         let deadline = Instant::now()
             + if desktop_burst {
                 self.timeout.min(DESKTOP_H3_BURST_GRACE)
+            } else if matches!(
+                &self.pool,
+                IdlePool::H3 {
+                    leg: H3Leg::Download,
+                    credit: Some(credit),
+                    ..
+                } if credit.holds_bulk()
+            ) {
+                self.timeout.min(MOBILE_H3_BULK_IDLE_GRACE)
             } else {
                 self.timeout
             };
@@ -3747,6 +3763,7 @@ impl H3Pool {
                 state: Arc::downgrade(&self.state),
                 _slot: slot,
                 leg,
+                credit: client.dedicated_receive_credit(),
             },
             budget: self.budget.clone(),
             timeout,

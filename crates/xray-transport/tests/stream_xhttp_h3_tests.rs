@@ -2464,6 +2464,78 @@ async fn mobile_packet_releases_a_blocked_body_on_cancel_rejection_or_bad_gzip()
 }
 
 #[tokio::test]
+async fn idle_dedicated_h3_get_releases_bulk_credit_without_a_third_checkout() {
+    use xray_transport::mobile_budget::{Budget, Category};
+    use xray_transport::stream::configure_single_h3_outbound;
+    let budget = Budget::mobile();
+    configure_single_h3_outbound(&budget);
+    let (tls, addr, server) = server_with_options(None).await;
+    let dials = Arc::new(AtomicUsize::new(0));
+    let dial = h3_network_dial(tls, addr, dials.clone());
+    let transport = budget.sync_scope(|| {
+        xhttp_h3_transport(XhttpModeSelection::PacketUp, unlimited_xmux(), 512 << 10)
+    });
+    let reserved = || budget.snapshot().by_category[Category::H3 as usize];
+    timeout(Duration::from_secs(12), async {
+        let mut first = transport
+            .open_stream_with_h3_dial(dial.clone())
+            .await
+            .unwrap();
+        let (_, mut old) = server.accept().await;
+        drain_request(&mut old).await.unwrap();
+        old.send_response(response(StatusCode::OK)).await.unwrap();
+        let mut sink = vec![0; 512 << 10];
+        let (sent, received) = tokio::join!(
+            old.send_data(Bytes::from(vec![0x31; 512 << 10])),
+            first.read_exact(&mut sink),
+        );
+        sent.unwrap();
+        received.unwrap();
+        assert!(sink.iter().all(|v| *v == 0x31));
+        assert!(
+            reserved() > 128 << 10,
+            "bulk was never funded: {}",
+            reserved()
+        );
+        // The next dial wins its race with the previous GET's final drop.
+        // No subsequent checkout will run the pool's usual idle sweep.
+        let mut second = transport.open_stream_with_h3_dial(dial).await.unwrap();
+        let (_, mut active) = server.accept().await;
+        drain_request(&mut active).await.unwrap();
+        active
+            .send_response(response(StatusCode::OK))
+            .await
+            .unwrap();
+        assert_eq!(dials.load(Ordering::Acquire), 2);
+        drop(first);
+        drop(old);
+        let before = reserved();
+        let reclaimed = timeout(Duration::from_secs(2), async {
+            while reserved() > 12 << 10 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            reclaimed.is_ok(),
+            "idle GET pinned the pool: {before} -> {}",
+            reserved()
+        );
+        // An active, even completely paused, successor must remain live.
+        active
+            .send_data(Bytes::from_static(b"after"))
+            .await
+            .unwrap();
+        let mut reply = [0; 5];
+        second.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"after");
+        assert_eq!(dials.load(Ordering::Acquire), 2);
+    })
+    .await
+    .expect("dedicated H3 pair stalled");
+}
+
+#[tokio::test]
 async fn overlapping_mobile_posts_buy_only_one_protected_share_on_their_connection() {
     use xray_transport::mobile_budget::{Budget, Category};
     let budget = Budget::mobile();
