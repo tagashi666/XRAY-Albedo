@@ -1644,3 +1644,560 @@ index 2c3afb9f..7d3ec441 100644
 +        assert!(subscribers.0.is_none());
 +    }
 +}
+--- a/src/connection.rs
++++ b/src/connection.rs
+@@ -2,0 +3 @@ use std::{
++    cell::Cell,
+@@ -979,2 +980 @@ impl ConnectionRef {
+-                send_buffer: Vec::new(),
+-                buffered_transmit: None,
++                transmit: TransmitQueue::default(),
+@@ -1102,3 +1102 @@ pub(crate) struct State {
+-    send_buffer: Vec<u8>,
+-    /// We buffer a transmit when the underlying I/O would block
+-    buffered_transmit: Option<proto::Transmit>,
++    transmit: TransmitQueue,
+@@ -1107,4 +1105,4 @@ pub(crate) struct State {
+-impl State {
+-    fn drive_transmit(&mut self, cx: &mut Context) -> io::Result<bool> {
+-        let now = self.runtime.now();
+-        let mut transmits = 0;
++const MAX_SEND_SCRATCH: usize = 32 * 1024;
++thread_local! {
++    static SEND_SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
++}
+@@ -1112,4 +1110,6 @@ impl State {
+-        let max_datagrams = self
+-            .socket
+-            .max_transmit_segments()
+-            .min(MAX_TRANSMIT_SEGMENTS);
++#[derive(Default)]
++struct TransmitQueue {
++    // Metadata and ciphertext move together and remain private until the
++    // socket accepts the entire transmit, including all GSO segments.
++    blocked: Option<(proto::Transmit, Vec<u8>)>,
++}
+@@ -1116,0 +1117,12 @@ impl State {
++impl TransmitQueue {
++    fn drive(
++        &mut self,
++        mut next: impl FnMut(&mut Vec<u8>) -> Option<proto::Transmit>,
++        mut writable: impl FnMut() -> Poll<io::Result<()>>,
++        mut send: impl FnMut(&udp::Transmit<'_>) -> io::Result<()>,
++    ) -> io::Result<bool> {
++        let (mut retry, mut buffer) = match self.blocked.take() {
++            Some((t, buffer)) => (Some(t), buffer),
++            None => (None, SEND_SCRATCH.try_with(Cell::take).unwrap_or_default()),
++        };
++        let mut transmits = 0;
+@@ -1118,2 +1130 @@ impl State {
+-            // Retry the last transmit, or get a new one.
+-            let t = match self.buffered_transmit.take() {
++            let t = match retry.take() {
+@@ -1122,15 +1133,7 @@ impl State {
+-                    self.send_buffer.clear();
+-                    self.send_buffer.reserve(self.inner.current_mtu() as usize);
+-                    match self
+-                        .inner
+-                        .poll_transmit(now, max_datagrams, &mut self.send_buffer)
+-                    {
+-                        Some(t) => {
+-                            transmits += match t.segment_size {
+-                                None => 1,
+-                                Some(s) => t.size.div_ceil(s), // round up
+-                            };
+-                            t
+-                        }
+-                        None => break,
+-                    }
++                    buffer.clear();
++                    let Some(t) = next(&mut buffer) else { break };
++                    transmits += match t.segment_size {
++                        None => 1,
++                        Some(s) => t.size.div_ceil(s),
++                    };
++                    t
+@@ -1139,4 +1142,2 @@ impl State {
+-
+-            if self.io_poller.as_mut().poll_writable(cx)?.is_pending() {
+-                // Retry after a future wakeup
+-                self.buffered_transmit = Some(t);
++            if writable()?.is_pending() {
++                self.blocked = Some((t, buffer));
+@@ -1145,8 +1146,7 @@ impl State {
+-
+-            let len = t.size;
+-            let retry = match self
+-                .socket
+-                .try_send(&udp_transmit(&t, &self.send_buffer[..len]))
+-            {
+-                Ok(()) => false,
+-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => true,
++            match send(&udp_transmit(&t, &buffer[..t.size])) {
++                Ok(()) => {}
++                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
++                    // Recheck readiness to register the waker before yielding.
++                    retry = Some(t);
++                    continue;
++                }
+@@ -1154,8 +1153,0 @@ impl State {
+-            };
+-            if retry {
+-                // We thought the socket was writable, but it wasn't. Retry so that either another
+-                // `poll_writable` call determines that the socket is indeed not writable and
+-                // registers us for a wakeup, or the send succeeds if this really was just a
+-                // transient failure.
+-                self.buffered_transmit = Some(t);
+-                continue;
+@@ -1163 +1154,0 @@ impl State {
+-
+@@ -1165,5 +1156 @@ impl State {
+-                // TODO: What isn't ideal here yet is that if we don't poll all
+-                // datagrams that could be sent we don't go into the `app_limited`
+-                // state and CWND continues to grow until we get here the next time.
+-                // See https://github.com/quinn-rs/quinn/issues/1126
+-                return Ok(true);
++                break;
+@@ -1171,0 +1159,23 @@ impl State {
++        // Never cache a pathological allocation. A recursive driver poll
++        // may have returned another vector while this turn was in progress.
++        if buffer.capacity() <= MAX_SEND_SCRATCH {
++            let _ = SEND_SCRATCH.try_with(|slot| {
++                let spare = slot.take();
++                slot.set(if spare.capacity() >= buffer.capacity() {
++                    spare
++                } else {
++                    buffer
++                });
++            });
++        }
++        Ok(transmits >= MAX_TRANSMIT_DATAGRAMS)
++    }
++}
++
++impl State {
++    fn drive_transmit(&mut self, cx: &mut Context) -> io::Result<bool> {
++        let now = self.runtime.now();
++        let max_datagrams = self
++            .socket
++            .max_transmit_segments()
++            .min(MAX_TRANSMIT_SEGMENTS);
+@@ -1173 +1183,8 @@ impl State {
+-        Ok(false)
++        self.transmit.drive(
++            |buffer| {
++                buffer.reserve(self.inner.current_mtu() as usize);
++                self.inner.poll_transmit(now, max_datagrams, buffer)
++            },
++            || self.io_poller.as_mut().poll_writable(cx),
++            |packet| self.socket.try_send(packet),
++        )
+@@ -1446,0 +1464,154 @@ const MAX_TRANSMIT_SEGMENTS: usize = 10;
++#[cfg(test)]
++mod transmit_tests {
++    use super::*;
++
++    fn transmit(buffer: &mut Vec<u8>, data: &[u8]) -> proto::Transmit {
++        assert!(buffer.is_empty());
++        buffer.extend_from_slice(data);
++        proto::Transmit {
++            destination: SocketAddr::from(([127, 0, 0, 1], 443)),
++            ecn: None,
++            size: data.len(),
++            segment_size: Some(4),
++            src_ip: None,
++        }
++    }
++
++    #[test]
++    fn would_block_then_pending_keeps_ciphertext_until_the_retry_on_another_thread() {
++        let mut queue = TransmitQueue::default();
++        let mut polls = 0;
++        let mut sends = 0;
++        let packet = b"one!two!end";
++        assert!(
++            !queue
++                .drive(
++                    |buf| Some(transmit(buf, packet)),
++                    || {
++                        polls += 1;
++                        if polls == 1 {
++                            Poll::Ready(Ok(()))
++                        } else {
++                            Poll::Pending
++                        }
++                    },
++                    |tx| {
++                        assert_eq!(tx.contents, packet);
++                        sends += 1;
++                        Err(io::ErrorKind::WouldBlock.into())
++                    },
++                )
++                .unwrap()
++        );
++        assert_eq!((polls, sends), (2, 1));
++        assert!(queue.blocked.is_some());
++        assert!(
++            !queue
++                .drive(|_| unreachable!(), || Poll::Pending, |_| unreachable!())
++                .unwrap()
++        );
++
++        std::thread::spawn(move || {
++            // A different connection can have left scratch on the destination worker.
++            SEND_SCRATCH.with(|slot| slot.set(vec![42; 256]));
++            let mut sent = false;
++            assert!(
++                !queue
++                    .drive(
++                        |_| None,
++                        || Poll::Ready(Ok(())),
++                        |tx| {
++                            assert!(!sent);
++                            sent = true;
++                            assert_eq!(tx.contents, packet);
++                            assert_eq!(tx.segment_size, Some(4));
++                            assert_eq!(tx.destination.port(), 443);
++                            Ok(())
++                        },
++                    )
++                    .unwrap()
++            );
++            assert!(sent);
++            assert!(queue.blocked.is_none());
++            assert_eq!(SEND_SCRATCH.with(Cell::take).capacity(), 256);
++        })
++        .join()
++        .unwrap();
++    }
++
++    #[test]
++    fn io_errors_never_replay_failed_transmits_or_expose_cached_bytes() {
++        let mut queue = TransmitQueue::default();
++        assert!(
++            !queue
++                .drive(
++                    |buf| Some(transmit(buf, b"fail")),
++                    || Poll::Pending,
++                    |_| unreachable!(),
++                )
++                .unwrap()
++        );
++        let error = queue
++            .drive(
++                |_| unreachable!(),
++                || Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
++                |_| unreachable!(),
++            )
++            .unwrap_err();
++        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
++        assert!(queue.blocked.is_none());
++        let error = queue
++            .drive(
++                |buf| Some(transmit(buf, b"next")),
++                || Poll::Ready(Ok(())),
++                |tx| {
++                    assert_eq!(tx.contents, b"next");
++                    Err(io::ErrorKind::ConnectionReset.into())
++                },
++            )
++            .unwrap_err();
++        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
++        assert!(queue.blocked.is_none());
++    }
++
++    #[test]
++    fn transmit_cache_reuses_one_slot_preserves_the_quantum_and_has_a_size_limit() {
++        SEND_SCRATCH.with(|slot| slot.set(Vec::with_capacity(4096)));
++        let mut sends = 0;
++        let mut queue = TransmitQueue::default();
++        assert!(
++            queue
++                .drive(
++                    |buf| {
++                        assert!(buf.capacity() >= 4096);
++                        Some(transmit(buf, b"12345678"))
++                    },
++                    || Poll::Ready(Ok(())),
++                    |tx| {
++                        sends += 1;
++                        assert_eq!(tx.contents, b"12345678");
++                        // No outstanding borrow across an application callback.
++                        assert_eq!(SEND_SCRATCH.with(Cell::take).capacity(), 0);
++                        Ok(())
++                    },
++                )
++                .unwrap()
++        );
++        assert_eq!(sends * 2, MAX_TRANSMIT_DATAGRAMS);
++        assert!(
++            !queue
++                .drive(
++                    |buf| {
++                        assert!(buf.capacity() >= 4096);
++                        buf.reserve(MAX_SEND_SCRATCH + 1);
++                        None
++                    },
++                    || unreachable!(),
++                    |_| unreachable!(),
++                )
++                .unwrap()
++        );
++        assert_eq!(SEND_SCRATCH.with(Cell::take).capacity(), 0);
++    }
++}
++
+--- a/src/endpoint.rs
++++ b/src/endpoint.rs
+@@ -1,0 +2 @@ use std::{
++    cell::Cell,
+@@ -775,0 +777,36 @@ impl std::ops::Deref for EndpointRef {
++// One full GRO aggregate fits in this slot. A large server batch retains
++// its private storage instead of paying for it on every poll.
++const MAX_RECV_SCRATCH: usize = 128 * 1024;
++thread_local! {
++    static RECV_SCRATCH: Cell<Box<[u8]>> = Cell::default();
++}
++
++struct RecvScratch(Box<[u8]>);
++
++impl RecvScratch {
++    fn take(size: usize) -> Self {
++        debug_assert!(size <= MAX_RECV_SCRATCH);
++        // Move the allocation out before invoking any callback. Reentrant
++        // polls and polls during TLS teardown can use a separate allocation.
++        let spare = RECV_SCRATCH.try_with(Cell::take).unwrap_or_default();
++        Self(if spare.len() >= size {
++            spare
++        } else {
++            vec![0; size].into_boxed_slice()
++        })
++    }
++}
++
++impl Drop for RecvScratch {
++    fn drop(&mut self) {
++        let _ = RECV_SCRATCH.try_with(|slot| {
++            let spare = slot.take();
++            slot.set(if spare.len() >= self.0.len() {
++                spare
++            } else {
++                mem::take(&mut self.0)
++            });
++        });
++    }
++}
++
+@@ -780,2 +817,3 @@ struct RecvState {
+-    recv_buf: Box<[u8]>,
+-    /// Number of datagrams `recv_buf` holds, at most `BATCH_SIZE`
++    private_recv: Option<Box<[u8]>>,
++    recv_len: usize,
++    /// Number of datagrams the receive buffer holds, at most `BATCH_SIZE`
+@@ -796,6 +834,3 @@ impl RecvState {
+-        let recv_buf = vec![
+-            0;
+-            endpoint.config().get_max_udp_payload_size().min(64 * 1024) as usize
+-                * max_receive_segments
+-                * recv_batch
+-        ];
++        let recv_len = endpoint.config().get_max_udp_payload_size().min(64 * 1024) as usize
++            * max_receive_segments
++            * recv_batch;
+@@ -809 +844,2 @@ impl RecvState {
+-            recv_buf: recv_buf.into(),
++            private_recv: None,
++            recv_len,
+@@ -849,0 +886,22 @@ impl RecvState {
++        // Re-evaluate the actual socket on every poll, including the old
++        // socket during a rebind. Only a built-in receiver can see reused
++        // contents. All datagrams leave this poll in owned BytesMut storage.
++        let size = self.recv_len;
++        let shared = if size <= MAX_RECV_SCRATCH {
++            socket.shared_receiver()
++        } else {
++            None
++        };
++        let mut scratch;
++        let (receiver, buffer) = match shared {
++            Some(receiver) => {
++                scratch = RecvScratch::take(size);
++                (receiver.0, &mut scratch.0[..size])
++            }
++            None => {
++                let private = self
++                    .private_recv
++                    .get_or_insert_with(|| vec![0; size].into_boxed_slice());
++                (socket, &mut private[..])
++            }
++        };
+@@ -852,4 +910 @@ impl RecvState {
+-            let mut bufs = self
+-                .recv_buf
+-                .chunks_mut(self.recv_buf.len() / batch)
+-                .map(IoSliceMut::new);
++            let mut bufs = buffer.chunks_mut(size / batch).map(IoSliceMut::new);
+@@ -857 +912 @@ impl RecvState {
+-            // self.recv_buf is chunked into `batch` items; the iovs past them
++            // The buffer is chunked into `batch` items; the iovs past them
+@@ -862 +917 @@ impl RecvState {
+-            match socket.poll_recv(cx, &mut iovs[..batch], &mut metas[..batch]) {
++            match receiver.poll_recv(cx, &mut iovs[..batch], &mut metas[..batch]) {
+@@ -933 +988 @@ impl fmt::Debug for RecvState {
+-            // recv_buf too large
++            .field("recv_len", &self.recv_len)
+@@ -1052,0 +1108,121 @@ mod receive_tests {
++    #[test]
++    fn nested_receives_use_distinct_storage_and_return_only_the_larger_slot() {
++        RECV_SCRATCH.with(|slot| slot.set(Box::default()));
++        let mut outer = RecvScratch::take(1472);
++        outer.0[0] = 3;
++        let retained;
++        {
++            let mut inner = RecvScratch::take(1472 * 64);
++            inner.0[0] = 7;
++            retained = inner.0.as_ptr();
++            assert_ne!(retained, outer.0.as_ptr());
++        }
++        assert_eq!(outer.0[0], 3);
++        drop(outer);
++        let next = RecvScratch::take(1472);
++        assert_eq!(next.0.as_ptr(), retained);
++        assert_eq!(next.0.len(), 1472 * 64);
++    }
++
++    #[cfg(all(
++        feature = "runtime-tokio",
++        any(feature = "ring", feature = "aws-lc-rs")
++    ))]
++    #[test]
++    fn only_a_builtin_receiver_sees_shared_storage_across_socket_changes() {
++        #[derive(Debug)]
++        struct TestSocket {
++            shared: bool,
++            size: usize,
++        }
++        impl AsyncUdpSocket for TestSocket {
++            fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn crate::UdpPoller>> {
++                unreachable!()
++            }
++
++            fn try_send(&self, _: &udp::Transmit<'_>) -> io::Result<()> {
++                unreachable!()
++            }
++
++            fn local_addr(&self) -> io::Result<SocketAddr> {
++                unreachable!()
++            }
++
++            fn shared_receiver(&self) -> Option<crate::SharedReceiver<'_>> {
++                self.shared.then_some(crate::SharedReceiver(self))
++            }
++
++            fn poll_recv(
++                &self,
++                _: &mut Context,
++                buffers: &mut [IoSliceMut<'_>],
++                _: &mut [RecvMeta],
++            ) -> Poll<io::Result<usize>> {
++                assert_eq!(buffers.len(), 1);
++                assert_eq!(buffers[0].len(), self.size);
++                if self.shared {
++                    buffers[0].fill(42);
++                    Poll::Pending
++                } else {
++                    assert!(buffers[0].iter().all(|v| *v == 0));
++                    Poll::Ready(Err(io::ErrorKind::NetworkUnreachable.into()))
++                }
++            }
++        }
++        let mut endpoint =
++            proto::Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
++        let (sender, _) = mpsc::unbounded_channel();
++        let mut state = RecvState::new(sender, 64, 1, &endpoint);
++        let mut cx = Context::from_waker(Waker::noop());
++        RECV_SCRATCH.with(|slot| slot.set(vec![0; MAX_RECV_SCRATCH].into_boxed_slice()));
++        let socket = TestSocket {
++            shared: true,
++            size: 1472 * 64,
++        };
++        state
++            .poll_socket(
++                &mut cx,
++                &mut endpoint,
++                &socket,
++                &crate::TokioRuntime,
++                Instant::now(),
++            )
++            .unwrap();
++        assert!(state.private_recv.is_none());
++        let private = TestSocket {
++            shared: false,
++            ..socket
++        };
++        let result = state.poll_socket(
++            &mut cx,
++            &mut endpoint,
++            &private,
++            &crate::TokioRuntime,
++            Instant::now(),
++        );
++        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::NetworkUnreachable));
++        assert_eq!(state.private_recv.as_ref().unwrap().len(), socket.size);
++        let cached = RECV_SCRATCH.with(Cell::take);
++        assert_eq!(cached.len(), MAX_RECV_SCRATCH);
++        assert_eq!(cached[0], 42);
++        assert_eq!(cached[socket.size], 0);
++
++        let (sender, _) = mpsc::unbounded_channel();
++        let mut large = RecvState::new(sender, 128, 1, &endpoint);
++        let socket = TestSocket {
++            shared: true,
++            size: 1472 * 128,
++        };
++        large
++            .poll_socket(
++                &mut cx,
++                &mut endpoint,
++                &socket,
++                &crate::TokioRuntime,
++                Instant::now(),
++            )
++            .unwrap();
++        assert_eq!(large.private_recv.as_ref().unwrap().len(), socket.size);
++        assert!(RECV_SCRATCH.with(Cell::take).is_empty());
++    }
++
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -90 +90,3 @@ pub use crate::runtime::TokioRuntime;
+-pub use crate::runtime::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPoller, default_runtime};
++pub use crate::runtime::{
++    AsyncTimer, AsyncUdpSocket, Runtime, SharedReceiver, UdpPoller, default_runtime,
++};
+--- a/src/runtime.rs
++++ b/src/runtime.rs
+@@ -40,0 +41,8 @@ pub trait AsyncTimer: Send + Debug + 'static {
++/// An internal socket that accepts nonzero receive scratch from another endpoint.
++///
++/// The constructor is private so arbitrary socket implementations cannot inspect
++/// a different connection's datagrams. A transparent wrapper may forward the
++/// handle from its inner socket if it does not transform receives.
++#[derive(Debug)]
++pub struct SharedReceiver<'a>(pub(crate) &'a dyn AsyncUdpSocket);
++
+@@ -91,0 +100,7 @@ pub trait AsyncUdpSocket: Send + Sync + Debug + 'static {
++    /// Allow Quinn to receive directly through this built-in receiver using
++    /// reusable scratch. The default keeps a private buffer and always calls
++    /// this socket's own [`poll_recv`](Self::poll_recv).
++    fn shared_receiver(&self) -> Option<SharedReceiver<'_>> {
++        None
++    }
++
+--- a/src/runtime/tokio.rs
++++ b/src/runtime/tokio.rs
+@@ -101,0 +102,4 @@ impl AsyncUdpSocket for UdpSocket {
++
++    fn shared_receiver(&self) -> Option<super::SharedReceiver<'_>> {
++        Some(super::SharedReceiver(self))
++    }

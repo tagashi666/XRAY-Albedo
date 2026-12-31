@@ -1,5 +1,6 @@
 use std::{
     any::Any,
+    cell::Cell,
     fmt,
     future::Future,
     io,
@@ -976,8 +977,7 @@ impl ConnectionRef {
                 io_poller: socket.clone().create_io_poller(),
                 socket,
                 runtime,
-                send_buffer: Vec::new(),
-                buffered_transmit: None,
+                transmit: TransmitQueue::default(),
             }),
             shared: Shared::default(),
         }))
@@ -1099,78 +1099,95 @@ pub(crate) struct State {
     socket: Arc<dyn AsyncUdpSocket>,
     io_poller: Pin<Box<dyn UdpPoller>>,
     runtime: Arc<dyn Runtime>,
-    send_buffer: Vec<u8>,
-    /// We buffer a transmit when the underlying I/O would block
-    buffered_transmit: Option<proto::Transmit>,
+    transmit: TransmitQueue,
+}
+
+const MAX_SEND_SCRATCH: usize = 32 * 1024;
+thread_local! {
+    static SEND_SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+#[derive(Default)]
+struct TransmitQueue {
+    // Metadata and ciphertext move together and remain private until the
+    // socket accepts the entire transmit, including all GSO segments.
+    blocked: Option<(proto::Transmit, Vec<u8>)>,
+}
+
+impl TransmitQueue {
+    fn drive(
+        &mut self,
+        mut next: impl FnMut(&mut Vec<u8>) -> Option<proto::Transmit>,
+        mut writable: impl FnMut() -> Poll<io::Result<()>>,
+        mut send: impl FnMut(&udp::Transmit<'_>) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let (mut retry, mut buffer) = match self.blocked.take() {
+            Some((t, buffer)) => (Some(t), buffer),
+            None => (None, SEND_SCRATCH.try_with(Cell::take).unwrap_or_default()),
+        };
+        let mut transmits = 0;
+        loop {
+            let t = match retry.take() {
+                Some(t) => t,
+                None => {
+                    buffer.clear();
+                    let Some(t) = next(&mut buffer) else { break };
+                    transmits += match t.segment_size {
+                        None => 1,
+                        Some(s) => t.size.div_ceil(s),
+                    };
+                    t
+                }
+            };
+            if writable()?.is_pending() {
+                self.blocked = Some((t, buffer));
+                return Ok(false);
+            }
+            match send(&udp_transmit(&t, &buffer[..t.size])) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    // Recheck readiness to register the waker before yielding.
+                    retry = Some(t);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            if transmits >= MAX_TRANSMIT_DATAGRAMS {
+                break;
+            }
+        }
+        // Never cache a pathological allocation. A recursive driver poll
+        // may have returned another vector while this turn was in progress.
+        if buffer.capacity() <= MAX_SEND_SCRATCH {
+            let _ = SEND_SCRATCH.try_with(|slot| {
+                let spare = slot.take();
+                slot.set(if spare.capacity() >= buffer.capacity() {
+                    spare
+                } else {
+                    buffer
+                });
+            });
+        }
+        Ok(transmits >= MAX_TRANSMIT_DATAGRAMS)
+    }
 }
 
 impl State {
     fn drive_transmit(&mut self, cx: &mut Context) -> io::Result<bool> {
         let now = self.runtime.now();
-        let mut transmits = 0;
-
         let max_datagrams = self
             .socket
             .max_transmit_segments()
             .min(MAX_TRANSMIT_SEGMENTS);
 
-        loop {
-            // Retry the last transmit, or get a new one.
-            let t = match self.buffered_transmit.take() {
-                Some(t) => t,
-                None => {
-                    self.send_buffer.clear();
-                    self.send_buffer.reserve(self.inner.current_mtu() as usize);
-                    match self
-                        .inner
-                        .poll_transmit(now, max_datagrams, &mut self.send_buffer)
-                    {
-                        Some(t) => {
-                            transmits += match t.segment_size {
-                                None => 1,
-                                Some(s) => t.size.div_ceil(s), // round up
-                            };
-                            t
-                        }
-                        None => break,
-                    }
-                }
-            };
-
-            if self.io_poller.as_mut().poll_writable(cx)?.is_pending() {
-                // Retry after a future wakeup
-                self.buffered_transmit = Some(t);
-                return Ok(false);
-            }
-
-            let len = t.size;
-            let retry = match self
-                .socket
-                .try_send(&udp_transmit(&t, &self.send_buffer[..len]))
-            {
-                Ok(()) => false,
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => true,
-                Err(e) => return Err(e),
-            };
-            if retry {
-                // We thought the socket was writable, but it wasn't. Retry so that either another
-                // `poll_writable` call determines that the socket is indeed not writable and
-                // registers us for a wakeup, or the send succeeds if this really was just a
-                // transient failure.
-                self.buffered_transmit = Some(t);
-                continue;
-            }
-
-            if transmits >= MAX_TRANSMIT_DATAGRAMS {
-                // TODO: What isn't ideal here yet is that if we don't poll all
-                // datagrams that could be sent we don't go into the `app_limited`
-                // state and CWND continues to grow until we get here the next time.
-                // See https://github.com/quinn-rs/quinn/issues/1126
-                return Ok(true);
-            }
-        }
-
-        Ok(false)
+        self.transmit.drive(
+            |buffer| {
+                buffer.reserve(self.inner.current_mtu() as usize);
+                self.inner.poll_transmit(now, max_datagrams, buffer)
+            },
+            || self.io_poller.as_mut().poll_writable(cx),
+            |packet| self.socket.try_send(packet),
+        )
     }
 
     fn forward_endpoint_events(&mut self) {
@@ -1443,6 +1460,160 @@ const MAX_TRANSMIT_DATAGRAMS: usize = 64;
 /// memory allocations when calling `poll_transmit()`. Benchmarks have shown
 /// that numbers around 10 are a good compromise.
 const MAX_TRANSMIT_SEGMENTS: usize = 10;
+
+#[cfg(test)]
+mod transmit_tests {
+    use super::*;
+
+    fn transmit(buffer: &mut Vec<u8>, data: &[u8]) -> proto::Transmit {
+        assert!(buffer.is_empty());
+        buffer.extend_from_slice(data);
+        proto::Transmit {
+            destination: SocketAddr::from(([127, 0, 0, 1], 443)),
+            ecn: None,
+            size: data.len(),
+            segment_size: Some(4),
+            src_ip: None,
+        }
+    }
+
+    #[test]
+    fn would_block_then_pending_keeps_ciphertext_until_the_retry_on_another_thread() {
+        let mut queue = TransmitQueue::default();
+        let mut polls = 0;
+        let mut sends = 0;
+        let packet = b"one!two!end";
+        assert!(
+            !queue
+                .drive(
+                    |buf| Some(transmit(buf, packet)),
+                    || {
+                        polls += 1;
+                        if polls == 1 {
+                            Poll::Ready(Ok(()))
+                        } else {
+                            Poll::Pending
+                        }
+                    },
+                    |tx| {
+                        assert_eq!(tx.contents, packet);
+                        sends += 1;
+                        Err(io::ErrorKind::WouldBlock.into())
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!((polls, sends), (2, 1));
+        assert!(queue.blocked.is_some());
+        assert!(
+            !queue
+                .drive(|_| unreachable!(), || Poll::Pending, |_| unreachable!())
+                .unwrap()
+        );
+
+        std::thread::spawn(move || {
+            // A different connection can have left scratch on the destination worker.
+            SEND_SCRATCH.with(|slot| slot.set(vec![42; 256]));
+            let mut sent = false;
+            assert!(
+                !queue
+                    .drive(
+                        |_| None,
+                        || Poll::Ready(Ok(())),
+                        |tx| {
+                            assert!(!sent);
+                            sent = true;
+                            assert_eq!(tx.contents, packet);
+                            assert_eq!(tx.segment_size, Some(4));
+                            assert_eq!(tx.destination.port(), 443);
+                            Ok(())
+                        },
+                    )
+                    .unwrap()
+            );
+            assert!(sent);
+            assert!(queue.blocked.is_none());
+            assert_eq!(SEND_SCRATCH.with(Cell::take).capacity(), 256);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn io_errors_never_replay_failed_transmits_or_expose_cached_bytes() {
+        let mut queue = TransmitQueue::default();
+        assert!(
+            !queue
+                .drive(
+                    |buf| Some(transmit(buf, b"fail")),
+                    || Poll::Pending,
+                    |_| unreachable!(),
+                )
+                .unwrap()
+        );
+        let error = queue
+            .drive(
+                |_| unreachable!(),
+                || Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                |_| unreachable!(),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(queue.blocked.is_none());
+        let error = queue
+            .drive(
+                |buf| Some(transmit(buf, b"next")),
+                || Poll::Ready(Ok(())),
+                |tx| {
+                    assert_eq!(tx.contents, b"next");
+                    Err(io::ErrorKind::ConnectionReset.into())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert!(queue.blocked.is_none());
+    }
+
+    #[test]
+    fn transmit_cache_reuses_one_slot_preserves_the_quantum_and_has_a_size_limit() {
+        SEND_SCRATCH.with(|slot| slot.set(Vec::with_capacity(4096)));
+        let mut sends = 0;
+        let mut queue = TransmitQueue::default();
+        assert!(
+            queue
+                .drive(
+                    |buf| {
+                        assert!(buf.capacity() >= 4096);
+                        Some(transmit(buf, b"12345678"))
+                    },
+                    || Poll::Ready(Ok(())),
+                    |tx| {
+                        sends += 1;
+                        assert_eq!(tx.contents, b"12345678");
+                        // No outstanding borrow across an application callback.
+                        assert_eq!(SEND_SCRATCH.with(Cell::take).capacity(), 0);
+                        Ok(())
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(sends * 2, MAX_TRANSMIT_DATAGRAMS);
+        assert!(
+            !queue
+                .drive(
+                    |buf| {
+                        assert!(buf.capacity() >= 4096);
+                        buf.reserve(MAX_SEND_SCRATCH + 1);
+                        None
+                    },
+                    || unreachable!(),
+                    |_| unreachable!(),
+                )
+                .unwrap()
+        );
+        assert_eq!(SEND_SCRATCH.with(Cell::take).capacity(), 0);
+    }
+}
 
 #[cfg(test)]
 mod bidi_capacity_tests {

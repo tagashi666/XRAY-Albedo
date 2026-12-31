@@ -99,4 +99,8 @@ impl AsyncUdpSocket for UdpSocket {
     fn max_receive_segments(&self) -> usize {
         self.inner.gro_segments()
     }
+
+    fn shared_receiver(&self) -> Option<super::SharedReceiver<'_>> {
+        Some(super::SharedReceiver(self))
+    }
 }

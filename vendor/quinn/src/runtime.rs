@@ -38,6 +38,14 @@ pub trait AsyncTimer: Send + Debug + 'static {
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<()>;
 }
 
+/// An internal socket that accepts nonzero receive scratch from another endpoint.
+///
+/// The constructor is private so arbitrary socket implementations cannot inspect
+/// a different connection's datagrams. A transparent wrapper may forward the
+/// handle from its inner socket if it does not transform receives.
+#[derive(Debug)]
+pub struct SharedReceiver<'a>(pub(crate) &'a dyn AsyncUdpSocket);
+
 /// Abstract implementation of a UDP socket for runtime independence
 pub trait AsyncUdpSocket: Send + Sync + Debug + 'static {
     /// Create a [`UdpPoller`] that can register a single task for write-readiness notifications
@@ -87,6 +95,13 @@ pub trait AsyncUdpSocket: Send + Sync + Debug + 'static {
     /// the value to `1..=`[`udp::BATCH_SIZE`].
     fn max_receive_batch(&self) -> usize {
         udp::BATCH_SIZE
+    }
+
+    /// Allow Quinn to receive directly through this built-in receiver using
+    /// reusable scratch. The default keeps a private buffer and always calls
+    /// this socket's own [`poll_recv`](Self::poll_recv).
+    fn shared_receiver(&self) -> Option<SharedReceiver<'_>> {
+        None
     }
 
     /// Whether datagrams might get fragmented into multiple parts

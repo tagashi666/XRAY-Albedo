@@ -70,7 +70,7 @@ work limit.
 
 A single event needs no batch allocation. Under sustained traffic one empty
 event vector per endpoint can be reused without waiting on the other driver.
-Packet buffers are never pooled or shared across independent socket reads.
+Every decoded packet owns its storage independently of the UDP scratch.
 The final GRO segment, including a plain datagram, moves intact into the
 protocol decoder. This avoids splitting off a redundant empty handle.
 The receive tests check single events, run boundaries and order, buffer
@@ -83,6 +83,21 @@ endpoint sizes its receive buffer for that many datagrams, clamped to
 upstream's batch. With GRO each slot holds 64 segments, so the upstream buffer
 takes 2.9 MiB per endpoint, and XHTTP H3 opens an endpoint for every
 connection.
+
+The Tokio UDP implementation offers a private-constructor `SharedReceiver`
+handle. Transparent wrappers such as Albedo's batch cap can forward this
+handle. Quinn then reads directly through the built-in receiver. A worker
+keeps at most one temporary receive allocation of up to 128 KiB. It offers
+the socket exactly the original number of slots and bytes per slot even if
+the cached allocation is larger. Custom receivers and larger batches use
+private endpoint storage. Selection is per socket, including across a rebind.
+
+Transmit scratch is bounded separately to one vector of up to 32 KiB per
+thread. A write that blocks keeps the complete datagram group with its
+connection until it can be retried, including across worker migration.
+Both paths remove the allocation from thread-local storage before calling
+any other code. Nested calls use independent storage. The existing GRO
+and GSO segment limits, packet sizes and work limits are unchanged.
 
 After `Endpoint::rebind`, the previous socket goes on receiving for three
 seconds after the first packet on the new one, where upstream closes it on

@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::VecDeque,
     fmt,
     future::Future,
@@ -773,12 +774,49 @@ impl std::ops::Deref for EndpointRef {
     }
 }
 
+// One full GRO aggregate fits in this slot. A large server batch retains
+// its private storage instead of paying for it on every poll.
+const MAX_RECV_SCRATCH: usize = 128 * 1024;
+thread_local! {
+    static RECV_SCRATCH: Cell<Box<[u8]>> = Cell::default();
+}
+
+struct RecvScratch(Box<[u8]>);
+
+impl RecvScratch {
+    fn take(size: usize) -> Self {
+        debug_assert!(size <= MAX_RECV_SCRATCH);
+        // Move the allocation out before invoking any callback. Reentrant
+        // polls and polls during TLS teardown can use a separate allocation.
+        let spare = RECV_SCRATCH.try_with(Cell::take).unwrap_or_default();
+        Self(if spare.len() >= size {
+            spare
+        } else {
+            vec![0; size].into_boxed_slice()
+        })
+    }
+}
+
+impl Drop for RecvScratch {
+    fn drop(&mut self) {
+        let _ = RECV_SCRATCH.try_with(|slot| {
+            let spare = slot.take();
+            slot.set(if spare.len() >= self.0.len() {
+                spare
+            } else {
+                mem::take(&mut self.0)
+            });
+        });
+    }
+}
+
 /// State directly involved in handling incoming packets
 struct RecvState {
     incoming: VecDeque<proto::Incoming>,
     connections: ConnectionSet,
-    recv_buf: Box<[u8]>,
-    /// Number of datagrams `recv_buf` holds, at most `BATCH_SIZE`
+    private_recv: Option<Box<[u8]>>,
+    recv_len: usize,
+    /// Number of datagrams the receive buffer holds, at most `BATCH_SIZE`
     recv_batch: usize,
     recv_limiter: WorkLimiter,
     // Created lazily when two packets for one connection arrive together.
@@ -793,12 +831,9 @@ impl RecvState {
         endpoint: &proto::Endpoint,
     ) -> Self {
         let recv_batch = max_receive_batch.clamp(1, BATCH_SIZE);
-        let recv_buf = vec![
-            0;
-            endpoint.config().get_max_udp_payload_size().min(64 * 1024) as usize
-                * max_receive_segments
-                * recv_batch
-        ];
+        let recv_len = endpoint.config().get_max_udp_payload_size().min(64 * 1024) as usize
+            * max_receive_segments
+            * recv_batch;
         Self {
             connections: ConnectionSet {
                 senders: FxHashMap::default(),
@@ -806,7 +841,8 @@ impl RecvState {
                 close: None,
             },
             incoming: VecDeque::new(),
-            recv_buf: recv_buf.into(),
+            private_recv: None,
+            recv_len,
             recv_batch,
             recv_limiter: WorkLimiter::new(RECV_TIME_BOUND),
             spare_events: None,
@@ -847,19 +883,38 @@ impl RecvState {
             let _ = senders[&handle].send(ConnectionEvent::Proto(events));
         });
         let batch = self.recv_batch;
+        // Re-evaluate the actual socket on every poll, including the old
+        // socket during a rebind. Only a built-in receiver can see reused
+        // contents. All datagrams leave this poll in owned BytesMut storage.
+        let size = self.recv_len;
+        let shared = if size <= MAX_RECV_SCRATCH {
+            socket.shared_receiver()
+        } else {
+            None
+        };
+        let mut scratch;
+        let (receiver, buffer) = match shared {
+            Some(receiver) => {
+                scratch = RecvScratch::take(size);
+                (receiver.0, &mut scratch.0[..size])
+            }
+            None => {
+                let private = self
+                    .private_recv
+                    .get_or_insert_with(|| vec![0; size].into_boxed_slice());
+                (socket, &mut private[..])
+            }
+        };
         let mut metas = [RecvMeta::default(); N];
         let mut iovs: [IoSliceMut; N] = {
-            let mut bufs = self
-                .recv_buf
-                .chunks_mut(self.recv_buf.len() / batch)
-                .map(IoSliceMut::new);
+            let mut bufs = buffer.chunks_mut(size / batch).map(IoSliceMut::new);
 
-            // self.recv_buf is chunked into `batch` items; the iovs past them
+            // The buffer is chunked into `batch` items; the iovs past them
             // stay empty and are never passed to the socket.
             std::array::from_fn(|_| bufs.next().unwrap_or_else(|| IoSliceMut::new(&mut [])))
         };
         loop {
-            match socket.poll_recv(cx, &mut iovs[..batch], &mut metas[..batch]) {
+            match receiver.poll_recv(cx, &mut iovs[..batch], &mut metas[..batch]) {
                 Poll::Ready(Ok(msgs)) => {
                     self.recv_limiter.record_work(msgs.max(1));
                     for (meta, buf) in metas.iter().zip(iovs.iter()).take(msgs) {
@@ -930,7 +985,7 @@ impl fmt::Debug for RecvState {
         f.debug_struct("RecvState")
             .field("incoming", &self.incoming)
             .field("connections", &self.connections)
-            // recv_buf too large
+            .field("recv_len", &self.recv_len)
             .field("recv_limiter", &self.recv_limiter)
             .finish_non_exhaustive()
     }
@@ -1049,6 +1104,127 @@ impl<T, F: FnMut(ConnectionHandle, ProtoEvents<T>)> Drop for EventRun<'_, T, F> 
 #[cfg(test)]
 mod receive_tests {
     use super::*;
+
+    #[test]
+    fn nested_receives_use_distinct_storage_and_return_only_the_larger_slot() {
+        RECV_SCRATCH.with(|slot| slot.set(Box::default()));
+        let mut outer = RecvScratch::take(1472);
+        outer.0[0] = 3;
+        let retained;
+        {
+            let mut inner = RecvScratch::take(1472 * 64);
+            inner.0[0] = 7;
+            retained = inner.0.as_ptr();
+            assert_ne!(retained, outer.0.as_ptr());
+        }
+        assert_eq!(outer.0[0], 3);
+        drop(outer);
+        let next = RecvScratch::take(1472);
+        assert_eq!(next.0.as_ptr(), retained);
+        assert_eq!(next.0.len(), 1472 * 64);
+    }
+
+    #[cfg(all(
+        feature = "runtime-tokio",
+        any(feature = "ring", feature = "aws-lc-rs")
+    ))]
+    #[test]
+    fn only_a_builtin_receiver_sees_shared_storage_across_socket_changes() {
+        #[derive(Debug)]
+        struct TestSocket {
+            shared: bool,
+            size: usize,
+        }
+        impl AsyncUdpSocket for TestSocket {
+            fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn crate::UdpPoller>> {
+                unreachable!()
+            }
+
+            fn try_send(&self, _: &udp::Transmit<'_>) -> io::Result<()> {
+                unreachable!()
+            }
+
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                unreachable!()
+            }
+
+            fn shared_receiver(&self) -> Option<crate::SharedReceiver<'_>> {
+                self.shared.then_some(crate::SharedReceiver(self))
+            }
+
+            fn poll_recv(
+                &self,
+                _: &mut Context,
+                buffers: &mut [IoSliceMut<'_>],
+                _: &mut [RecvMeta],
+            ) -> Poll<io::Result<usize>> {
+                assert_eq!(buffers.len(), 1);
+                assert_eq!(buffers[0].len(), self.size);
+                if self.shared {
+                    buffers[0].fill(42);
+                    Poll::Pending
+                } else {
+                    assert!(buffers[0].iter().all(|v| *v == 0));
+                    Poll::Ready(Err(io::ErrorKind::NetworkUnreachable.into()))
+                }
+            }
+        }
+        let mut endpoint =
+            proto::Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+        let (sender, _) = mpsc::unbounded_channel();
+        let mut state = RecvState::new(sender, 64, 1, &endpoint);
+        let mut cx = Context::from_waker(Waker::noop());
+        RECV_SCRATCH.with(|slot| slot.set(vec![0; MAX_RECV_SCRATCH].into_boxed_slice()));
+        let socket = TestSocket {
+            shared: true,
+            size: 1472 * 64,
+        };
+        state
+            .poll_socket(
+                &mut cx,
+                &mut endpoint,
+                &socket,
+                &crate::TokioRuntime,
+                Instant::now(),
+            )
+            .unwrap();
+        assert!(state.private_recv.is_none());
+        let private = TestSocket {
+            shared: false,
+            ..socket
+        };
+        let result = state.poll_socket(
+            &mut cx,
+            &mut endpoint,
+            &private,
+            &crate::TokioRuntime,
+            Instant::now(),
+        );
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::NetworkUnreachable));
+        assert_eq!(state.private_recv.as_ref().unwrap().len(), socket.size);
+        let cached = RECV_SCRATCH.with(Cell::take);
+        assert_eq!(cached.len(), MAX_RECV_SCRATCH);
+        assert_eq!(cached[0], 42);
+        assert_eq!(cached[socket.size], 0);
+
+        let (sender, _) = mpsc::unbounded_channel();
+        let mut large = RecvState::new(sender, 128, 1, &endpoint);
+        let socket = TestSocket {
+            shared: true,
+            size: 1472 * 128,
+        };
+        large
+            .poll_socket(
+                &mut cx,
+                &mut endpoint,
+                &socket,
+                &crate::TokioRuntime,
+                Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(large.private_recv.as_ref().unwrap().len(), socket.size);
+        assert!(RECV_SCRATCH.with(Cell::take).is_empty());
+    }
 
     #[test]
     fn a_single_event_is_forwarded_on_return_without_a_batch_allocation() {

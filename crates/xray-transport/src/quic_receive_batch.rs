@@ -59,6 +59,10 @@ impl AsyncUdpSocket for ReceiveBatchCap {
         self.batch.min(self.inner.max_receive_batch())
     }
 
+    fn shared_receiver(&self) -> Option<quinn::SharedReceiver<'_>> {
+        self.inner.shared_receiver()
+    }
+
     fn may_fragment(&self) -> bool {
         self.inner.may_fragment()
     }
@@ -128,6 +132,19 @@ mod tests {
         })
         .await
         .expect("the endpoint driver polls its socket")
+    }
+
+    #[tokio::test]
+    async fn capped_tokio_socket_forwards_the_builtin_receiver_only() {
+        use quinn::Runtime as _;
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let inner = quinn::TokioRuntime.wrap_udp_socket(socket).unwrap();
+        let endpoint = cap(inner, 1);
+        assert!(endpoint.shared_receiver().is_some());
+        assert_eq!(endpoint.max_receive_batch(), 1);
+        let private = cap(Arc::new(RecordingSocket::default()), 1);
+        assert!(private.shared_receiver().is_none());
     }
 
     #[tokio::test]
