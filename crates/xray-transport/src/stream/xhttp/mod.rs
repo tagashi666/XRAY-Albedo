@@ -10,6 +10,7 @@ pub(crate) mod read_gate;
 // requests on them.
 pub(crate) use h3::{connect_h3_candidates, H3Client};
 mod padding;
+mod post_pacing;
 mod request;
 mod session;
 mod transport;

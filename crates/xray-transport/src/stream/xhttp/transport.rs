@@ -43,6 +43,7 @@ use super::h3::{
     H3QuicConfig, H3ResponseBody,
 };
 use super::padding::draw_range;
+use super::post_pacing::{Pacer, Receipt};
 use super::request::{
     compose_packet_request, compose_stream_request, XhttpRequest, XhttpRequestBody,
     XhttpRequestError, XhttpStreamBody,
@@ -256,6 +257,7 @@ pub struct XhttpTransport {
     h3_quic: Arc<H3QuicConfig>,
     rng: Arc<StdMutex<Box<dyn RngCore + Send>>>,
     xmux: Arc<XmuxManager>,
+    pacing: Option<Arc<Pacer>>,
 }
 
 impl fmt::Debug for XhttpTransport {
@@ -325,7 +327,17 @@ impl XhttpTransport {
             clock,
             HTTP_MULTIPLEXED_IDLE_TIMEOUT,
         )?);
+        let pacing = if config.mode == XhttpMode::PacketUp
+            && matches!(
+                config.uplink_data.placement,
+                XhttpUplinkDataPlacement::Auto | XhttpUplinkDataPlacement::Body
+            ) {
+            Pacer::for_core(&xmux.h2_settings.budget, http_version)
+        } else {
+            None
+        };
         Ok(Self {
+            pacing,
             config: Arc::new(config),
             endpoint: Arc::new(endpoint),
             http_version,
@@ -871,7 +883,7 @@ impl XhttpTransport {
             .clamp(PACKET_RESPONSE_CAP_FALLBACK, MAX_PACKET_RESPONSE_TASKS);
         let budget = &self.xmux.h2_settings.budget;
         let mobile = budget.is_mobile();
-        let (uplink, mut worker_input) = if mobile
+        let (mut uplink, mut worker_input) = if mobile
             && matches!(
                 self.config.uplink_data.placement,
                 XhttpUplinkDataPlacement::Header | XhttpUplinkDataPlacement::Cookie
@@ -882,6 +894,7 @@ impl XhttpTransport {
         } else {
             packet_pipe(max_packet)
         };
+        uplink.pacing = self.pacing.clone();
         // Status-only responses have no POST body but still own a request
         // task and a transport stream until they are drained.
         let response_cap = if mobile {
@@ -1040,6 +1053,23 @@ impl XhttpTransport {
                         return Ok(());
                     };
 
+                    let receipt = if let Some(pacer) = &self.pacing {
+                        // Only the FIFO wait may add a new delay. Reap
+                        // responses during it and keep one queue position.
+                        let ticket = watch_responses(&mut responses, async {
+                            Ok(pacer.admit(body.len()).await)
+                        })
+                        .await?;
+                        if let Some((error, _)) = failure.error() {
+                            return Err(XhttpTransportError::Io(error));
+                        }
+                        // Measure the next configured interval from this
+                        // actual admission, not from before the FIFO wait.
+                        last_request = Some(Instant::now());
+                        ticket
+                    } else {
+                        None
+                    };
                     self.rotate_packet_client_if_needed(
                         &mut upload_client,
                         &mut rotated_upload_usage,
@@ -1056,6 +1086,7 @@ impl XhttpTransport {
                         &upload_client,
                         &dial,
                         request,
+                        receipt,
                         &mut responses,
                         &failure,
                     ))
@@ -1183,10 +1214,12 @@ impl XhttpTransport {
         client: &Arc<XmuxClient>,
         dial: &XhttpModeDial,
         request: PreparedRequest,
+        receipt: Option<Receipt>,
         responses: &mut JoinSet<Result<(), StoredFailure>>,
         failure: &Arc<SharedFailure>,
     ) -> Result<(), XhttpTransportError> {
         let monitor = PacketMonitor {
+            receipt,
             client,
             responses,
             failure,
@@ -1349,6 +1382,7 @@ impl XhttpTransport {
 }
 
 struct PacketMonitor<'a> {
+    receipt: Option<Receipt>,
     client: &'a Arc<XmuxClient>,
     responses: &'a mut JoinSet<Result<(), StoredFailure>>,
     failure: &'a Arc<SharedFailure>,
@@ -1366,6 +1400,9 @@ impl PacketMonitor<'_> {
         send: impl Future<Output = Result<(), XhttpTransportError>>,
         receive: impl Future<Output = Result<(), XhttpTransportError>> + Send + 'static,
     ) -> Result<(), XhttpTransportError> {
+        // Setup is complete. A response which preceded the upload is
+        // not an acknowledgement and must not train the pacer.
+        let measurement = self.receipt.map(|receipt| (receipt, Instant::now()));
         tokio::pin!(send);
         let mut receive = Box::pin(receive);
         tokio::select! {
@@ -1380,7 +1417,13 @@ impl PacketMonitor<'_> {
         let failure = Arc::clone(self.failure);
         self.responses.spawn(async move {
             let _activity = activity;
-            receive.await.map_err(|error| {
+            let result = receive.await;
+            if result.is_ok() {
+                if let Some((receipt, start)) = measurement {
+                    receipt.complete(start.elapsed());
+                }
+            }
+            result.map_err(|error| {
                 if error.retires_client() {
                     client.mark_closed();
                 }
@@ -1882,12 +1925,20 @@ async fn take_packet_input(
         interval.await?;
         Ok(input.take_reserved().await)
     };
+    watch_responses(responses, next).await
+}
+
+async fn watch_responses<T>(
+    responses: &mut JoinSet<Result<(), StoredFailure>>,
+    next: impl Future<Output = Result<T, XhttpTransportError>>,
+) -> Result<T, XhttpTransportError> {
     tokio::pin!(next);
     loop {
         if responses.is_empty() {
             return next.await;
         }
         tokio::select! {
+            biased;
             response = responses.join_next() => {
                 let response = response.ok_or_else(|| {
                     XhttpTransportError::BackgroundTask(
@@ -3779,6 +3830,7 @@ mod packet_buffer_tests {
             Ok(())
         };
         PacketMonitor {
+            receipt: None,
             client: &client,
             responses: &mut responses,
             failure: &failure,
@@ -3791,6 +3843,7 @@ mod packet_buffer_tests {
 
         let (reply, wait) = oneshot::channel();
         PacketMonitor {
+            receipt: None,
             client: &client,
             responses: &mut responses,
             failure: &failure,

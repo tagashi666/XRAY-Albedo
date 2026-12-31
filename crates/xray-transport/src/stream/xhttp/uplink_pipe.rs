@@ -207,6 +207,7 @@ fn packet_pipe_with_opening(
     }));
     (
         PacketPipeWriter {
+            pacing: None,
             shared: Arc::clone(&shared),
             budget,
             waiting: None,
@@ -279,6 +280,7 @@ fn remember(slot: &mut Option<Waker>, waker: &Waker) {
 
 /// The flow's side: accepts bytes while fewer than the capacity are waiting.
 pub(super) struct PacketPipeWriter {
+    pub(super) pacing: Option<Arc<super::post_pacing::Pacer>>,
     budget: Option<PostBudget>,
     waiting: Option<(usize, WaitForBody)>,
     shared: Arc<Mutex<State>>,
@@ -315,7 +317,14 @@ impl AsyncWrite for PacketPipeWriter {
             coop.made_progress();
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        let mut accepted = input.len().min(state.capacity - state.body.len());
+        // A lower target can delay the next write but must never
+        // truncate or reframe an already accepted body.
+        let capacity = this.pacing.as_ref().map_or(state.capacity, |pacer| {
+            state
+                .capacity
+                .min(pacer.body_limit(state.last_body_len <= 2048))
+        });
+        let mut accepted = input.len().min(capacity.saturating_sub(state.body.len()));
         if accepted == 0 {
             if input.is_empty() {
                 coop.made_progress();
@@ -326,7 +335,6 @@ impl AsyncWrite for PacketPipeWriter {
         }
         if let Some(posts) = &this.budget {
             let used = state.body.len();
-            let capacity = state.capacity;
             let first = if used == 0 && accepted <= posts.first {
                 posts.first
             } else {
