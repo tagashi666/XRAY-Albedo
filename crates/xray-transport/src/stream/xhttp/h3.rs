@@ -1027,6 +1027,10 @@ fn mobile_window_limit(budget: &Budget) -> u64 {
     (budget.limit(Category::H3) / 8).min(1 << 20) as u64
 }
 
+pub(super) fn uses_single_outbound_pool(budget: &Budget) -> bool {
+    GrowthPool::for_core(budget).dedicated
+}
+
 pub(super) fn mobile_connection_limit(budget: &Budget) -> usize {
     GrowthPool::for_core(budget).connections
 }
@@ -1045,6 +1049,9 @@ struct GrowthPool {
     bulk: Arc<Semaphore>,
     uploads: Arc<Semaphore>,
     surplus: Arc<Semaphore>,
+    // A second gate on the upload subset, not an additional allocation.
+    // The full surplus remains available to GETs if no POST needs it.
+    send_surplus: Option<Arc<Semaphore>>,
 }
 
 impl GrowthPool {
@@ -1092,6 +1099,12 @@ impl GrowthPool {
             bulk: pool(bulk),
             uploads: pool(uploads),
             surplus: pool(surplus),
+            // A POST can spend several grants before a competing GET
+            // reads its first 24 KiB. Protect one upload-pool-sized slice
+            // of the 3.25 MiB surplus for those later readers. The first
+            // 64 KiB per uploader and every dial remain independent.
+            send_surplus: (!dedicated && !budget.is_low_memory())
+                .then(|| pool(surplus.saturating_sub(uploads))),
         })
     }
 }
@@ -1105,6 +1118,7 @@ struct MobileCredit {
     bulk: Option<OwnedSemaphorePermit>,
     upload: Option<OwnedSemaphorePermit>,
     surplus: Option<OwnedSemaphorePermit>,
+    send_surplus: Option<OwnedSemaphorePermit>,
     send: u64,
     receive: u64,
 }
@@ -1125,6 +1139,7 @@ impl MobileCredit {
             bulk: None,
             upload: None,
             surplus: None,
+            send_surplus: None,
             send,
             receive,
         })
@@ -1242,7 +1257,27 @@ impl MobileCredit {
             target
         };
         // A final incomplete doubling still represents useful bandwidth.
-        let delta = (target - *current).min(pool.available_permits() as u64) as u32;
+        let mut delta = (target - *current).min(pool.available_permits() as u64) as u32;
+        // A snapshot of available_permits alone cannot protect a floor:
+        // competing senders may all have observed the same headroom.
+        // Take both permits before committing any change. An unsuccessful
+        // reservation releases both, including on a racing host warning.
+        let send_permit = if send && *current >= post {
+            if let Some(cap) = &self.pool.send_surplus {
+                delta = delta.min(cap.available_permits() as u32);
+                if delta == 0 {
+                    return *current;
+                }
+                let Ok(permit) = cap.clone().try_acquire_many_owned(delta) else {
+                    return *current;
+                };
+                Some(permit)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if delta == 0 {
             return *current;
         }
@@ -1259,6 +1294,12 @@ impl MobileCredit {
             .try_grow_guarded(delta as usize, 0, Some(pressure_step))
         {
             return *current;
+        }
+        if let Some(paid) = send_permit {
+            match &mut self.send_surplus {
+                Some(extra) => extra.merge(paid),
+                None => self.send_surplus = Some(paid),
+            }
         }
         match held {
             Some(extra) => extra.merge(permit),
@@ -3956,6 +3997,63 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod mobile_tests {
     use super::*;
+
+    #[test]
+    fn concurrent_mobile_posts_cannot_spend_the_readers_share_of_surplus() {
+        let budget = Budget::mobile();
+        let pool = GrowthPool::for_core(&budget);
+        let start = pool.surplus.available_permits();
+        let upload_cap = pool.send_surplus.as_ref().unwrap();
+        assert_eq!(start, (3 << 20) + (256 << 10));
+        assert_eq!(upload_cap.available_permits(), start - (2 << 20));
+        let mut uploads: Vec<_> = (0..24)
+            .map(|_| MobileCredit::new(budget.clone(), MOBILE_INITIAL_CREDIT).unwrap())
+            .collect();
+        let first = MOBILE_INITIAL_SEND + MOBILE_POST_SHARE;
+        for post in &mut uploads {
+            assert_eq!(post.grant(true, 1 << 20), first);
+        }
+        std::thread::scope(|scope| {
+            for group in uploads.chunks_mut(4) {
+                scope.spawn(move || {
+                    for _ in 0..8 {
+                        for post in group.iter_mut() {
+                            post.grant(true, 1 << 20);
+                        }
+                    }
+                });
+            }
+        });
+        // Races can grant less than the ceiling. Complete any remaining
+        // partial step with no contention before checking exact amounts.
+        for post in &mut uploads {
+            post.grant(true, 1 << 20);
+        }
+        assert_eq!(upload_cap.available_permits(), 0);
+        assert_eq!(pool.surplus.available_permits(), 2 << 20);
+        let mut readers: Vec<_> = (0..16)
+            .map(|_| MobileCredit::new(budget.clone(), MOBILE_INITIAL_CREDIT).unwrap())
+            .collect();
+        let guaranteed = MOBILE_INITIAL_CREDIT + 96 * 1024;
+        for reader in &mut readers {
+            assert_eq!(reader.progressing_receive(1 << 20), guaranteed);
+        }
+        for reader in &mut readers {
+            assert_eq!(reader.progressing_receive(1 << 20), 2 * guaranteed);
+        }
+        assert_eq!(budget.snapshot().denied, 0);
+        drop(uploads);
+        assert_eq!(upload_cap.available_permits(), start - (2 << 20));
+        let before = readers[0].receive;
+        assert!(readers[0].progressing_receive(1 << 20) > before);
+        drop(readers);
+        assert_eq!(pool.surplus.available_permits(), start);
+        assert_eq!(budget.snapshot().used, 0);
+        assert!(GrowthPool::new(&Budget::low_memory(), false)
+            .send_surplus
+            .is_none());
+        assert!(GrowthPool::new(&budget, true).send_surplus.is_none());
+    }
 
     #[test]
     fn fanout_retries_protected_credit_and_shares_surplus_after_a_blocked_opening() {

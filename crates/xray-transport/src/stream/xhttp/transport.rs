@@ -895,7 +895,14 @@ impl XhttpTransport {
             packet_pipe(max_packet)
         };
         uplink.pacing = self.pacing.clone();
-        if self.pacing.is_some() {
+        // Delayed filling trades a wake-up for a larger turn in a
+        // crowded POST pool. LowMemory and a dedicated QUIC peer are
+        // limited by smaller flights. Keep feeding them continuously.
+        if self.pacing.is_some()
+            && !budget.is_low_memory()
+            && (self.http_version != XhttpHttpVersion::Http3
+                || !super::h3::uses_single_outbound_pool(budget))
+        {
             worker_input.pace_bulk(self.config.min_posts_interval_ms.from);
         }
         // Status-only responses have no POST body but still own a request
