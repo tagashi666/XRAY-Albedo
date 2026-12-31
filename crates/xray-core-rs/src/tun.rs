@@ -292,6 +292,9 @@ struct TcpUploadBridgePolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TcpUploadBatchPolicy {
+    // When the next layer already assembles the POST, one extra 64 KiB
+    // scratch allocation and a full payload copy per batch are redundant.
+    gather_in_transport: bool,
     max_batch_messages: usize,
     max_batch_bytes: usize,
 }
@@ -382,6 +385,7 @@ const THROUGHPUT_FLOW_BUDGET_POLICY: FlowBudgetPolicy = FlowBudgetPolicy {
 const DEFAULT_TCP_UPLOAD_BRIDGE_POLICY: TcpUploadBridgePolicy = TcpUploadBridgePolicy {
     channel_depth: TCP_BRIDGE_CHANNEL_DEPTH,
     batch: TcpUploadBatchPolicy {
+        gather_in_transport: false,
         max_batch_messages: TCP_BRIDGE_WRITE_BATCH_MAX_MESSAGES,
         max_batch_bytes: TCP_BRIDGE_WRITE_BATCH_MAX_BYTES,
     },
@@ -391,6 +395,7 @@ const DEFAULT_TCP_UPLOAD_BRIDGE_POLICY: TcpUploadBridgePolicy = TcpUploadBridgeP
 const MOBILE_TCP_UPLOAD_BRIDGE_POLICY: TcpUploadBridgePolicy = TcpUploadBridgePolicy {
     channel_depth: MOBILE_TCP_BRIDGE_CHANNEL_DEPTH,
     batch: TcpUploadBatchPolicy {
+        gather_in_transport: false,
         max_batch_messages: MOBILE_TCP_BRIDGE_WRITE_BATCH_MAX_MESSAGES,
         max_batch_bytes: MOBILE_TCP_BRIDGE_WRITE_BATCH_MAX_BYTES,
     },
@@ -400,6 +405,7 @@ const MOBILE_TCP_UPLOAD_BRIDGE_POLICY: TcpUploadBridgePolicy = TcpUploadBridgePo
 const LOW_MEMORY_TCP_UPLOAD_BRIDGE_POLICY: TcpUploadBridgePolicy = TcpUploadBridgePolicy {
     channel_depth: LOW_MEMORY_TCP_BRIDGE_CHANNEL_DEPTH,
     batch: TcpUploadBatchPolicy {
+        gather_in_transport: false,
         max_batch_messages: LOW_MEMORY_TCP_BRIDGE_WRITE_BATCH_MAX_MESSAGES,
         max_batch_bytes: LOW_MEMORY_TCP_BRIDGE_WRITE_BATCH_MAX_BYTES,
     },
@@ -5340,10 +5346,13 @@ async fn open_tcp_bridge(
     let bridge_operation_timeout =
         is_dns_proxy.then_some(bridge_idle_timeout.min(dns_operation_timeout));
     connection.mark_active();
-    let packet_transport = matches!(
-        outbound.primary(),
-        TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_)
-    );
+    let packet_pipe = matches!(outbound.primary(), TcpOutbound::Vless(vless)
+        if vless.gathers_upload_in_xhttp() && Budget::current().is_mobile());
+    let packet_transport = packet_pipe
+        || matches!(
+            outbound.primary(),
+            TcpOutbound::Hysteria(_) | TcpOutbound::Wireguard(_)
+        );
     // QUIC and the WireGuard TCP stack already have send windows. A short
     // bridge queue feeds them without keeping another 8 MiB per flow in TUN.
     let upload_queue_packets = packet_transport.then_some(PACKET_TRANSPORT_UPLOAD_QUEUE_PACKETS);
@@ -5428,6 +5437,7 @@ async fn open_tcp_bridge(
         return None;
     }
     let mut upload_policy = context.runtime_policy.tcp_upload.batch;
+    upload_policy.gather_in_transport = packet_pipe;
     if packet_transport {
         // These transports already buffer and packetize writes. Multi-megabyte
         // bridge batches only duplicate their queued data and retain large
@@ -6176,11 +6186,10 @@ where
     // Mobile copies need their own credit while the source and scratch
     // allocations overlap. With no spare room, write the originals directly.
     let budget = Budget::current();
-    let scratch = budget
-        .is_mobile()
+    let scratch = (budget.is_mobile() && !policy.gather_in_transport)
         .then(|| budget.try_reserve(Category::TunTcp, TCP_BRIDGE_COALESCE_BYTES))
         .flatten();
-    let coalesce = !budget.is_mobile() || scratch.is_some();
+    let coalesce = !policy.gather_in_transport && (!budget.is_mobile() || scratch.is_some());
     if scratch.is_some() {
         *batch = BytesMut::with_capacity(TCP_BRIDGE_COALESCE_BYTES);
     }
@@ -9382,6 +9391,57 @@ mod tests {
             })
         );
         assert_eq!(tun.poll_udp_response_gap_event(), None);
+    }
+
+    #[tokio::test]
+    async fn a_packet_pipe_keeps_batch_flush_and_credit_without_the_bridge_copy() {
+        for budget in [Budget::mobile(), Budget::low_memory()] {
+            budget
+                .scope(async {
+                    let (tx, mut rx) = mpsc::channel(4);
+                    let mut policy = MOBILE_TCP_UPLOAD_BRIDGE_POLICY.batch;
+                    policy.gather_in_transport = true;
+                    let state = Arc::new(TcpUploadBufferState::default());
+                    let chunk = |s: &'static [u8]| {
+                        StackToRemoteData::tracked(
+                            Bytes::from_static(s),
+                            TcpUploadReservation::new(state.clone(), s.len()),
+                        )
+                    };
+                    let first = chunk(b"first");
+                    tx.try_send(chunk(b"-second")).unwrap();
+                    tx.try_send(chunk(b"-third")).unwrap();
+                    let mut writer = CountingWrite::default();
+                    let mut batch = BytesMut::new();
+                    let mut grants = Vec::new();
+                    let tun = TunEndpoint::new(xray_tun::TunConfig {
+                        mtu: 1500,
+                        queue_depth: 1,
+                    });
+                    write_stack_batch_to_remote(
+                        &mut writer,
+                        &test_tcp443_target(),
+                        None,
+                        first,
+                        &mut rx,
+                        &tun,
+                        policy,
+                        &mut batch,
+                        &mut grants,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(writer.written, b"first-second-third");
+                    assert_eq!(writer.writes, 3);
+                    assert_eq!(writer.flushes, 1);
+                    assert_eq!(state.pending_bytes(), 0);
+                    assert_eq!(batch.capacity(), 0);
+                    assert_eq!(budget.snapshot().peak, 0);
+                    assert_eq!(tun.stats().await.tcp_remote_write_batches, 1);
+                })
+                .await;
+        }
     }
 
     #[tokio::test]

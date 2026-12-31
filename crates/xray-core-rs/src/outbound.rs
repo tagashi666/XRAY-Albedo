@@ -928,6 +928,15 @@ impl VlessTcpOutbound {
         &self.payload.carrier.transport_layer
     }
 
+    /// The plain VLESS writer feeds an XHTTP body assembly pipe. Mux
+    /// and encrypted payloads still benefit from batching above framing.
+    pub(crate) fn gathers_upload_in_xhttp(&self) -> bool {
+        !self.pools_tcp_flows()
+            && self.encryption().is_none()
+            && matches!(self.transport_layer(), TransportLayer::Xhttp(xhttp)
+                if xhttp.config().mode == xray_transport::stream::XhttpMode::PacketUp)
+    }
+
     pub fn user(&self) -> &VlessUser {
         &self.payload.user
     }
