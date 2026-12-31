@@ -96,7 +96,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::task::{Context, Waker};
 
-use futures_util::task::AtomicWaker;
 use tokio::sync::Notify;
 use tokio::time::{Duration, Instant};
 
@@ -866,6 +865,14 @@ struct StreamState {
 }
 
 impl StreamState {
+    fn extracted(&mut self, count: usize) {
+        if count != 0 {
+            if let Some(pending) = &mut self.small_frames {
+                *pending = pending.saturating_sub(count);
+            }
+        }
+    }
+
     fn compact_backlog(&mut self, stalled: bool) {
         if self.was_reset || self.compact.is_none() {
             return;
@@ -1066,7 +1073,7 @@ struct StreamWindows {
     stream_max: usize,
     /// The gate's closures at the last evaluation.
     closures: AtomicU64,
-    driver: AtomicWaker,
+    driver: Mutex<Option<Waker>>,
 }
 
 impl StreamWindows {
@@ -1089,8 +1096,12 @@ impl StreamWindows {
         };
         if due {
             self.target.store(wanted, Ordering::Relaxed);
-            self.pending.store(window(wanted), Ordering::Release);
-            self.driver.wake();
+            if self.pending.swap(window(wanted), Ordering::AcqRel) == 0 {
+                let driver = lock(&self.driver).clone();
+                if let Some(driver) = driver {
+                    driver.wake();
+                }
+            }
         }
     }
 }
@@ -1125,7 +1136,7 @@ impl ConnectionStreams {
                 behind: AtomicUsize::new(0),
                 stream_max: stream_max as usize,
                 closures: AtomicU64::new(0),
-                driver: AtomicWaker::new(),
+                driver: Mutex::new(None),
             }),
         )
     }
@@ -1160,11 +1171,17 @@ impl ConnectionStreams {
             .map_or(0, |windows| windows.stream_max)
     }
 
-    /// Called by the connection's driver on every poll: remembers its waker
-    /// and hands over a connection window target to apply.
-    pub(crate) fn take_target(&self, waker: &Waker) -> Option<u32> {
+    /// Registration and applying an update are rare. The same driver polls
+    /// repeatedly between updates and needs only a load on that path.
+    pub(crate) fn take_target(&self, waker: &Waker, registered: &mut Option<Waker>) -> Option<u32> {
         let windows = self.windows.as_ref()?;
-        windows.driver.register(waker);
+        if registered.as_ref().is_none_or(|old| !old.will_wake(waker)) {
+            *lock(&windows.driver) = Some(waker.clone());
+            *registered = Some(waker.clone());
+        }
+        if windows.pending.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         match windows.pending.swap(0, Ordering::AcqRel) {
             0 => None,
             target => Some(target),
@@ -1218,6 +1235,9 @@ impl ConnectionStreams {
     }
 
     fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
         self.refund_read(bytes);
         self.gate.release(bytes);
         if let Some(windows) = &self.windows {
@@ -1395,18 +1415,22 @@ impl ConnectionStreams {
 
     #[cfg(test)]
     fn received(&self, id: u32, bytes: usize) -> usize {
-        self.received_batch(id, bytes, 0)
+        self.received_batch(id, bytes, 0, None)
     }
 
     /// DATA arrived for stream `id`: `bytes` count until its reader takes
     /// them. Nothing counts for a stream without a reader.
-    fn received_batch(&self, id: u32, bytes: usize, small_frames: usize) -> usize {
-        let record = || {
-            let streams = lock(&self.streams);
-            let stream = streams.get(&id)?;
+    fn received_batch(
+        &self,
+        id: u32,
+        bytes: usize,
+        small_frames: usize,
+        mut hint: Option<&mut LastStream>,
+    ) -> usize {
+        let record = |stream: &Mutex<StreamState>| {
             let mut state = lock(stream);
             if state.was_reset {
-                return Some(false);
+                return false;
             }
             if bytes > 0 {
                 state.unread += bytes;
@@ -1418,15 +1442,31 @@ impl ConnectionStreams {
                 }
             }
             state.compact_backlog(false);
-            Some(true)
+            true
         };
-        // A miss might race a registration. Retry only after it finishes,
-        // leaving ordinary traffic with a single lookup.
-        if !record().unwrap_or_else(|| {
-            let _registration = self.registration_guard();
-            record().unwrap_or(false)
-        }) {
-            return 0;
+        // A single busy response commonly spans dozens of socket reads.
+        // The socket reader owns this weak hint. No map lock is needed on
+        // a hit, and a released stream cannot pin a body or regain credit.
+        let hit = hint.as_ref().is_some_and(|last| {
+            last.id == id && last.state.upgrade().is_some_and(|stream| record(&stream))
+        });
+        if !hit {
+            let mut lookup = || {
+                let streams = lock(&self.streams);
+                let stream = streams.get(&id)?;
+                if let Some(last) = &mut hint {
+                    last.id = id;
+                    last.state = Arc::downgrade(stream);
+                }
+                Some(record(stream))
+            };
+            // A miss may race registration of a newly opened stream.
+            if !lookup().unwrap_or_else(|| {
+                let _registration = self.registration_guard();
+                lookup().unwrap_or(false)
+            }) {
+                return 0;
+            }
         }
         if self.gate.is_closed() {
             self.gate.ensure_watch();
@@ -1464,11 +1504,10 @@ impl std::fmt::Debug for StreamUnread {
 impl StreamUnread {
     /// h2 has released the frame descriptors. A partial application read
     /// leaves the rest of the payload charged normally.
-    pub(crate) fn extracted_small_frames(&self, count: usize) {
+    pub(crate) fn waiting_after(&self, count: usize) {
         let mut state = lock(&self.state);
-        if let Some(pending) = &mut state.small_frames {
-            *pending = pending.saturating_sub(count);
-        }
+        state.extracted(count);
+        state.ran_dry = true;
     }
 
     /// Only regulated XHTTP connections can detect a standing queue.
@@ -1573,20 +1612,30 @@ impl StreamUnread {
     }
 
     /// The reader found nothing to read.
-    pub(crate) fn ran_dry(&self) {
-        lock(&self.state).ran_dry = true;
+    #[cfg(test)]
+    fn ran_dry(&self) {
+        self.waiting_after(0);
     }
 
     /// The reader took `bytes`: returns the credit to release to h2 now,
     /// which is `bytes` less what the stream withholds, or more when it gets
     /// withheld credit back, and what to grant the stream on top.
+    #[cfg(test)]
     pub(crate) fn consumed(&self, bytes: usize) -> (usize, usize) {
         self.consumed_with_estimate(bytes, 0)
+    }
+
+    pub(crate) fn consumed_batch(&self, bytes: usize, extracted: usize) -> (usize, usize) {
+        self.account_read(bytes, 0, extracted)
     }
 
     /// gRPC refunds the connection on arrival. Apply its BDP estimate
     /// individually to readers, without raising SETTINGS on idle calls.
     pub(crate) fn consumed_with_estimate(&self, bytes: usize, estimate: usize) -> (usize, usize) {
+        self.account_read(bytes, estimate, 0)
+    }
+
+    fn account_read(&self, bytes: usize, estimate: usize, extracted: usize) -> (usize, usize) {
         let now = Instant::now();
         let max = self.connection.stream_max();
         let room = if max > 0 {
@@ -1596,6 +1645,7 @@ impl StreamUnread {
         };
         let (taken, release, grant) = {
             let mut state = lock(&self.state);
+            state.extracted(extracted);
             let taken = state.unread.min(bytes);
             state.unread -= taken;
             state.last_progress = now;
@@ -1614,6 +1664,24 @@ impl StreamUnread {
             state.least = state.least.min(state.unread);
             state.taken += bytes;
             state.took(bytes, now);
+            // A healthy mobile stream at the first growth threshold or
+            // above cannot earn any more credit until it has consumed a
+            // full window. Do not recalculate its fair share on every
+            // partial read. The first bulk read must still register it.
+            if max != 0
+                && self.connection.gate.growth.is_some()
+                && state.readers.is_some()
+                && state.window >= 128 << 10
+                && state.taken_since_growth < state.window
+                && state.owed == 0
+                && state.excess == 0
+                && state.withheld == 0
+            {
+                drop(state);
+                self.connection.release(taken);
+                self.connection.evaluate_at(now);
+                return (bytes, 0);
+            }
             // The opening share goes back as the stream's own bytes are
             // taken: what was read of it is no longer credit nobody earned.
             let earned = state.opening.min(bytes);
@@ -1774,6 +1842,10 @@ impl Drop for StreamUnread {
         lock(&self.connection.streams).remove(&self.id);
         let (left, withheld) = {
             let mut state = lock(&self.state);
+            // A frame counter may have upgraded its weak hint just before
+            // the map removal. Under this same lock it either counted the
+            // bytes already (released below) or must now ignore the stream.
+            state.was_reset = true;
             state.end_opening(&self.connection.gate);
             state.return_growth(&self.connection.gate);
             (std::mem::take(&mut state.unread), state.take_withheld())
@@ -1824,11 +1896,19 @@ fn regulate(stream: &mut StreamState, cap: usize, gated: bool) -> bool {
     behind
 }
 
+#[derive(Debug, Default)]
+struct LastStream {
+    owner: Weak<ConnectionStreams>,
+    state: Weak<Mutex<StreamState>>,
+    id: u32,
+}
+
 /// Follows the HTTP/2 frames in a connection's read stream (RFC 9113
 /// section 4.1) and counts DATA payloads against their streams as the bytes
 /// pass.
 #[derive(Debug, Default)]
 pub(crate) struct FrameCounter {
+    last: LastStream,
     header: [u8; FRAME_HEADER_LEN],
     have: usize,
     /// Payload bytes of the current frame not yet seen.
@@ -1883,7 +1963,7 @@ impl FrameCounter {
     }
 
     /// Bytes the connection just read. Returns only registered DATA.
-    pub(crate) fn observe(&mut self, connection: &ConnectionStreams, bytes: &[u8]) -> usize {
+    pub(crate) fn observe(&mut self, connection: &Arc<ConnectionStreams>, bytes: &[u8]) -> usize {
         self.observe_with(connection, bytes, |_| {})
     }
 
@@ -1891,7 +1971,7 @@ impl FrameCounter {
     /// Its mobile path already parses these same headers for accounting.
     pub(crate) fn observe_with(
         &mut self,
-        connection: &ConnectionStreams,
+        connection: &Arc<ConnectionStreams>,
         mut bytes: &[u8],
         mut on_data: impl FnMut(usize),
     ) -> usize {
@@ -1900,6 +1980,12 @@ impl FrameCounter {
         let mut pending = 0;
         let mut small_frames = 0;
         let track_frames = connection.regulates() && connection.gate.growth.is_some();
+        if track_frames && self.last.owner.as_ptr() != Arc::as_ptr(connection) {
+            self.last = LastStream {
+                owner: Arc::downgrade(connection),
+                ..LastStream::default()
+            };
+        }
         while !bytes.is_empty() {
             if self.payload_left > 0 {
                 if self.pad_next {
@@ -1947,7 +2033,12 @@ impl FrameCounter {
             if h[3] == DATA_FRAME {
                 on_data(length);
                 if id != last_id && (pending != 0 || small_frames != 0) {
-                    charged += connection.received_batch(last_id, pending, small_frames);
+                    charged += connection.received_batch(
+                        last_id,
+                        pending,
+                        small_frames,
+                        track_frames.then_some(&mut self.last),
+                    );
                     pending = 0;
                     small_frames = 0;
                 }
@@ -1961,7 +2052,12 @@ impl FrameCounter {
             }
         }
         if pending != 0 || small_frames != 0 {
-            charged += connection.received_batch(last_id, pending, small_frames);
+            charged += connection.received_batch(
+                last_id,
+                pending,
+                small_frames,
+                track_frames.then_some(&mut self.last),
+            );
         }
         charged
     }
@@ -1970,6 +2066,82 @@ impl FrameCounter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn driver_coalesces_window_updates_and_tracks_a_new_waker() {
+        #[derive(Default)]
+        struct Count(AtomicUsize);
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let gate = ReadGate::new(1 << 20);
+        let conn = ConnectionStreams::with_stream_windows(gate, 64 << 10, 1 << 20);
+        let _stream = conn.register(1);
+        let first = Arc::new(Count::default());
+        let second = Arc::new(Count::default());
+        let mut registered = None;
+        let waker = Waker::from(first.clone());
+        assert_eq!(conn.take_target(&waker, &mut registered), None);
+        conn.received(1, 8 << 10);
+        conn.received(1, 8 << 10);
+        assert_eq!(first.0.load(Ordering::Relaxed), 1);
+        let waker = Waker::from(second.clone());
+        assert_eq!(conn.take_target(&waker, &mut registered), Some(80 << 10));
+        assert_eq!(conn.take_target(&waker, &mut registered), None);
+        conn.received(1, 8 << 10);
+        assert_eq!(first.0.load(Ordering::Relaxed), 1);
+        assert_eq!(second.0.load(Ordering::Relaxed), 1);
+        assert_eq!(conn.take_target(&waker, &mut registered), Some(88 << 10));
+    }
+
+    #[test]
+    fn last_stream_hint_cannot_charge_a_detached_body_or_another_connection() {
+        let gate = ReadGate::mobile(5 << 20, PROTOCOL_WINDOW, 3 << 20);
+        let a = ConnectionStreams::with_stream_windows(gate.clone(), 5 << 20, 2 << 20);
+        let b = ConnectionStreams::with_stream_windows(gate.clone(), 5 << 20, 2 << 20);
+        let first = a.register(1);
+        let other = b.register(1);
+        let data = frame(DATA_FRAME, 0, 1, &[7; 128]);
+        let mut counter = FrameCounter::default();
+        assert_eq!(counter.observe(&a, &data), 128);
+        assert_eq!(counter.observe(&a, &data), 128);
+        let stale = first.state.clone();
+        drop(first);
+        assert_eq!(gate.unread(), 0);
+        assert_eq!(counter.observe(&a, &data), 0);
+        let next = a.register(1);
+        assert_eq!(counter.observe(&a, &data), 128);
+        assert_eq!(counter.observe(&b, &data), 128);
+        assert_eq!(lock(&stale).unread, 0);
+        assert_eq!(lock(&next.state).unread, 128);
+        assert_eq!(lock(&other.state).unread, 128);
+        drop((next, other));
+        assert_eq!(gate.unread(), 0);
+    }
+
+    #[test]
+    fn mobile_fast_path_grows_only_after_the_rest_of_the_window_is_consumed() {
+        let gate = ReadGate::mobile(5 << 20, PROTOCOL_WINDOW, 3 << 20);
+        let conn = ConnectionStreams::with_stream_windows(gate.clone(), 5 << 20, 2 << 20);
+        let stream = conn.register(1);
+        let window = PROTOCOL_WINDOW + stream.opening_grant();
+        assert!(window >= 128 << 10);
+        stream.ran_dry();
+        conn.received(1, window);
+        assert_eq!(stream.consumed_batch(24 << 10, 0), (24 << 10, 0));
+        assert_eq!(
+            gate.growth.as_ref().unwrap().bulk.load(Ordering::Relaxed),
+            1
+        );
+        let rest = window - (24 << 10) - 1;
+        assert_eq!(stream.consumed_batch(rest, 0), (rest, 0));
+        let (release, growth) = stream.consumed_batch(1, 0);
+        assert_eq!(release, 1);
+        assert!(growth > 0);
+        assert_eq!(gate.unread(), 0);
+    }
 
     fn frame(kind: u8, flags: u8, id: u32, payload: &[u8]) -> Vec<u8> {
         let mut out = vec![
@@ -2105,7 +2277,7 @@ mod tests {
         let tiny = frame(DATA_FRAME, 0, 1, &[7]);
         let empty = frame(DATA_FRAME, 0, 1, &[]);
         assert_eq!(counter.observe(&conn, &tiny.repeat(40)), 40);
-        stream.extracted_small_frames(40);
+        stream.waiting_after(40);
         assert_eq!(gate.unread(), 40, "extraction alone returns no wire credit");
         assert_eq!(counter.observe(&conn, &empty.repeat(32)), 0);
         assert_eq!(counter.observe(&conn, &tiny.repeat(31)), 31);

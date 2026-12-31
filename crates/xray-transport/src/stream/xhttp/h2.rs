@@ -169,6 +169,10 @@ const CHROMIUM_MAX_HEADER_LIST_SIZE_WIRE: u32 = CHROMIUM_MAX_HEADER_LIST_SIZE;
 
 /// Bounds the copy made by one [`AsyncWrite::poll_write`] call.
 const MAX_UPLOAD_DATA_BYTES: usize = 16 * 1024;
+/// An owned POST already holds its entire allocation. Ask for up to two
+/// frames together, leaving room even on the initial 65,535-byte connection
+/// window. Partial grants still go straight to the wire.
+const OWNED_UPLOAD_QUANTUM: usize = 2 * MAX_UPLOAD_DATA_BYTES;
 
 /// HTTP/2 connection, request, and response failures.
 #[derive(Debug, Error)]
@@ -676,10 +680,11 @@ async fn drive_connection(
     windows: Option<Arc<ConnectionStreams>>,
 ) -> Result<(), h2::Error> {
     let sampler = bdp.as_ref().map(|bdp| Arc::clone(&bdp.sampler));
+    let mut registered = None;
     let connection = poll_fn(move |cx| {
         if let Some(target) = windows
             .as_ref()
-            .and_then(|windows| windows.take_target(cx.waker()))
+            .and_then(|windows| windows.take_target(cx.waker(), &mut registered))
         {
             // The connection window plus what the streams hold and
             // withhold: a higher target goes to the peer at once, a lower one
@@ -864,6 +869,10 @@ impl Drop for MobileRead {
 
 struct WatchedIo {
     mobile: Option<MobileRead>,
+    /// Uploads can wake the driver many times between DATA frames. In
+    /// that case probe headers and control frames without taking and
+    /// immediately returning a full DATA reservation on each empty poll.
+    idle_reads: u8,
     io: BoxedTransportStream,
     last_read: Option<Arc<LastRead>>,
     /// The streams whose DATA counts against the read gate, and the frame
@@ -889,6 +898,7 @@ impl WatchedIo {
                 mobile: budget
                     .zip(streams.clone())
                     .map(|(budget, streams)| MobileRead::new(budget, streams, Category::H2)),
+                idle_reads: 0,
                 gate: streams.map(|streams| (streams, FrameCounter::default())),
                 write_timeout,
                 write_deadline: None,
@@ -932,8 +942,9 @@ impl AsyncRead for WatchedIo {
         let mut frame_left = None;
         if let Some((streams, counter)) = &this.gate {
             let left = counter.frame_left();
-            let control_only =
-                this.mobile.is_some() && streams.gate().is_closed() && counter.control_span() != 0;
+            let control_only = this.mobile.is_some()
+                && (this.idle_reads >= 2 || streams.gate().is_closed())
+                && counter.control_span() != 0;
             if control_only {
                 frame_left = Some(counter.control_span());
             } else if left > 0 && this.mobile.as_ref().is_none_or(MobileRead::has_prepaid) {
@@ -979,6 +990,11 @@ impl AsyncRead for WatchedIo {
                 0
             };
             if let Some(mobile) = &mut this.mobile {
+                if data != 0 {
+                    this.idle_reads = 0;
+                } else if polled.is_pending() {
+                    this.idle_reads = this.idle_reads.saturating_add(1);
+                }
                 mobile.finish(counter, data);
             }
         }
@@ -1165,6 +1181,7 @@ pub struct H2Upload {
 
 impl H2Upload {
     pub(crate) async fn send_owned(&mut self, mut body: Bytes) -> Result<(), H2Error> {
+        let mut reserved = 0;
         while !body.is_empty() {
             poll_fn(|cx| {
                 let mut state = match self.shared.lock() {
@@ -1181,9 +1198,15 @@ impl H2Upload {
                     }
                 }
 
-                let wanted = body.len().min(MAX_UPLOAD_DATA_BYTES);
-                state.stream.reserve_capacity(wanted);
-                let granted = match ready!(state.stream.poll_capacity(cx)) {
+                let wanted = body.len().min(OWNED_UPLOAD_QUANTUM);
+                // h2 retains the request across Pending and subtracts
+                // submitted DATA from it. Restating it on every wake takes
+                // the connection lock even when the target did not change.
+                if reserved != wanted {
+                    state.stream.reserve_capacity(wanted);
+                    reserved = wanted;
+                }
+                let mut granted = match ready!(state.stream.poll_capacity(cx)) {
                     Some(Ok(granted)) => granted.min(wanted),
                     Some(Err(source)) => {
                         state.stream.reserve_capacity(0);
@@ -1206,19 +1229,24 @@ impl H2Upload {
                     return Poll::Ready(Err(H2Error::ZeroCapacityGrant));
                 }
 
-                let chunk = body.split_to(granted);
-                let end_of_stream = body.is_empty();
-                if let Err(source) = state.stream.send_data(chunk, end_of_stream) {
-                    state.stream.reserve_capacity(0);
-                    state.phase = SendPhase::Reset;
-                    return Poll::Ready(Err(protocol_error(
-                        "request DATA could not be sent",
-                        source,
-                    )));
-                }
-                if end_of_stream {
-                    state.stream.reserve_capacity(0);
-                    state.phase = SendPhase::Ended;
+                reserved -= granted;
+                while granted != 0 {
+                    let take = granted.min(MAX_UPLOAD_DATA_BYTES);
+                    let chunk = body.split_to(take);
+                    granted -= take;
+                    let end_of_stream = body.is_empty();
+                    if let Err(source) = state.stream.send_data(chunk, end_of_stream) {
+                        state.stream.reserve_capacity(0);
+                        state.phase = SendPhase::Reset;
+                        return Poll::Ready(Err(protocol_error(
+                            "request DATA could not be sent",
+                            source,
+                        )));
+                    }
+                    if end_of_stream {
+                        // h2 reclaims remaining capacity on END_STREAM.
+                        state.phase = SendPhase::Ended;
+                    }
                 }
                 Poll::Ready(Ok(()))
             })
@@ -1871,7 +1899,6 @@ impl AsyncRead for H2ResponseBody {
             return Poll::Ready(Ok(()));
         };
         let mut guard = lock_received(received);
-        guard.reader = None;
         let before = output.remaining();
         guard.read_into(output);
         let mut extracted = 0;
@@ -1896,29 +1923,28 @@ impl AsyncRead for H2ResponseBody {
                     return Poll::Ready(Err(this.fail(message)));
                 }
                 None => {
-                    guard.reader = Some(cx.waker().clone());
+                    if guard
+                        .reader
+                        .as_ref()
+                        .is_none_or(|old| !old.will_wake(cx.waker()))
+                    {
+                        guard.reader = Some(cx.waker().clone());
+                    }
                     drop(guard);
                     if let Some(unread) = &this.unread {
-                        if extracted > 0 {
-                            unread.extracted_small_frames(extracted);
-                        }
-                        unread.ran_dry();
+                        unread.waiting_after(extracted);
                     }
                     return Poll::Pending;
                 }
             }
         }
 
+        guard.reader = None;
         drop(guard);
         // The stream may withhold part of what was read, or get back
         // what it withheld (see `read_gate::regulate`).
         let (returned, grant) = match &this.unread {
-            Some(unread) => {
-                if extracted > 0 {
-                    unread.extracted_small_frames(extracted);
-                }
-                unread.consumed(copied)
-            }
+            Some(unread) => unread.consumed_batch(copied, extracted),
             None => (copied, 0),
         };
         let release = match this.flow.as_mut() {
@@ -1967,6 +1993,98 @@ fn state_io_error() -> io::Error {
 mod tests {
     use super::*;
     use crate::stream::XhttpConfigInput;
+
+    #[tokio::test]
+    async fn owned_post_respects_partial_grants_and_keeps_data_frames_bounded() {
+        for window in [8191, 65535] {
+            let (io, peer) = tokio::io::duplex(16 << 10);
+            let mut builder = h2::server::Builder::new();
+            builder.initial_window_size(window).max_frame_size(65536);
+            let (client, server) = tokio::join!(
+                connect_h2(Box::new(io)),
+                builder.handshake::<_, Bytes>(peer),
+            );
+            let client = client.unwrap();
+            let mut server = server.unwrap();
+            let request = Request::post("https://example.test/packet")
+                .body(())
+                .unwrap();
+            let (mut upload, pending) = client.start_streaming_upload(request).await.unwrap();
+            let (request, mut respond) = server.accept().await.unwrap().unwrap();
+            let drive =
+                tokio::spawn(async move { while let Some(Ok(_)) = server.accept().await {} });
+            let input: Bytes = (0..(3 * OWNED_UPLOAD_QUANTUM + 7))
+                .map(|n| (n % 251) as u8)
+                .collect::<Vec<_>>()
+                .into();
+            let mut recv = request.into_body();
+            let receive = async {
+                let mut out = Vec::new();
+                while let Some(frame) = recv.data().await {
+                    let frame = frame.unwrap();
+                    assert!(!frame.is_empty() && frame.len() <= MAX_UPLOAD_DATA_BYTES);
+                    out.extend_from_slice(&frame);
+                    recv.flow_control().release_capacity(frame.len()).unwrap();
+                }
+                out
+            };
+            let (sent, received) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(upload.send_owned(input.clone()), receive)
+            })
+            .await
+            .unwrap();
+            sent.unwrap();
+            assert_eq!(received, input);
+            respond
+                .send_response(http::Response::new(()), true)
+                .unwrap();
+            let _body = pending.open().await.unwrap();
+            drive.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_upload_probes_control_without_touching_data_credit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let budget = Budget::low_memory();
+        let streams = ConnectionStreams::new(ReadGate::new(budget.limit(Category::H2)));
+        let unread = streams.register(1);
+        let (socket, mut peer) = tokio::io::duplex(128);
+        let (mut client, _) = WatchedIo::new(
+            Box::new(socket),
+            false,
+            Some(streams),
+            Some(budget.clone()),
+            None,
+        );
+        for _ in 0..2 {
+            assert!(client.read_u8().now_or_never().is_none());
+            assert_eq!(budget.snapshot().used, 0);
+        }
+        let full = budget
+            .try_reserve(Category::H2, budget.limit(Category::H2))
+            .unwrap();
+        let before = budget.snapshot().denied;
+        let update = [0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 5];
+        peer.write_all(&update).await.unwrap();
+        peer.write_all(&[0, 0, 4, 0, 0, 0, 0, 0, 1, 9, 8, 7, 6])
+            .await
+            .unwrap();
+        let mut control = [0; 13];
+        client.read_exact(&mut control).await.unwrap();
+        assert_eq!(control, update);
+        client.read_exact(&mut [0; 9]).await.unwrap();
+        assert_eq!(budget.snapshot().denied, before);
+        assert!(client.read_u8().now_or_never().is_none());
+        drop(full);
+        let mut data = [0; 4];
+        client.read_exact(&mut data).await.unwrap();
+        assert_eq!(data, [9, 8, 7, 6]);
+        assert_eq!(client.idle_reads, 0);
+        assert_eq!(budget.snapshot().used, 4);
+        drop(unread);
+        assert_eq!(budget.snapshot().used, 0);
+    }
 
     async fn mobile_response(
         budget: &Budget,
