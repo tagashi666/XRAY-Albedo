@@ -895,6 +895,9 @@ impl XhttpTransport {
             packet_pipe(max_packet)
         };
         uplink.pacing = self.pacing.clone();
+        if self.pacing.is_some() {
+            worker_input.pace_bulk(self.config.min_posts_interval_ms.from);
+        }
         // Status-only responses have no POST body but still own a request
         // task and a transport stream until they are drained.
         let response_cap = if mobile {
@@ -1396,7 +1399,7 @@ impl PacketMonitor<'_> {
     // spans both halves, including an early successful response.
     async fn exchange(
         self,
-        activity: ConnectionActivityLease,
+        activity: impl Send + 'static,
         send: impl Future<Output = Result<(), XhttpTransportError>>,
         receive: impl Future<Output = Result<(), XhttpTransportError>> + Send + 'static,
     ) -> Result<(), XhttpTransportError> {
@@ -1922,6 +1925,7 @@ async fn take_packet_input(
         if !input.wait_for_body().await {
             return Ok(None);
         }
+        input.allow_bulk_fill().await;
         interval.await?;
         Ok(input.take_reserved().await)
     };
@@ -3259,6 +3263,7 @@ struct H3Pool {
     budget: Budget,
     activity: Arc<Notify>,
     get_capacity: Arc<Notify>,
+    post_capacity: Arc<Notify>,
     state: Arc<AsyncMutex<H3PoolState>>,
     clock: XhttpClock,
     idle_timeout: Duration,
@@ -3277,20 +3282,15 @@ struct H3PoolConnection {
 }
 
 impl H3PoolConnection {
-    fn is_download(&self) -> bool {
-        self.lifecycle.pool_idle.as_ref().is_some_and(|idle| {
-            matches!(
-                idle.pool,
-                IdlePool::H3 {
-                    leg: H3Leg::Download,
-                    ..
-                }
-            )
-        })
+    fn serves(&self, requested: H3Leg) -> bool {
+        self.lifecycle
+            .pool_idle
+            .as_ref()
+            .is_some_and(|idle| matches!(idle.pool, IdlePool::H3 { leg, .. } if leg == requested))
     }
 
     fn get_cost(&self) -> Option<(bool, u64)> {
-        if !self.lifecycle.is_active() || !self.is_download() {
+        if !self.lifecycle.is_active() || !self.serves(H3Leg::Download) {
             return None;
         }
         let cost = self.client.pairing_cost()?;
@@ -3318,6 +3318,46 @@ fn h3_post_rank(window: u64, active: usize, body: usize) -> (u64, std::cmp::Reve
     (useful / (active as u64 + 1), std::cmp::Reverse(active))
 }
 
+// A failed MAX_STREAMS probe drops its checkout too. Only an actual
+// POST may wake other probes, after the lease decrements the active count.
+// The two fields are dropped in declaration order, including on abort.
+struct PacketActivity {
+    _activity: ConnectionActivityLease,
+    _release: Option<PostRelease>,
+}
+
+struct PostRelease(Arc<Notify>);
+
+impl Drop for PostRelease {
+    fn drop(&mut self) {
+        self.0.notify_waiters();
+    }
+}
+
+type PairedPacket = (
+    super::h3::H3PacketUpload,
+    super::h3::H3PendingResponse,
+    ConnectionActivityLease,
+);
+
+enum Admission<T> {
+    Checkout(H3Checkout),
+    Opened(T),
+}
+
+// The peer may have accepted the stream before request HEADERS finished.
+// A waiter that saw pair_opening must try again on cancellation or error.
+// Declare this guard before the checkout: the lease drops before the wake.
+struct OpeningGuard<'a>(Option<&'a Notify>);
+
+impl Drop for OpeningGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(capacity) = self.0 {
+            capacity.notify_waiters();
+        }
+    }
+}
+
 impl H3Pool {
     fn mobile_timeout(&self) -> Duration {
         self.idle_timeout
@@ -3341,91 +3381,138 @@ impl H3Pool {
         (
             super::h3::H3PacketUpload,
             super::h3::H3PendingResponse,
-            ConnectionActivityLease,
+            PacketActivity,
         ),
         XhttpTransportError,
     > {
-        if self.budget.is_mobile() {
-            let mut tried = Vec::<std::sync::Weak<ConnectionLifecycle>>::new();
-            let mut attempts = None;
+        let checkout = if self.budget.is_mobile() {
             let size = if body.is_empty() {
                 request.headers().values().map(|value| value.len()).sum()
             } else {
                 body.len()
             };
-            loop {
-                let candidate = {
-                    let state = self.state.lock().await;
-                    // Bound retries by the original pool size even if concurrent
-                    // handshakes keep adding members. A failed capacity probe
-                    // releases its activity lease before the next selection.
-                    if tried.len() >= *attempts.get_or_insert(state.connections.len()) {
-                        break;
-                    }
-                    let now = (self.clock)();
-                    let timeout = self.mobile_timeout();
-                    let max_active = if self.budget.is_low_memory() { 2 } else { 4 };
-                    state
-                        .connections
-                        .iter()
-                        .filter(|entry| {
-                            !tried.iter().any(|old| {
-                                std::ptr::eq(old.as_ptr(), Arc::as_ptr(&entry.lifecycle))
-                            }) && entry.lifecycle.pool_idle.as_ref().is_some_and(|idle| {
-                                matches!(
-                                    idle.pool,
-                                    IdlePool::H3 {
-                                        leg: H3Leg::Upload,
-                                        ..
-                                    }
-                                )
-                            }) && entry.client.is_live()
-                        })
-                        .filter_map(|entry| {
-                            let active = entry.lifecycle.active();
-                            if active >= max_active
-                                || (active == 0
-                                    && (!entry.client.reusable_after_idle()
-                                        || entry.lifecycle.idle_for(now) >= timeout))
-                            {
-                                return None;
-                            }
-                            Some((entry, active))
-                        })
-                        .max_by_key(|(entry, active)| {
-                            h3_post_rank(entry.client.packet_send_window(), *active, size)
-                        })
-                        .map(|(entry, active)| {
-                            (
-                                H3Checkout {
-                                    client: entry.client.clone(),
-                                    activity: entry.lifecycle.checkout(),
-                                },
-                                active,
-                            )
-                        })
-                };
-                let Some((checkout, active)) = candidate else {
-                    break;
-                };
-                if active == 0 {
-                    let (upload, response) =
-                        checkout.client.start_with_packet(request, body).await?;
-                    return Ok((upload, response, checkout.activity));
+            match self
+                .mobile_checkout(dial, H3Leg::Upload, || {
+                    self.try_shared_packet(&request, &body, size)
+                })
+                .await?
+            {
+                Admission::Checkout(checkout) => checkout,
+                Admission::Opened((upload, response, activity)) => {
+                    return Ok((upload, response, self.post_started(activity)));
                 }
-                if let Some((upload, response)) = checkout
-                    .client
-                    .try_paired_packet(request.clone(), body.clone())
-                    .await?
-                {
-                    return Ok((upload, response, checkout.activity));
-                }
-                tried.push(Arc::downgrade(&checkout.activity.lifecycle));
             }
-        }
-        let checkout = self.client(dial, H3Leg::Upload).await?;
+        } else {
+            self.client(dial, H3Leg::Upload).await?
+        };
         let (upload, response) = checkout.client.start_with_packet(request, body).await?;
-        Ok((upload, response, checkout.activity))
+        Ok((upload, response, self.post_started(checkout.activity)))
+    }
+
+    async fn try_shared_packet(
+        &self,
+        request: &Request<()>,
+        body: &Bytes,
+        size: usize,
+    ) -> Result<Option<Admission<PairedPacket>>, H3Error> {
+        let mut tried = Vec::<std::sync::Weak<ConnectionLifecycle>>::new();
+        let mut attempts = None;
+        loop {
+            let candidate = {
+                let state = self.state.lock().await;
+                // Bound retries by the original pool size even if concurrent
+                // handshakes keep adding members. A failed capacity probe
+                // releases its activity lease before the next selection.
+                if tried.len() >= *attempts.get_or_insert(state.connections.len()) {
+                    break;
+                }
+                let now = (self.clock)();
+                let timeout = self.mobile_timeout();
+                let max_active = if self.budget.is_low_memory() { 2 } else { 4 };
+                state
+                    .connections
+                    .iter()
+                    .filter(|entry| {
+                        !tried
+                            .iter()
+                            .any(|old| std::ptr::eq(old.as_ptr(), Arc::as_ptr(&entry.lifecycle)))
+                            && entry.serves(H3Leg::Upload)
+                            && entry.client.is_live()
+                    })
+                    .filter_map(|entry| {
+                        let active = entry.lifecycle.active();
+                        if active >= max_active
+                            || (active == 0
+                                && (!entry.client.reusable_after_idle()
+                                    || entry.lifecycle.idle_for(now) >= timeout))
+                        {
+                            return None;
+                        }
+                        Some((entry, active))
+                    })
+                    .max_by_key(|(entry, active)| {
+                        h3_post_rank(entry.client.packet_send_window(), *active, size)
+                    })
+                    .map(|(entry, active)| {
+                        (
+                            H3Checkout {
+                                client: entry.client.clone(),
+                                activity: entry.lifecycle.checkout(),
+                            },
+                            active,
+                        )
+                    })
+            };
+
+            let Some((checkout, active)) = candidate else {
+                break;
+            };
+            if active == 0 {
+                return Ok(Some(Admission::Checkout(checkout)));
+            }
+            let mut guard = OpeningGuard(Some(&self.post_capacity));
+            let selected = checkout;
+            let response = selected
+                .client
+                .try_paired_packet(request.clone(), body.clone())
+                .await?;
+            // Ok(None) has not consumed capacity. Waking here could
+            // otherwise make competing probes wake one another forever.
+            guard.0 = None;
+            if let Some((upload, response)) = response {
+                return Ok(Some(Admission::Opened((
+                    upload,
+                    response,
+                    selected.activity,
+                ))));
+            }
+            tried.push(Arc::downgrade(&selected.activity.lifecycle));
+        }
+        Ok(None)
+    }
+
+    fn post_started(&self, activity: ConnectionActivityLease) -> PacketActivity {
+        let release = self.budget.is_mobile().then(|| {
+            // A just-opened connection may have more streams available.
+            self.post_capacity.notify_waiters();
+            PostRelease(Arc::clone(&self.post_capacity))
+        });
+        PacketActivity {
+            _activity: activity,
+            _release: release,
+        }
+    }
+
+    async fn probe_get(
+        &self,
+        checkout: H3Checkout,
+        request: &Request<()>,
+    ) -> Result<Option<(super::h3::H3PendingResponse, ConnectionActivityLease)>, H3Error> {
+        let mut guard = OpeningGuard(Some(&self.get_capacity));
+        let selected = checkout;
+        let response = selected.client.try_paired_get(request.clone()).await?;
+        guard.0 = None;
+        Ok(response.map(|r| (r, selected.activity)))
     }
 
     async fn try_shared_get(
@@ -3450,17 +3537,14 @@ impl H3Pool {
             };
             (entry.checkout(), state.connections.len())
         };
-        if let Some(response) = first.client.try_paired_get(request.clone()).await? {
-            return Ok(Some((response, first.activity)));
+        let rejected = (count > 1).then(|| Arc::downgrade(&first.activity.lifecycle));
+        if let Some(opened) = self.probe_get(first, request).await? {
+            return Ok(Some(opened));
         }
-        if count <= 1 {
+        // Only Ok(None) proves no HEADERS were written.
+        let Some(rejected) = rejected else {
             return Ok(None);
-        }
-        // Only Ok(None) proves no HEADERS were written. Snapshot the
-        // remaining choices once, without pinning idle QUIC drivers or
-        // repeatedly rescanning them for a MAX_STREAMS=1 peer.
-        let rejected = Arc::downgrade(&first.activity.lifecycle);
-        drop(first);
+        };
         let mut remaining = {
             let state = self.state.lock().await;
             state
@@ -3497,8 +3581,8 @@ impl H3Pool {
                 }
                 entry.checkout()
             };
-            if let Some(response) = checkout.client.try_paired_get(request.clone()).await? {
-                return Ok(Some((response, checkout.activity)));
+            if let Some(opened) = self.probe_get(checkout, request).await? {
+                return Ok(Some(opened));
             }
         }
         Ok(None)
@@ -3509,33 +3593,27 @@ impl H3Pool {
         dial: XhttpH3Dial,
         request: Request<()>,
     ) -> Result<(super::h3::H3PendingResponse, ConnectionActivityLease), XhttpTransportError> {
-        let client = self.client(dial, H3Leg::Download);
-        tokio::pin!(client);
         let checkout = if self.budget.is_mobile() {
-            // A busy connection can free a GET slot without going idle.
-            // Keep the original FIFO position and deadline. Notify only
-            // on a real GET release: failed probes dropping their activity
-            // leases must never repeatedly wake each other.
-            loop {
-                let changed = self.get_capacity.notified();
-                tokio::pin!(changed);
-                changed.as_mut().enable();
-                if let Some((mut response, activity)) = self.try_shared_get(&request).await? {
+            match self
+                .mobile_checkout(dial, H3Leg::Download, || async {
+                    Ok(self.try_shared_get(&request).await?.map(Admission::Opened))
+                })
+                .await?
+            {
+                Admission::Checkout(checkout) => checkout,
+                Admission::Opened((mut response, activity)) => {
                     response.notify_on_get_release(&self.get_capacity);
+                    self.get_capacity.notify_waiters();
                     return Ok((response, activity));
-                }
-                tokio::select! {
-                    biased;
-                    result = &mut client => break result?,
-                    () = &mut changed => continue,
                 }
             }
         } else {
-            client.await?
+            self.client(dial, H3Leg::Download).await?
         };
         let mut response = checkout.client.start_fixed(request, Bytes::new()).await?;
         if self.budget.is_mobile() {
             response.notify_on_get_release(&self.get_capacity);
+            self.get_capacity.notify_waiters();
         }
         Ok((response, checkout.activity))
     }
@@ -3545,17 +3623,22 @@ impl H3Pool {
             budget,
             activity: Arc::new(Notify::new()),
             get_capacity: Arc::new(Notify::new()),
+            post_capacity: Arc::new(Notify::new()),
             state: Arc::new(AsyncMutex::new(H3PoolState::default())),
             clock,
             idle_timeout,
         }
     }
 
-    async fn mobile_client(
+    async fn mobile_checkout<T, F>(
         &self,
         dial: XhttpH3Dial,
         leg: H3Leg,
-    ) -> Result<H3Checkout, XhttpTransportError> {
+        probe: impl Fn() -> F,
+    ) -> Result<Admission<T>, XhttpTransportError>
+    where
+        F: Future<Output = Result<Option<Admission<T>>, H3Error>>,
+    {
         let admission = H3Slots::for_core(&self.budget);
         let slots = admission.for_leg(leg);
         let timeout = self.mobile_timeout();
@@ -3576,68 +3659,80 @@ impl H3Pool {
             Ok::<_, H3Error>((slot, handshake))
         };
         tokio::pin!(acquire, deadline);
-        let (slot, handshake) = loop {
-            let changed = self.activity.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            {
-                let mut state = self.state.lock().await;
-                let now = (self.clock)();
-                // Take only one funded dedicated GET before retiring the
-                // other large idle windows. Keep the existing expiry,
-                // lease and per-leg isolation rules, including POSTs.
-                let allow_warm = leg == H3Leg::Download && !self.budget.under_pressure();
-                let mut warm = None;
-                state.connections.retain(|entry| {
-                    if !entry.client.is_live() {
-                        return false;
-                    }
-                    if entry.lifecycle.is_active() {
-                        return true;
-                    }
-                    if entry.lifecycle.idle_for(now) >= timeout {
-                        return false;
-                    }
-                    if allow_warm
-                        && warm.is_none()
-                        && entry.is_download()
-                        && entry.client.warm_get()
-                    {
-                        warm = Some(entry.checkout());
-                        return true;
-                    }
-                    entry.client.reusable_after_idle()
-                });
-                if let Some(checkout) = warm {
-                    return Ok(checkout);
-                }
-                if let Some(entry) = state.connections.iter().find(|entry| {
-                    !entry.lifecycle.is_active()
-                        // The last lease may have ended since retain().
-                        && entry.client.reusable_after_idle()
-                        && entry
-                            .lifecycle
-                            .pool_idle
-                            .as_ref()
-                            .is_some_and(|idle| matches!(idle.pool, IdlePool::H3 { leg: existing, .. } if existing == leg))
-                }) {
-                    return Ok(H3Checkout {
-                        client: entry.client.clone(),
-                        activity: entry.lifecycle.checkout(),
-                    });
-                }
+        let capacity = match leg {
+            H3Leg::Download => &self.get_capacity,
+            H3Leg::Upload => &self.post_capacity,
+        };
+        // Pin only semaphore acquisition, never a dial which might be
+        // queued on pool.state. An independent lock attempt behind a
+        // suspended FIFO mutex waiter would block the same task forever.
+        let (slot, handshake) = 'admit: loop {
+            let ready = capacity.notified();
+            tokio::pin!(ready);
+            ready.as_mut().enable();
+            if let Some(opened) = probe().await? {
+                return Ok(opened);
             }
-            // No shared dial task here. Dropping this caller cancels its
-            // queue position and any in-progress handshake immediately.
-            tokio::select! {
-                biased;
-                () = &mut deadline => return Err(H3Error::BudgetExhausted.into()),
-                () = &mut changed => continue,
-                permits = &mut acquire => break permits?,
+            loop {
+                let changed = self.activity.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                {
+                    let mut state = self.state.lock().await;
+                    let now = (self.clock)();
+                    // Take only one funded dedicated GET before retiring the
+                    // other large idle windows. Keep the existing expiry,
+                    // lease and per-leg isolation rules, including POSTs.
+                    let allow_warm = leg == H3Leg::Download && !self.budget.under_pressure();
+                    let mut warm = None;
+                    state.connections.retain(|entry| {
+                        if !entry.client.is_live() {
+                            return false;
+                        }
+                        if entry.lifecycle.is_active() {
+                            return true;
+                        }
+                        if entry.lifecycle.idle_for(now) >= timeout {
+                            return false;
+                        }
+                        if allow_warm
+                            && warm.is_none()
+                            && entry.serves(H3Leg::Download)
+                            && entry.client.warm_get()
+                        {
+                            warm = Some(entry.checkout());
+                            return true;
+                        }
+                        entry.client.reusable_after_idle()
+                    });
+                    if let Some(checkout) = warm {
+                        return Ok(Admission::Checkout(checkout));
+                    }
+                    // The last lease may have ended since retain().
+                    if let Some(entry) = state.connections.iter().find(|entry| {
+                        entry.serves(leg)
+                            && !entry.lifecycle.is_active()
+                            && entry.client.reusable_after_idle()
+                    }) {
+                        return Ok(Admission::Checkout(entry.checkout()));
+                    }
+                }
+                // No shared dial task here. Dropping this caller cancels its
+                // queue position and any in-progress handshake immediately.
+                tokio::select! {
+                    biased;
+                    () = &mut deadline => return Err(H3Error::BudgetExhausted.into()),
+                    permits = &mut acquire => break 'admit permits?,
+                    () = &mut ready => continue 'admit,
+                    // Failed probes also drop leases. A lease change alone
+                    // may uncover an idle member but must not trigger probes.
+                    () = &mut changed => continue,
+                }
             }
         };
         let client = self.budget.scope(async { dial().await }).await?;
         drop(handshake);
+        client.notify_on_bidi_capacity(capacity);
         let mut lifecycle = ConnectionLifecycle::new(self.clock.clone(), self.activity.clone());
         lifecycle.pool_idle = Some(Box::new(PoolIdle {
             runtime: tokio::runtime::Handle::current(),
@@ -3657,7 +3752,7 @@ impl H3Pool {
             lifecycle,
             fresh: false,
         });
-        Ok(H3Checkout { client, activity })
+        Ok(Admission::Checkout(H3Checkout { client, activity }))
     }
 
     async fn client(
@@ -3666,7 +3761,15 @@ impl H3Pool {
         leg: H3Leg,
     ) -> Result<H3Checkout, XhttpTransportError> {
         if self.budget.is_mobile() {
-            return self.mobile_client(dial, leg).await;
+            return match self
+                .mobile_checkout::<std::convert::Infallible, _>(dial, leg, || {
+                    std::future::ready(Ok(None))
+                })
+                .await?
+            {
+                Admission::Checkout(client) => Ok(client),
+                Admission::Opened(never) => match never {},
+            };
         }
         loop {
             let mut state = self.state.lock().await;
@@ -4080,6 +4183,86 @@ mod packet_buffer_tests {
         assert!(h3_post_rank(128 << 10, 0, bulk) > h3_post_rank(256 << 10, 1, bulk));
         assert!(h3_post_rank(4 << 10, 0, 100) > h3_post_rank(256 << 10, 1, 100));
         assert!(h3_post_rank(4 << 10, 1, 0) > h3_post_rank(256 << 10, 2, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capacity_wake_during_a_pool_lock_wait_cannot_queue_behind_itself() {
+        use futures_util::FutureExt;
+        for leg in [H3Leg::Download, H3Leg::Upload] {
+            let budget = Budget::low_memory();
+            let pool = H3Pool::new(
+                Arc::new(Instant::now),
+                Duration::from_secs(30),
+                budget.clone(),
+            );
+            let slots = H3Slots::for_core(&budget).for_leg(leg);
+            let total = slots.available_permits();
+            let held = slots
+                .clone()
+                .acquire_many_owned(total as u32)
+                .await
+                .unwrap();
+            let dials = Arc::new(AtomicUsize::new(0));
+            let attempts = dials.clone();
+            let dial: XhttpH3Dial = Arc::new(move || {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Err(H3Error::BudgetExhausted) })
+            });
+            let open = async {
+                let request = Request::builder()
+                    .method(if leg == H3Leg::Upload { "POST" } else { "GET" })
+                    .uri("https://example.test/flow")
+                    .body(())
+                    .unwrap();
+                match leg {
+                    H3Leg::Download => pool.open_get(dial, request).await.map(drop),
+                    H3Leg::Upload => pool
+                        .open_packet(dial, request, Bytes::new())
+                        .await
+                        .map(drop),
+                }
+            };
+            tokio::pin!(open);
+            assert!(open.as_mut().now_or_never().is_none());
+            let locked = pool.state.lock().await;
+            pool.activity.notify_waiters();
+            assert!(open.as_mut().now_or_never().is_none());
+            match leg {
+                H3Leg::Download => pool.get_capacity.notify_waiters(),
+                H3Leg::Upload => pool.post_capacity.notify_waiters(),
+            }
+            assert!(open.as_mut().now_or_never().is_none());
+            drop((locked, held));
+            let result = tokio::time::timeout(Duration::from_secs(1), open)
+                .await
+                .expect("admission stalled behind its own waiter");
+            assert!(matches!(
+                result,
+                Err(XhttpTransportError::Http3(H3Error::BudgetExhausted))
+            ));
+            assert_eq!(dials.load(Ordering::Relaxed), 1);
+            assert_eq!(slots.available_permits(), total);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_opening_wakes_capacity_but_declining_a_probe_does_not() {
+        use futures_util::FutureExt;
+        let capacity = Notify::new();
+        let wake = capacity.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        let mut declined = OpeningGuard(Some(&capacity));
+        declined.0 = None;
+        drop(declined);
+        assert!(wake.as_mut().now_or_never().is_none());
+        let attempt = async {
+            let _guard = OpeningGuard(Some(&capacity));
+            std::future::pending::<()>().await;
+        };
+        // Poll, then cancel while the stream is open.
+        assert!(attempt.now_or_never().is_none());
+        assert!(wake.now_or_never().is_some());
     }
 
     #[tokio::test]

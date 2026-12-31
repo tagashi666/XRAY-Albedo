@@ -2464,6 +2464,52 @@ async fn mobile_packet_releases_a_blocked_body_on_cancel_rejection_or_bad_gzip()
 }
 
 #[tokio::test]
+async fn overlapping_mobile_posts_buy_only_one_protected_share_on_their_connection() {
+    use xray_transport::mobile_budget::{Budget, Category};
+    let budget = Budget::mobile();
+    let (tls, addr, server) = server_with_transport_options(None, Some(2), None).await;
+    let dials = Arc::new(AtomicUsize::new(0));
+    let dial = h3_network_dial(tls, addr, dials.clone());
+    let transport = budget.sync_scope(|| {
+        xhttp_h3_transport(XhttpModeSelection::PacketUp, unlimited_xmux(), 48 << 10)
+    });
+    timeout(DEADLINE, async {
+        let mut flow = transport.open_stream_with_h3_dial(dial).await.unwrap();
+        let (_, mut download) = server.accept().await;
+        drain_request(&mut download).await.unwrap();
+        download
+            .send_response(response(StatusCode::OK))
+            .await
+            .unwrap();
+        let mut waiting = Vec::new();
+        for n in 1..=2 {
+            let bytes = vec![n; 48 << 10];
+            flow.write_all(&bytes).await.unwrap();
+            let (_, mut post) = server.accept().await;
+            assert_eq!(drain_request(&mut post).await.unwrap(), bytes);
+            waiting.push(post);
+            let extra = if n == 1 { 48 } else { 64 };
+            // GET and POST openings each cost 12 KiB. The preceding
+            // request still awaits its status on the same connection.
+            assert_eq!(
+                budget.snapshot().by_category[Category::H3 as usize],
+                (24 + extra) << 10
+            );
+        }
+        assert_eq!(dials.load(Ordering::Acquire), 2);
+        for mut post in waiting.into_iter().rev() {
+            post.send_response(response(StatusCode::OK)).await.unwrap();
+            post.finish().await.unwrap();
+        }
+        flow.shutdown().await.unwrap();
+        download.finish().await.unwrap();
+        assert_eq!(flow.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+    })
+    .await
+    .expect("a POST waited for its predecessor's status");
+}
+
+#[tokio::test]
 async fn mobile_packet_posts_probe_peer_capacity_before_sending_headers() {
     use xray_transport::mobile_budget::Budget;
     // Keep every status outstanding. Four POSTs need four, two, two or
@@ -2561,6 +2607,71 @@ async fn queued_mobile_get_reuses_a_freed_shared_slot_before_any_connection_goes
         .unwrap();
     assert_eq!(data, b"alive");
     assert_eq!(dials.load(Ordering::Acquire), 128);
+}
+
+#[tokio::test]
+async fn shared_get_progress_under_pressure_requires_real_reads_and_retains_pause_credit() {
+    use xray_transport::mobile_budget::{Budget, Category};
+    let budget = Budget::mobile();
+    let (tls, addr, server) = server_with_transport_options(None, Some(2), None).await;
+    let dials = Arc::new(AtomicUsize::new(0));
+    let dial = h3_network_dial(tls, addr, dials.clone());
+    let pool = budget
+        .sync_scope(|| xhttp_h3_transport(XhttpModeSelection::PacketUp, unlimited_xmux(), 4096));
+    // At 141 of 205 GET slots, share the next GET with the first quiet
+    // connection. Leave its sibling unread throughout the transitions.
+    let mut held = Vec::new();
+    for _ in 0..141 {
+        let reader = pool.open_stream_with_h3_dial(dial.clone()).await.unwrap();
+        let (_, mut reply) = server.accept().await;
+        reply.send_response(response(StatusCode::OK)).await.unwrap();
+        held.push((reader, reply));
+    }
+    timeout(DEADLINE, async {
+        let mut active = pool.open_stream_with_h3_dial(dial).await.unwrap();
+        assert_eq!(dials.load(Ordering::Acquire), 141);
+        let (_, mut reply) = server.accept().await;
+        reply.send_response(response(StatusCode::OK)).await.unwrap();
+        let tcp = budget.try_reserve(Category::TunTcp, 12 << 20).unwrap();
+        let other = budget.try_reserve(Category::Grpc, 6 << 20).unwrap();
+        let booked = || budget.snapshot().by_category[Category::H3 as usize];
+        let before = booked();
+        let body = vec![0x4d; 256 << 10];
+        held[0]
+            .1
+            .send_data(Bytes::from_static(b"resume"))
+            .await
+            .unwrap();
+        let outgoing = Bytes::copy_from_slice(&body);
+        let writing = tokio::spawn(async move {
+            reply.send_data(outgoing).await.unwrap();
+            reply.finish().await.unwrap();
+        });
+        budget.set_pressure(true);
+        let mut output = vec![0; body.len()];
+        active.read_exact(&mut output[..32 << 10]).await.unwrap();
+        assert_eq!(booked(), before, "host warning forbids growth");
+        budget.set_pressure(false);
+        assert!(budget.under_pressure());
+        active
+            .read_exact(&mut output[32 << 10..64 << 10])
+            .await
+            .unwrap();
+        assert_eq!(booked(), before + (8 << 10));
+        drop((tcp, other));
+        assert!(!budget.under_pressure());
+        active.read_exact(&mut output[64 << 10..]).await.unwrap();
+        assert_eq!(output, body);
+        writing.await.unwrap();
+        assert_eq!(booked(), before + (24 << 10));
+        let (reader, stalled) = &mut held[0];
+        stalled.finish().await.unwrap();
+        let mut resumed = Vec::new();
+        reader.read_to_end(&mut resumed).await.unwrap();
+        assert_eq!(resumed, b"resume");
+    })
+    .await
+    .expect("a pressure transition stranded a shared GET");
 }
 
 #[tokio::test]
@@ -3877,3 +3988,6 @@ async fn split_download_h3_drop_cancels_both_carriers_and_releases_both_pools() 
         "download connection remains reusable after cancelling only its request"
     );
 }
+
+#[path = "stream_xhttp_h3_tests/capacity.rs"]
+mod capacity;

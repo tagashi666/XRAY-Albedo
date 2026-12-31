@@ -25,6 +25,7 @@ use std::task::{ready, Context, Poll, Waker};
 
 use tokio::io::AsyncWrite;
 use tokio::task::coop;
+use tokio::time::{Duration, Instant};
 
 use crate::mobile_budget::{Budget, Category, Reservation};
 
@@ -45,6 +46,11 @@ const POST_SLOTS: usize = 32;
 // UDP-over-XHTTP and the first VLESS header usually fit in one KiB.
 // Do not make every short-lived session occupy a full bulk block.
 const SMALL_BODY: usize = 1024;
+// Large packet uploads cannot send until the configured minimum interval
+// has elapsed. Keep a prefix during the first half of the interval so
+// uploads due sooner can use the rest of the same Core-wide allowance.
+const STAGED_PREFIX: usize = 16 << 10;
+const SUSTAINED_POST: usize = 64 << 10;
 
 #[derive(Debug, Default)]
 struct PostPool {
@@ -63,6 +69,9 @@ struct PostBudget {
 #[derive(Debug)]
 pub(super) struct PostReservation {
     charge: Reservation,
+    // Prefixes still count against both memory limits. They join the
+    // divisor for bulk growth only when permitted to grow past a prefix.
+    counted: bool,
     encoded: bool,
     pool: Arc<PostPool>,
 }
@@ -79,7 +88,9 @@ impl PostReservation {
 
 impl Drop for PostReservation {
     fn drop(&mut self) {
-        *lock(&self.pool.live) -= 1;
+        if self.counted {
+            *lock(&self.pool.live) -= 1;
+        }
     }
 }
 
@@ -126,7 +137,7 @@ impl PostBudget {
         }
     }
 
-    fn start(&self, desired: usize, minimum: usize) -> Option<PostReservation> {
+    fn start(&self, desired: usize, minimum: usize, staged: bool) -> Option<PostReservation> {
         let mut live = lock(&self.pool.live);
         let target = self.target(*live + 1, 0, desired).max(minimum);
         let spare = self.spare(desired);
@@ -136,20 +147,29 @@ impl PostBudget {
         {
             return None;
         }
-        *live += 1;
+        if !staged {
+            *live += 1;
+        }
         Some(PostReservation {
             charge: held,
+            counted: !staged,
             encoded: self.encoded,
             pool: Arc::clone(&self.pool),
         })
     }
 
-    fn grow(&self, held: &mut Reservation, desired: usize) {
-        let live = lock(&self.pool.live);
-        let current = held.bytes();
+    fn grow(&self, held: &mut PostReservation, desired: usize, staged: bool) {
+        let mut live = lock(&self.pool.live);
+        if !held.counted && !staged {
+            *live += 1;
+            held.counted = true;
+        }
+        let current = held.charge.bytes();
         let target = self.target(*live, current, desired);
         if target > current {
-            let _ = held.try_grow_preserving(target - current, self.spare(desired));
+            let _ = held
+                .charge
+                .try_grow_preserving(target - current, self.spare(desired));
         }
     }
 }
@@ -199,6 +219,7 @@ fn packet_pipe_with_opening(
         body: Vec::new(),
         spare: Vec::new(),
         last_body_len: 0,
+        staged: false,
         capacity: capacity.max(1),
         writer_closed: false,
         reader_closed: false,
@@ -212,7 +233,11 @@ fn packet_pipe_with_opening(
             budget,
             waiting: None,
         },
-        PacketPipeReader { shared },
+        PacketPipeReader {
+            shared,
+            fill_delay: Duration::ZERO,
+            fill_at: None,
+        },
     )
 }
 
@@ -225,6 +250,7 @@ struct State {
     spare: Vec<u8>,
     /// The length of the body taken last, which sizes the next one.
     last_body_len: usize,
+    staged: bool,
     capacity: usize,
     /// The writer was shut down or dropped: what is left is the end.
     writer_closed: bool,
@@ -324,6 +350,12 @@ impl AsyncWrite for PacketPipeWriter {
                 .capacity
                 .min(pacer.body_limit(state.last_body_len <= 2048))
         });
+        let staged = state.staged;
+        let capacity = if staged {
+            capacity.min(STAGED_PREFIX)
+        } else {
+            capacity
+        };
         let mut accepted = input.len().min(capacity.saturating_sub(state.body.len()));
         if accepted == 0 {
             if input.is_empty() {
@@ -347,7 +379,7 @@ impl AsyncWrite for PacketPipeWriter {
             let target = posts.cost(target);
             if let Some(held) = state.reservation.as_mut() {
                 if used + accepted > held.payload_capacity() {
-                    posts.grow(&mut held.charge, target);
+                    posts.grow(held, target, staged);
                     // The worker can send this partial POST. Waiting for more
                     // quota while holding it could starve all other writers.
                     accepted = accepted.min(held.payload_capacity() - used);
@@ -377,7 +409,7 @@ impl AsyncWrite for PacketPipeWriter {
                             return Poll::Ready(Err(io::ErrorKind::OutOfMemory.into()));
                         }
                     }
-                    if let Some(held) = posts.start(target, minimum) {
+                    if let Some(held) = posts.start(target, minimum, staged) {
                         break held;
                     }
                     this.waiting = Some((
@@ -426,9 +458,42 @@ impl Drop for PacketPipeWriter {
 /// The worker's side.
 pub(super) struct PacketPipeReader {
     shared: Arc<Mutex<State>>,
+    fill_delay: Duration,
+    fill_at: Option<Instant>,
 }
 
 impl PacketPipeReader {
+    // Opt in only for paced, mobile body POSTs. A 0-N interval must
+    // remain entirely unpaced. Avoid adding timers to short intervals.
+    pub(super) fn pace_bulk(&mut self, minimum_ms: u32) {
+        self.fill_delay = if minimum_ms >= 10 {
+            Duration::from_millis(u64::from(minimum_ms / 2).min(20))
+        } else {
+            Duration::ZERO
+        };
+    }
+
+    pub(super) async fn allow_bulk_fill(&mut self) {
+        let Some(at) = self.fill_at else { return };
+        // A cancelled wait must leave the prefix, its waker and the
+        // original deadline intact. Nothing is detached until take().
+        if Instant::now() < at {
+            tokio::time::sleep_until(at).await;
+        }
+        self.fill_at = None;
+        let writer = {
+            let mut state = lock(&self.shared);
+            state.staged = false;
+            state.writer.take()
+        };
+        if let Some(writer) = writer {
+            writer.wake();
+            // The previous POST may have spent the whole interval in
+            // flight. Give the writer one turn without requiring more data.
+            tokio::task::yield_now().await;
+        }
+    }
+
     /// Wait for input without detaching it. The writer can keep appending
     /// to the same body until the minimum interval has elapsed.
     pub(super) async fn wait_for_body(&mut self) -> bool {
@@ -493,6 +558,8 @@ impl PacketPipeReader {
         let body = std::mem::take(&mut state.body);
         let reservation = state.reservation.take();
         state.last_body_len = body.len();
+        state.staged = body.len() >= SUSTAINED_POST && !self.fill_delay.is_zero();
+        self.fill_at = state.staged.then(|| Instant::now() + self.fill_delay);
         let writer = state.writer.take();
         drop(state);
         if let Some(writer) = writer {
@@ -533,6 +600,70 @@ mod tests {
     fn held(reader: &PacketPipeReader) -> usize {
         let state = lock(&reader.shared);
         state.body.capacity() + state.spare.capacity()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn staged_post_holds_one_prefix_then_wakes_the_writer_and_charges_growth() {
+        for budget in [Budget::mobile(), Budget::low_memory()] {
+            let (mut writer, mut reader) = mobile_packet_pipe(CEILING, budget.clone());
+            reader.pace_bulk(30);
+            let pool = budget.shared(|| Arc::new(PostPool::default()));
+            let burst = vec![1; SUSTAINED_POST];
+            writer.write_all(&burst).await.unwrap();
+            let previous = reader.take_reserved().await.unwrap();
+            assert_eq!(previous.0, burst);
+            assert_eq!(*lock(&pool.live), 1);
+
+            let first = writer.write(&burst).await.unwrap();
+            assert_eq!(first, STAGED_PREFIX);
+            assert_eq!(budget.snapshot().used, SUSTAINED_POST + STAGED_PREFIX);
+            assert_eq!(*lock(&pool.live), 1);
+            let tail = vec![2; SUSTAINED_POST - first];
+            let blocked = writer.write_all(&tail);
+            tokio::pin!(blocked);
+            assert!(blocked.as_mut().now_or_never().is_none());
+            tokio::time::advance(Duration::from_millis(14)).await;
+            assert!(reader.allow_bulk_fill().now_or_never().is_none());
+            drop(previous);
+            assert_eq!(*lock(&pool.live), 0);
+            assert_eq!(budget.snapshot().used, STAGED_PREFIX);
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let ((), sent) = tokio::join!(reader.allow_bulk_fill(), blocked);
+            sent.unwrap();
+            assert_eq!(*lock(&pool.live), 1);
+            let packet = reader.take_reserved().await.unwrap();
+            assert_eq!(&packet.0[..first], &burst[..first]);
+            assert_eq!(&packet.0[first..], &tail);
+            assert_eq!(budget.snapshot().used, packet.0.capacity());
+            drop(packet);
+            assert_eq!(budget.snapshot().used, 0);
+            assert_eq!(*lock(&pool.live), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_minimum_never_stages_and_cancelled_prefixes_release_every_byte() {
+        let budget = Budget::mobile();
+        for delay in [0, 1, 30] {
+            let (mut writer, mut reader) = mobile_packet_pipe(CEILING, budget.clone());
+            reader.pace_bulk(delay);
+            let burst = vec![7; SUSTAINED_POST];
+            writer.write_all(&burst).await.unwrap();
+            drop(reader.take_reserved().await);
+            let cap = if delay == 30 {
+                STAGED_PREFIX
+            } else {
+                SUSTAINED_POST
+            };
+            assert_eq!(writer.write(&burst).await.unwrap(), cap);
+            assert_eq!(budget.snapshot().used, cap);
+            drop(reader);
+            assert_eq!(budget.snapshot().used, 0);
+            assert_eq!(
+                writer.write(b"x").await.unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        }
     }
 
     #[tokio::test]

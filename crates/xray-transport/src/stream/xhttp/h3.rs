@@ -837,12 +837,14 @@ impl H3ConnectionDriver {
         // The advertised connection credit stays booked. A former
         // sibling's share can be reused after it has closed.
         let width = active + 1;
-        let connection = tuning.shared_window(width, tuning.boosted);
+        let connection = tuning.shared_window(width, tuning.shared_extra);
         if connection > window.max_connection {
             return Poll::Pending;
         }
         let payment = if connection > tuning.connection {
-            let Some(payment) = window.reserve_shared(connection - tuning.connection, true) else {
+            let Some(payment) =
+                window.reserve_shared(connection - tuning.connection, SharedGrant::Opening)
+            else {
                 return Poll::Pending;
             };
             Some(payment)
@@ -868,43 +870,64 @@ impl H3ConnectionDriver {
     // The connection's MAX_DATA high water stays booked even after EOF.
     // Reuse it for future readers on this same connection without funding
     // any growth of the default (or a stopped sibling's) stream window.
-    fn grow_shared_get(&self, id: quinn::StreamId) -> bool {
+    fn grow_shared_get(&self, id: quinn::StreamId, granted: u64) -> u64 {
         let window = &self.receive_window;
         let mut tuning = lock_unpoisoned(&window.tuning);
         if tuning.stream != MOBILE_INITIAL_CREDIT || window.max_stream < SHARED_BULK_WINDOW {
-            return false;
+            return granted;
         }
         // An admitted GET may still be writing HEADERS before live_gets
         // counts it. Read the opening guard first: its release publishes
         // the increment. poll_pair serializes new admissions with this lock.
         let opening = self.pair_opening.load(Ordering::Acquire);
         let active = self.live_gets.load(Ordering::Acquire);
-        let required = tuning.shared_demand(active, opening);
-        if required > window.max_connection {
-            return false;
-        }
-        let payment = if required > tuning.connection {
-            let Some(payment) = window.reserve_shared(required - tuning.connection, false) else {
-                return false;
+        // The small step is available only after a real read sample.
+        // If full credit returns, the next sample pays just the difference.
+        for (next, kind) in [
+            (SHARED_EXTRA, SharedGrant::Bulk),
+            (MOBILE_INITIAL_CREDIT, SharedGrant::Progress),
+        ] {
+            if next <= granted {
+                continue;
+            }
+            if kind == SharedGrant::Progress {
+                let Some(credit) = &window.mobile else {
+                    continue;
+                };
+                let credit = lock_unpoisoned(credit);
+                if credit.budget.is_low_memory() || !credit.budget.permits_small_opening() {
+                    continue;
+                }
+            }
+            let required = tuning.shared_demand(active, opening, next - granted);
+            if required > window.max_connection {
+                continue;
+            }
+            let payment = if required > tuning.connection {
+                let Some(payment) = window.reserve_shared(required - tuning.connection, kind)
+                else {
+                    continue;
+                };
+                Some(payment)
+            } else {
+                None
             };
-            Some(payment)
-        } else {
-            None
-        };
-        if self
-            .connection
-            .set_bidi_receive_window(id, varint(SHARED_BULK_WINDOW))
-            .is_err()
-        {
-            return false;
+            if self
+                .connection
+                .set_bidi_receive_window(id, varint(MOBILE_INITIAL_CREDIT + next))
+                .is_err()
+            {
+                return granted;
+            }
+            if let Some(payment) = payment {
+                tuning.sharing.push(payment);
+                tuning.connection = required;
+                self.connection.set_receive_window(varint(required));
+            }
+            tuning.shared_extra += next - granted;
+            return next;
         }
-        if let Some(payment) = payment {
-            tuning.sharing.push(payment);
-            tuning.connection = required;
-            self.connection.set_receive_window(varint(required));
-        }
-        tuning.boosted += 1;
-        true
+        granted
     }
 
     fn update_send_window(&self, body_len: Option<u64>) {
@@ -982,7 +1005,9 @@ const MOBILE_INITIAL_CREDIT: u64 = 8 * 1024;
 // download can qualify within three 8 KiB flights, including wire headers.
 const SHARED_PROGRESS: usize = 21 << 10;
 const SHARED_BULK_WINDOW: u64 = 32 << 10;
+const SHARED_EXTRA: u64 = SHARED_BULK_WINDOW - MOBILE_INITIAL_CREDIT;
 const MOBILE_INITIAL_SEND: u64 = 4 * 1024;
+const MOBILE_POST_SHARE: u64 = 64 << 10;
 const DEDICATED_SEND_MAX: u64 = 256 << 10;
 const DEDICATED_RECEIVE_MAX: u64 = 5632 << 10;
 const LOW_SINGLE_RECEIVE_MAX: u64 = 2 << 20;
@@ -1014,6 +1039,7 @@ struct GrowthPool {
     send_max: u64,
     connections: usize,
     bulk_size: usize,
+    surplus_size: usize,
     quick: Arc<Semaphore>,
     downloads: Arc<Semaphore>,
     bulk: Arc<Semaphore>,
@@ -1060,6 +1086,7 @@ impl GrowthPool {
             send_max,
             connections,
             bulk_size: bulk,
+            surplus_size: surplus,
             quick: pool(8),
             downloads: pool(downloads),
             bulk: pool(bulk),
@@ -1117,6 +1144,20 @@ impl MobileCredit {
         received
     }
 
+    // A sustained reader that waited for its first protected share has
+    // already transferred several opening windows. Use both protected
+    // tiers in one sample, without waiting another RTT or using surplus.
+    fn progressing_receive(&mut self, wanted: u64) -> u64 {
+        let first = MOBILE_INITIAL_CREDIT + mobile_window_limit(&self.budget) / 32;
+        let waiting = !self.pool.dedicated && self.receive < first;
+        let granted = self.grant(false, wanted);
+        if waiting && granted == first && wanted > first {
+            self.grant(false, wanted)
+        } else {
+            granted
+        }
+    }
+
     fn grant(&mut self, send: bool, wanted: u64) -> u64 {
         self.grant_inner(send, wanted, false)
     }
@@ -1134,7 +1175,7 @@ impl MobileCredit {
             + if self.budget.is_low_memory() {
                 ceiling * 5 / 128
             } else {
-                64 << 10
+                MOBILE_POST_SHARE
             };
         let (pool, held, maximum) = if self.pool.dedicated && send {
             (&self.pool.uploads, &mut self.upload, self.pool.send_max)
@@ -1160,6 +1201,22 @@ impl MobileCredit {
             (&self.pool.downloads, &mut self.download, first)
         } else if !send && *current < bulk {
             (&self.pool.bulk, &mut self.bulk, bulk)
+        } else if !send {
+            // Count already-funded bulk readers, not every dial or
+            // request for a short response. Pace one doubling at the
+            // current fair share. Subsequent progress may still consume
+            // spare credit, e.g. when other readers have gone idle.
+            let owners = Arc::strong_count(&self.pool.bulk).saturating_sub(1).max(1);
+            let share = self.pool.surplus_size / owners;
+            let paid = self
+                .surplus
+                .as_ref()
+                .map_or(0, OwnedSemaphorePermit::num_permits);
+            let mut next = ceiling.min(*current * 2);
+            if owners > 1 && paid < share {
+                next = next.min(*current + (share - paid) as u64);
+            }
+            (&self.pool.surplus, &mut self.surplus, next)
         } else {
             (
                 &self.pool.surplus,
@@ -1192,7 +1249,15 @@ impl MobileCredit {
         let Ok(permit) = Arc::clone(pool).try_acquire_many_owned(delta) else {
             return *current;
         };
-        if !self.held.try_grow(delta as usize) {
+        let pressure_step = if send {
+            post.saturating_sub(*current) as usize
+        } else {
+            0
+        };
+        if !self
+            .held
+            .try_grow_guarded(delta as usize, 0, Some(pressure_step))
+        {
             return *current;
         }
         match held {
@@ -1236,6 +1301,9 @@ struct XhttpSendWindow {
     // At most the in-flight fixed POST bodies on this QUIC connection.
     // A reply may be pending while the next POST is already transmitting.
     packet_bytes: AtomicU64,
+    // On a many-node profile outstanding requests may help fill the
+    // protected POST share, but must not consume surplus on that basis.
+    overlap_limit: u64,
     single_send_max: u64,
     mobile: Option<Arc<Mutex<MobileCredit>>>,
     window: AtomicU64,
@@ -1256,16 +1324,34 @@ impl XhttpSendWindow {
             XHTTP_MIN_SEND_WINDOW
         };
         connection.set_send_window(initial);
+        let (single_send_max, overlap_limit) = mobile.as_ref().map_or((0, 0), |credit| {
+            let credit = lock_unpoisoned(credit);
+            let overlap = if credit.pool.dedicated {
+                u64::MAX
+            } else if credit.budget.is_low_memory() {
+                0
+            } else {
+                MOBILE_POST_SHARE
+            };
+            (credit.pool.send_max, overlap)
+        });
         Self {
             packet_bytes: AtomicU64::new(0),
-            single_send_max: mobile
-                .as_ref()
-                .map_or(0, |credit| lock_unpoisoned(credit).pool.send_max),
+            single_send_max,
+            overlap_limit,
             mobile,
             window: AtomicU64::new(initial),
             period: AtomicU64::new(0),
             class,
         }
+    }
+
+    fn packet_demand(&self, len: usize, expected: Option<u64>) -> Option<u64> {
+        if self.overlap_limit == 0 {
+            return expected;
+        }
+        let pending = self.packet_bytes.load(Ordering::Relaxed);
+        Some((len as u64).max(pending.min(self.overlap_limit)))
     }
 
     /// Uploaded bytes between samples: half the window, so a new connection
@@ -1299,6 +1385,9 @@ impl XhttpSendWindow {
             } else {
                 connection.stats().path.cwnd.saturating_mul(2).max(current)
             };
+            if wanted <= current {
+                return;
+            }
             // Concurrent packet workers may be polling the same connection.
             // Publish credit under its lock, so the smaller grant never wins
             // a race with a later, larger grant.
@@ -1450,7 +1539,8 @@ struct XhttpReceiveWindow {
 struct ReceiveTuning {
     sharing: Vec<(Reservation, OwnedSemaphorePermit)>,
     shared_width: u64,
-    boosted: u64,
+    /// Additional credit still usable by live GETs, in bytes.
+    shared_extra: u64,
     /// The auto-tuned stream window.
     stream: u64,
     connection: u64,
@@ -1474,16 +1564,16 @@ struct ReceiveTuning {
 }
 
 impl ReceiveTuning {
-    fn shared_demand(&self, active: u64, opening: bool) -> u64 {
+    fn shared_demand(&self, active: u64, opening: bool, extra: u64) -> u64 {
         let width = self.shared_width.min(active + u64::from(opening));
-        self.shared_window(width, self.boosted + 1)
+        self.shared_window(width, self.shared_extra + extra)
     }
 
-    fn shared_window(&self, width: u64, boosted: u64) -> u64 {
+    fn shared_window(&self, width: u64, extra: u64) -> u64 {
         // Quinn coalesces MAX_DATA until window / 8 bytes were consumed.
         // Leave that much credit in addition to *all* stream allowances
         // even when a paused reader fills every other stream.
-        let data = width * self.stream + boosted * (SHARED_BULK_WINDOW - MOBILE_INITIAL_CREDIT);
+        let data = width * self.stream + extra;
         data + MOBILE_INITIAL_CREDIT.max(data.div_ceil(7))
     }
 
@@ -1541,23 +1631,34 @@ impl ReceiveTuning {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SharedGrant {
+    Opening,
+    Progress,
+    Bulk,
+}
+
 impl XhttpReceiveWindow {
     fn reserve_shared(
         &self,
         extra: u64,
-        opening: bool,
+        kind: SharedGrant,
     ) -> Option<(Reservation, OwnedSemaphorePermit)> {
         let credit = lock_unpoisoned(self.mobile.as_ref()?);
-        // A small new GET can use the space of a retired sibling even
-        // while automatic pressure is latched. Bulk readers never get
-        // this exception and actual credit is charged before opening.
-        let small = opening && extra <= 2 * MOBILE_INITIAL_CREDIT;
-        let allowed = if small {
-            credit.budget.permits_small_opening()
-        } else {
-            !credit.budget.under_pressure()
+        // A shared reader can request one extra opening after draining
+        // a real body. Include MAX_DATA coalescing room, leave half a MiB
+        // available to new streams, and never borrow POST or dial credit.
+        let (step, spare) = match kind {
+            SharedGrant::Opening => (2 * MOBILE_INITIAL_CREDIT, 0),
+            SharedGrant::Progress => (
+                MOBILE_INITIAL_CREDIT + MOBILE_INITIAL_CREDIT.div_ceil(7),
+                512 << 10,
+            ),
+            SharedGrant::Bulk => (0, 0),
         };
-        if !allowed {
+        if credit.budget.under_pressure()
+            && (extra > step || !credit.budget.permits_small_opening())
+        {
             return None;
         }
         // Neither the startup credit for independent dials nor a POST
@@ -1569,7 +1670,10 @@ impl XhttpReceiveWindow {
         ]
         .into_iter()
         .find_map(|pool| Arc::clone(pool).try_acquire_many_owned(extra as u32).ok())?;
-        let held = credit.budget.try_reserve(Category::H3, extra as usize)?;
+        let mut held = credit.budget.try_reserve(Category::H3, 0)?;
+        if !held.try_grow_guarded(extra as usize, spare, Some(step as usize)) {
+            return None;
+        }
         Some((held, space))
     }
 
@@ -1592,7 +1696,7 @@ impl XhttpReceiveWindow {
             tuning: Mutex::new(ReceiveTuning {
                 sharing: Vec::new(),
                 shared_width: 1,
-                boosted: 0,
+                shared_extra: 0,
                 stream: initial_stream,
                 connection: initial_connection,
                 share: u64::MAX,
@@ -1625,7 +1729,7 @@ impl XhttpReceiveWindow {
             }
             let bytes = self.unsampled.swap(0, Ordering::Relaxed);
             if bytes > 0 {
-                self.mobile_sample(bytes, credit, connection);
+                self.mobile_sample(bytes, credit, connection, None);
             }
             return;
         }
@@ -1670,6 +1774,7 @@ impl XhttpReceiveWindow {
         bytes: u64,
         credit: &Mutex<MobileCredit>,
         connection: &quinn::Connection,
+        direct: Option<quinn::StreamId>,
     ) -> usize {
         let mut tuning = lock_unpoisoned(&self.tuning);
         if tuning.shared_width > 1 {
@@ -1683,6 +1788,14 @@ impl XhttpReceiveWindow {
         }
         if tuning.stream > stream {
             connection.set_stream_receive_window(varint(tuning.stream));
+            // Changing Quinn's default only affects a later credit
+            // calculation. The active GET may already have drained its
+            // last segment, leaving the sender blocked for an RTT. Queue
+            // its paid MAX_STREAM_DATA immediately as well. A raced FIN
+            // needs no more capacity and remains visible to the reader.
+            if let Some(id) = direct {
+                let _ = connection.set_bidi_receive_window(id, varint(tuning.stream));
+            }
         }
         if tuning.stream >= self.max_stream.min(self.max_connection) {
             return usize::MAX;
@@ -1721,7 +1834,7 @@ impl XhttpReceiveWindow {
             let granted = if tuning.read <= 24 * 1024 {
                 credit.short_response_grant(wanted)
             } else {
-                credit.grant(false, wanted)
+                credit.progressing_receive(wanted)
             };
             tuning.connection = tuning.connection.max(granted);
             tuning.stream = tuning.stream.max(granted.min(self.max_stream));
@@ -1792,6 +1905,12 @@ impl H3Client {
         self.driver.send_window.window.load(Ordering::Relaxed)
     }
 
+    // MAX_STREAMS may arrive after local release. Relay the actual
+    // peer credit event without opening a sacrificial request stream.
+    pub(super) fn notify_on_bidi_capacity(&self, capacity: &Arc<tokio::sync::Notify>) {
+        self.driver.connection.notify_on_bidi_capacity(capacity);
+    }
+
     pub(super) async fn try_paired_get(
         &self,
         request: Request<()>,
@@ -1848,7 +1967,8 @@ impl H3Client {
         if self.driver.pair_opening.load(Ordering::Acquire) || !tuning.can_share(active) {
             return None;
         }
-        let needs_credit = tuning.shared_window(active + 1, tuning.boosted) > tuning.connection;
+        let needs_credit =
+            tuning.shared_window(active + 1, tuning.shared_extra) > tuning.connection;
         Some((needs_credit, active))
     }
 
@@ -1940,7 +2060,7 @@ impl H3Client {
                 recv,
                 unsampled: 0,
                 sample_at: 4 * 1024 + 1,
-                boosted: false,
+                extra_credit: 0,
                 capacity: None,
                 data_done: false,
                 complete: false,
@@ -2031,7 +2151,7 @@ impl H3Client {
 
         let cancel = matches!(kind, ExchangeKind::Streaming).then(|| watch::channel(false).0);
         let packet_bytes = match kind {
-            ExchangeKind::Packet(bytes) if self.driver.send_window.single_send_max != 0 => {
+            ExchangeKind::Packet(bytes) if self.driver.send_window.overlap_limit != 0 => {
                 bytes as u64
             }
             _ => 0,
@@ -2079,7 +2199,7 @@ impl H3Client {
                     recv,
                     unsampled: 0,
                     sample_at: 4 * 1024 + 1,
-                    boosted: false,
+                    extra_credit: 0,
                     capacity: None,
                     data_done: false,
                     complete: false,
@@ -2932,21 +3052,16 @@ impl H3PacketUpload {
         let window = &driver.send_window;
         let len = self.body.len();
         let expected = self.expected_content_length;
-        let demand = || {
-            if window.single_send_max != 0 {
-                Some(window.packet_bytes.load(Ordering::Relaxed).max(len as u64))
-            } else {
-                expected
-            }
-        };
-        if len >= MOBILE_INITIAL_SEND as usize
+        let demand = || window.packet_demand(len, expected);
+        let opening = demand();
+        if opening.unwrap_or(len as u64) >= MOBILE_INITIAL_SEND
             && window.mobile.is_some()
             && window.window.load(Ordering::Relaxed)
-                < demand()
+                < opening
                     .unwrap_or(len as u64)
                     .saturating_add(MOBILE_INITIAL_SEND)
         {
-            driver.update_send_window(demand());
+            driver.update_send_window(opening);
         }
         let mut sample = window.sample_bytes();
         let mut burst = 0;
@@ -3082,7 +3197,7 @@ struct Download {
     recv: H3RecvHalf,
     unsampled: usize,
     sample_at: usize,
-    boosted: bool,
+    extra_credit: u64,
     capacity: Option<Arc<tokio::sync::Notify>>,
     data_done: bool,
     complete: bool,
@@ -3097,8 +3212,8 @@ impl Drop for Download {
         if !self.is_get {
             return;
         }
-        if self.boosted {
-            lock_unpoisoned(&self.driver.receive_window.tuning).boosted -= 1;
+        if self.extra_credit != 0 {
+            lock_unpoisoned(&self.driver.receive_window.tuning).shared_extra -= self.extra_credit;
         }
         self.driver.live_gets.fetch_sub(1, Ordering::AcqRel);
         if let Some(capacity) = &self.capacity {
@@ -3132,8 +3247,8 @@ impl Download {
             if self.unsampled >= self.sample_at {
                 self.unsampled = 0;
                 let id = varint(self.recv.id().into_inner()).into();
-                self.boosted = self.driver.grow_shared_get(id);
-                if self.boosted {
+                self.extra_credit = self.driver.grow_shared_get(id, self.extra_credit);
+                if self.extra_credit == SHARED_EXTRA {
                     self.sample_at = usize::MAX;
                 }
             }
@@ -3142,6 +3257,8 @@ impl Download {
                 std::mem::take(&mut self.unsampled) as u64,
                 credit,
                 &self.driver.connection,
+                self.is_get
+                    .then(|| varint(self.recv.id().into_inner()).into()),
             );
         }
     }
@@ -3841,6 +3958,46 @@ mod mobile_tests {
     use super::*;
 
     #[test]
+    fn fanout_retries_protected_credit_and_shares_surplus_after_a_blocked_opening() {
+        let budget = Budget::mobile();
+        let pool = GrowthPool::for_core(&budget);
+        let max = mobile_window_limit(&budget);
+        let mut readers: Vec<_> = (0..24)
+            .map(|_| MobileCredit::new(budget.clone(), MOBILE_INITIAL_CREDIT).unwrap())
+            .collect();
+        let held = pool
+            .downloads
+            .clone()
+            .try_acquire_many_owned(pool.downloads.available_permits() as u32)
+            .unwrap();
+        assert_eq!(readers[0].progressing_receive(max), MOBILE_INITIAL_CREDIT);
+        drop(held);
+        for reader in &mut readers {
+            assert_eq!(
+                reader.progressing_receive(max),
+                MOBILE_INITIAL_CREDIT + max * 3 / 32
+            );
+        }
+        for _ in 0..2 {
+            for reader in &mut readers {
+                reader.progressing_receive(max);
+            }
+        }
+        for reader in &readers {
+            assert_eq!(
+                reader.surplus.as_ref().unwrap().num_permits(),
+                pool.surplus_size / readers.len()
+            );
+        }
+        let before = readers[0].receive;
+        readers.truncate(1);
+        assert!(readers[0].progressing_receive(max) > before);
+        assert_eq!(pool.uploads.available_permits(), 2 << 20);
+        drop(readers);
+        assert_eq!(budget.snapshot().used, 0);
+    }
+
+    #[test]
     fn dedicated_concurrent_gets_share_the_final_partial_doubling_and_reuse_released_credit() {
         let budget = Budget::mobile();
         configure_single_h3_outbound(&budget);
@@ -3878,11 +4035,19 @@ mod mobile_tests {
         let booked = tuning.shared_window(6, 0);
         // Of six previously admitted GETs, three are still open. One
         // may grow from 8 to 32 KiB without spending any more credit.
-        assert_eq!(tuning.shared_demand(3, false), booked);
-        assert!(tuning.shared_demand(3, true) > booked);
-        assert_eq!(tuning.shared_demand(6, true), tuning.shared_window(6, 1));
-        tuning.boosted = 1;
-        assert!(tuning.shared_demand(3, false) > booked);
+        assert_eq!(tuning.shared_demand(3, false, SHARED_EXTRA), booked);
+        assert!(tuning.shared_demand(3, true, SHARED_EXTRA) > booked);
+        assert_eq!(
+            tuning.shared_demand(6, true, SHARED_EXTRA),
+            tuning.shared_window(6, SHARED_EXTRA)
+        );
+        tuning.shared_extra = MOBILE_INITIAL_CREDIT;
+        // A partial grant must only pay the remaining difference.
+        assert_eq!(
+            tuning.shared_demand(3, false, SHARED_EXTRA - MOBILE_INITIAL_CREDIT),
+            booked
+        );
+        assert!(tuning.shared_demand(3, false, SHARED_EXTRA) > booked);
     }
 
     #[test]
@@ -3935,10 +4100,23 @@ mod mobile_tests {
                 .try_reserve(Category::Grpc, budget.snapshot().limit / 4)
                 .unwrap();
             assert!(budget.under_pressure());
-            assert!(window.reserve_shared(16 << 10, false).is_none());
-            assert!(window.reserve_shared(32 << 10, true).is_none());
+            assert!(window.reserve_shared(16 << 10, SharedGrant::Bulk).is_none());
+            assert!(window
+                .reserve_shared(32 << 10, SharedGrant::Opening)
+                .is_none());
+            assert!(window
+                .reserve_shared(16 << 10, SharedGrant::Progress)
+                .is_none());
             assert_eq!(
-                window.reserve_shared(16 << 10, true).is_some(),
+                window
+                    .reserve_shared(8 << 10, SharedGrant::Progress)
+                    .is_some(),
+                !budget.is_low_memory()
+            );
+            assert_eq!(
+                window
+                    .reserve_shared(16 << 10, SharedGrant::Opening)
+                    .is_some(),
                 !budget.is_low_memory()
             );
             let allowed = if budget.is_low_memory() {
@@ -3950,7 +4128,12 @@ mod mobile_tests {
             assert_eq!(posts.grant(true, 128 << 10), allowed);
             assert_eq!(posts.grant(true, 128 << 10), allowed);
             budget.set_pressure(true);
-            assert!(window.reserve_shared(16 << 10, true).is_none());
+            assert!(window
+                .reserve_shared(16 << 10, SharedGrant::Opening)
+                .is_none());
+            assert!(window
+                .reserve_shared(8 << 10, SharedGrant::Progress)
+                .is_none());
             assert_eq!(open().grant(true, 128 << 10), MOBILE_INITIAL_SEND);
             drop((other, tcp, posts, window, credit));
             budget.set_pressure(false);
