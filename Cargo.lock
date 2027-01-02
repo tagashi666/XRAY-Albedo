@@ -3689,7 +3689,7 @@ dependencies = [
 
 [[package]]
 name = "xray-quinn-proto"
-version = "0.11.1901"
+version = "0.11.1903"
 dependencies = [
  "bytes",
  "getrandom 0.4.2",
@@ -3744,7 +3744,7 @@ dependencies = [
 
 [[package]]
 name = "xray-smoltcp"
-version = "0.14.4"
+version = "0.14.5"
 dependencies = [
  "bitflags 1.3.2",
  "byteorder",

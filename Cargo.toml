@@ -73,7 +73,7 @@ rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 regex = "1"
 quinn = { package = "xray-quinn", path = "vendor/quinn", version = "=0.11.1201", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 # Named only for congestion-controller callback types; quinn selects the features.
-quinn-proto = { package = "xray-quinn-proto", path = "vendor/quinn-proto", version = "=0.11.1901", default-features = false }
+quinn-proto = { package = "xray-quinn-proto", path = "vendor/quinn-proto", version = "=0.11.1903", default-features = false }
 # The ClientHello-shaping fork of rustls, vendored at `vendor/shaped-rustls`
 # as crates.io 0.23.4600 plus XRAY-PATCH.diff (TLS 1.2 static-RSA legacy
 # client key exchange) through the [patch.crates-io] section below. Its
@@ -85,7 +85,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha1 = "0.11"
 sha2 = "0.11"
-smoltcp = { package = "xray-smoltcp", path = "vendor/smoltcp", version = "0.14.4", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
+smoltcp = { package = "xray-smoltcp", path = "vendor/smoltcp", version = "0.14.5", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
 thiserror = "2"
 tokio = { version = "1.53.3", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 # TLS servers for tests and xray-bench fixtures only. The client side is

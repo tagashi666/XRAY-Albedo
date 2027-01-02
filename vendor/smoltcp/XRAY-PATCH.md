@@ -52,7 +52,7 @@ Upstream's licenses are unchanged.
 
 ## Package
 
-The copy is the package `xray-smoltcp` 0.14.4: smoltcp 0.14.0, fork release 4
+The copy is the package `xray-smoltcp` 0.14.5: smoltcp 0.14.0, fork release 5
 (`docs/vendored-forks.md`). The library is still named `smoltcp`.
 `XRAY-PATCH.diff` carries that in three more files: the manifest, the root
 entry of `Cargo.lock`, and a notice above upstream's README. The manifest
@@ -314,7 +314,7 @@ the same byte in the original packet and in the reply.
 
 ## Local TUN polling
 
-Albedo uses the local 0.14.4 fork in this tree. On a fixed-address TUN with
+Albedo uses the local 0.14.5 fork in this tree. On a fixed-address TUN with
 unique TCP tuples, `SocketSet::enable_tun_tcp_cache` enables a 1 KiB table of
 candidate slots indexed by the peer port. Every hint is validated against the
 packet and the current socket. A miss checks exact tuples before using the

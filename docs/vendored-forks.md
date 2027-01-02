@@ -8,7 +8,7 @@ A crates.io package cannot depend on a path or on a `[patch.crates-io]`
 entry, so before the workspace can be published
 ([cargo-publishing.md](cargo-publishing.md)) every copy it builds on has to be
 a crates.io package itself. Albedo builds the patched H2, GotaTun,
-Quinn, quinn-proto and h3-quinn copies by path. Their local versions are
+Quinn, quinn-proto, smoltcp and h3-quinn copies by path. Their local versions are
 unpublished. The root manifest also pins shaped-rustls through
 `[patch.crates-io]`. The table records the published history for the
 upstream project and the local version in use.
@@ -18,12 +18,12 @@ upstream project and the local version in use.
 | `vendor/h2` | `xray-h2` | 0.4.2002 | h2 0.4.20 | 0.4.2000 on 2026-11-23, from `06ad5e23`; 0.4.2001 on 2026-12-16, from `72c1f857` |
 | `vendor/h3` | `xray-h3` | 0.0.800 | h3 0.0.8 | 2026-11-23, from `06ad5e23` |
 | `vendor/h3-quinn` | `xray-h3-quinn` | 0.0.1001 | h3-quinn 0.0.10 | 0.0.1000 on 2026-11-23, from `06ad5e23` |
-| `vendor/quinn-proto` | `xray-quinn-proto` | 0.11.1901 | quinn-proto 0.11.19 | 0.11.1900 on 2026-11-23, from `06ad5e23` |
+| `vendor/quinn-proto` | `xray-quinn-proto` | 0.11.1903 | quinn-proto 0.11.19 | 0.11.1900 on 2026-11-23, from `06ad5e23`, 0.11.1901 on 2026-12-29 from `a587341d`, 0.11.1902 on 2026-12-31 from `5ee5ecff` |
 | `vendor/quinn` | `xray-quinn` | 0.11.1201 | quinn 0.11.12 | 0.11.1200 on 2026-11-23, from `06ad5e23` |
-| `vendor/smoltcp` | `xray-smoltcp` | 0.14.3 | smoltcp 0.14.0 | 0.14.0 on 2026-11-23, from `06ad5e23`; 0.14.1 on 2026-11-25, from `36f6ebcd`; 0.14.2 on 2026-12-04, from `2ba55ef2`; 0.14.3 on 2026-12-16, from `72c1f857` |
+| `vendor/smoltcp` | `xray-smoltcp` | 0.14.5 | smoltcp 0.14.0 | 0.14.0 on 2026-11-23, from `06ad5e23`; 0.14.1 on 2026-11-25, from `36f6ebcd`; 0.14.2 on 2026-12-04, from `2ba55ef2`; 0.14.3 on 2026-12-16, from `72c1f857`, 0.14.4 on 2026-12-29 from `a587341d` |
 | `vendor/gotatun` | `xray-gotatun` | 0.9.102 | GotaTun 0.9.1, commit `dab390cd` | 0.9.100 on 2026-11-23, from `06ad5e23`; 0.9.101 on 2026-12-16, from `72c1f857` |
 
-The last column is the day of the upload and the commit of this repository it
+The last column is the day of the upload and the upstream commit it
 was made from: `06ad5e23e60da92c7c5e1b12a40baa71de5a05fa` for the first release
 of all seven, `36f6ebcd493e0297155f3f1b5fca76ff80792b52` for `xray-smoltcp`
 0.14.1 and `2ba55ef232aae02aa104a7c927f90ac65135986c` for `xray-smoltcp`
@@ -35,7 +35,11 @@ commit in `.cargo_vcs_info.json`.
 method, `FlowControl::grant_capacity`, which raises one stream's receive
 window (`vendor/h2/XRAY-PATCH.md`).
 
-The unpublished `xray-quinn-proto` 0.11.1901 and `xray-quinn` 0.11.1201 add
+Albedo reserves distinct local version numbers for its path dependencies.
+The later upstream uploads in the table are recorded for provenance and
+are not included automatically in these local patches.
+
+The unpublished `xray-quinn-proto` 0.11.1903 and `xray-quinn` 0.11.1201 add
 `RecvStream::set_receive_window`. Mobile Hysteria 2 (Hy2) can grant extra
 credit to one active download without increasing the receive windows of
 paused streams. Quinn queues `MAX_STREAM_DATA` immediately and wakes the

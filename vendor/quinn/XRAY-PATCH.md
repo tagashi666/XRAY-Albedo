@@ -35,7 +35,7 @@ same name, which sets the default receive window for streams.
 
 Unpublished 0.11.1201 adds `RecvStream::set_receive_window` for mobile
 Hysteria 2 (Hy2). It checks 0-RTT acceptance, forwards the override to
-`xray-quinn-proto` 0.11.1901 and wakes the connection driver. The protocol
+`xray-quinn-proto` 0.11.1903 and wakes the connection driver. The protocol
 queues `MAX_STREAM_DATA` immediately for that stream, so a blocked sender
 can resume without a further read. Sibling streams keep their own windows.
 

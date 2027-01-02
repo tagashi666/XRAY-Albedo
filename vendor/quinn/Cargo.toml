@@ -166,7 +166,7 @@ optional = true
 version = "0.2"
 
 [dependencies.proto]
-version = "0.11.1901"
+version = "0.11.1903"
 path = "../quinn-proto"
 default-features = false
 package = "xray-quinn-proto"

@@ -9,8 +9,8 @@ and the protocol tests from an isolated copy.
 
 ## Package
 
-The copy is the package `xray-quinn-proto` 0.11.1901: quinn-proto 0.11.19,
-fork release 1 (`docs/vendored-forks.md`). The library is still named
+The copy is the package `xray-quinn-proto` 0.11.1903: quinn-proto 0.11.19,
+fork release 3 (`docs/vendored-forks.md`). The library is still named
 `quinn_proto`. `XRAY-PATCH.diff` carries that in the manifest, the lockfile
 and a README. The manifest changes the name, version, description and
 `repository`, names the README, and excludes `Cargo.toml.orig` and
@@ -174,7 +174,7 @@ fails it when reverted.
 
 ### Per-stream credit for mobile Hysteria 2
 
-Unpublished 0.11.1901 adds `RecvStream::set_receive_window`. It overrides
+Unpublished 0.11.1903 adds `RecvStream::set_receive_window`. It overrides
 the default for one receive stream and queues `MAX_STREAM_DATA` immediately.
 A peer blocked on the old limit can resume without waiting for another read.
 Mobile Hy2 can therefore extend an active download while paused streams

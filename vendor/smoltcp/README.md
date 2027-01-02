@@ -8,11 +8,11 @@ or endorsed by the smoltcp project: please report its bugs
 The library is still named `smoltcp`:
 
 ```toml
-smoltcp = { package = "xray-smoltcp", path = "vendor/smoltcp", version = "0.14.4" }
+smoltcp = { package = "xray-smoltcp", path = "vendor/smoltcp", version = "0.14.5" }
 ```
 
 The patch number of a version is smoltcp's patch release times 100 plus the
-fork's release: `0.14.4` is smoltcp 0.14.0, fork release 4.
+fork's release: `0.14.5` is smoltcp 0.14.0, fork release 5.
 `XRAY-PATCH.md` in this package describes every change, and `XRAY-PATCH.diff`
 is the whole difference from the crates.io archive of smoltcp 0.14.0.
 
