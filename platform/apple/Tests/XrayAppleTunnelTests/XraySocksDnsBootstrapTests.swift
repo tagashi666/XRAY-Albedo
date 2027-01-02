@@ -21,9 +21,24 @@ final class XraySocksDnsBootstrapTests: XCTestCase {
             let hosts = try XCTUnwrap((root["dns"] as? NSDictionary)?["hosts"] as? NSDictionary)
             XCTAssertEqual(hosts["full:socks.example"] as? [String], ["2001:db8::8", "192.0.2.8"])
             XCTAssertEqual(prepared.excludedServerAddresses, ["2001:db8::8", "192.0.2.8"])
-            XCTAssertNoThrow(try XrayPacketTunnelProvider.validateConfigBeforeApplyingNetworkSettings(
-                prepared.json, geodataSelection: .init(directory: nil, policy: .fallbackToDefaults)
-            ))
+            // Pinning preserves both input shapes. The mobile core accepts only flat settings.
+            func validate() throws {
+                try XrayPacketTunnelProvider.validateConfigBeforeApplyingNetworkSettings(
+                    prepared.json, geodataSelection: .init(directory: nil, policy: .fallbackToDefaults)
+                )
+            }
+            if legacy {
+                XCTAssertThrowsError(try validate()) { error in
+                    guard case let XrayCoreError.status(_, message) = error else {
+                        return XCTFail("Expected a configuration error for legacy settings")
+                    }
+                    XCTAssertTrue(message.contains("$.outbounds[0].settings.servers"))
+                    XCTAssertTrue(message.contains("Migrate legacy profiles explicitly"))
+                    XCTAssertFalse(message.contains("synthetic-secret"))
+                }
+            } else {
+                XCTAssertNoThrow(try validate())
+            }
         }
     }
 
