@@ -68,6 +68,11 @@ printf 'invoke|%s\n' "$*" >>"$FAKE_CARGO_LOG"
 case "${1:-}" in
   test)
     if [[ "$*" == *"--test local_xray_interop_tests"* ]]; then
+      [[ -x "$XRAY_VLESS_FULL_BINARY" && -x "$XRAY_VLESS_ENCRYPTION_ORACLE" &&
+         "$XRAY_VLESS_ENCRYPTION_ORACLE" == "$(dirname "$XRAY_VLESS_FULL_BINARY")/encryption-oracle" ]] || {
+        echo 'RC interop did not supply its own Xray and loopback origin' >&2
+        exit 91
+      }
       [[ "$*" == *"-- --ignored --skip rust_socks_client_reaches_target_through_remote_xhttp_profile --skip vless_encryption:: --skip xhttp_download:: --skip v08_carriers:: --nocapture --test-threads=1"* ]] || {
         echo 'RC interop Cargo invocation did not run the ignored suite serially' >&2
         exit 91
@@ -156,6 +161,8 @@ PATH="$FAKE_BIN:$PATH" \
   CARGO_TARGET_DIR="$FAKE_TARGET" \
   FAKE_CARGO_LOG="$FAKE_CARGO_LOG" \
   FAKE_GIT_REVISION="$EXPECTED_XRAY_CORE_REVISION" \
+  XRAY_VLESS_ENCRYPTION_ORACLE="$TEST_ROOT/foreign-helper" \
+  XRAY_VLESS_FULL_BINARY="$TEST_ROOT/foreign-binary" \
   XRAY_CORE_EXPECTED_REVISION="$HOSTILE_XRAY_CORE_EXPECTED_REVISION" \
   XRAY_REMOTE_XHTTP_CONFIG="$TEST_ROOT/hostile-remote.json" \
   XRAY_REMOTE_XHTTP_PROBE_HOST="hostile.example" \

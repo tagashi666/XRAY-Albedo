@@ -35,6 +35,15 @@ env \
   CGO_ENABLED=0 \
   go -C "$XRAY_CORE_CHECKOUT" build -o "$xray_core_binary" ./main
 
+# The shared REALITY tests use a loopback TLS origin. Pin both executables
+# to this run, even if a caller already configured a different helper.
+env -u GOFLAGS -u GOEXPERIMENT -u GOTOOLCHAIN \
+  GOENV=off GOWORK=off CGO_ENABLED=0 \
+  go -C "$XRAY_CORE_CHECKOUT" build -mod=readonly \
+    -o "$rc_interop_tmp/encryption-oracle" "$WORKSPACE_ROOT/tools/vless-encryption-oracle/main.go"
+export XRAY_VLESS_ENCRYPTION_ORACLE="$rc_interop_tmp/encryption-oracle"
+export XRAY_VLESS_FULL_BINARY="$xray_core_binary"
+
 # Keep the configuration semantics tied to the same pinned Go reference as
 # the live interoperability suite. The Rust parser test asserts the model
 # produced from this exact document.
@@ -43,9 +52,7 @@ env \
 
 # The encryption/download/v0.8 carrier suites require extra local oracle processes and run
 # in the blocking go-oracles job through their dedicated guarded scripts.
-# A test that needs a smaller helper builds it from this checkout when its
-# own script has not: the WARP stand-in (check-masque-interop.sh) and the
-# proxy carriers' REALITY origin (check-v08-carrier-interop.sh).
+# The WARP stand-in is built from this checkout by its test.
 # scripts/tests/interop-gate-helpers.py holds this gate to that.
 # Keep the tag gate representative but bounded: hybrid REALITY browser profiles,
 # reduced burst concurrency, and an XHTTP slice spanning all modes plus

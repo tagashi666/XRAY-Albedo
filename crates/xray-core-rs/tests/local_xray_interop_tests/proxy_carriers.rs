@@ -204,7 +204,7 @@ async fn http_carrier_every_transport_and_security_tcp() {
 
 /// The oracle whose `origin` serves the REALITY target: the one the check
 /// script built, or a fresh build in the pinned checkout, kept in `dir`.
-/// `check-rc-interop.sh` runs every ignored test and builds no oracle.
+/// Standalone runs may omit the helper supplied by the release gate.
 fn encryption_oracle(checkout: &Path, dir: &TempDir) -> std::ffi::OsString {
     env::var_os("XRAY_VLESS_ENCRYPTION_ORACLE").unwrap_or_else(|| {
         let source = fs::canonicalize(

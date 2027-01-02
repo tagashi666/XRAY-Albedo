@@ -45,6 +45,7 @@ XRAY_VLESS_FULL_BINARY="$TEST_ROOT/xray" XRAY_CORE_CHECKOUT="$CHECKOUT" \
 # Exercise the protected first-ClientHello path in ordinary PR CI, including
 # REALITY authentication, Vision direct mode and the legacy dialerProxy form,
 # and Vision's direct switch under an upload that never pauses.
+XRAY_VLESS_ENCRYPTION_ORACLE="$TEST_ROOT/encryption-oracle" \
 XRAY_VLESS_FULL_BINARY="$TEST_ROOT/xray" XRAY_CORE_CHECKOUT="$CHECKOUT" \
   cargo test --locked -p xray-core-rs --test local_xray_interop_tests \
     -- --ignored --nocapture fragment_ continuous_inner_tls_upload
