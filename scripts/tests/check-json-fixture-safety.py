@@ -251,7 +251,7 @@ def scan_scalar(
     is_config_fixture: bool,
     anchored_quad: str | None = None,
 ) -> list[str]:
-    relative_path = file_path.relative_to(REPOSITORY_ROOT)
+    relative_path = file_path.relative_to(REPOSITORY_ROOT).as_posix()
     location = f"{relative_path}:{json_path(path)}"
     violations = [
         f"{location}: globally routable IP literals are forbidden in fixtures"
@@ -328,7 +328,7 @@ def scan_repository_fixtures() -> list[str]:
             with file_path.open(encoding="utf-8") as fixture:
                 document = json.load(fixture)
         except (OSError, UnicodeError, json.JSONDecodeError) as error:
-            relative_path = file_path.relative_to(REPOSITORY_ROOT)
+            relative_path = file_path.relative_to(REPOSITORY_ROOT).as_posix()
             violations.append(f"{relative_path}: invalid JSON fixture: {error}")
             continue
         violations.extend(scan_document(file_path, document))
@@ -358,7 +358,7 @@ def scan_repository_for_retired_values() -> list[str]:
         try:
             contents = file_path.read_bytes()
         except OSError as error:
-            relative_path = file_path.relative_to(REPOSITORY_ROOT)
+            relative_path = file_path.relative_to(REPOSITORY_ROOT).as_posix()
             violations.append(f"{relative_path}: could not scan tracked file: {error}")
             continue
 
@@ -369,7 +369,7 @@ def scan_repository_for_retired_values() -> list[str]:
         except UnicodeDecodeError:
             continue
 
-        relative_path = file_path.relative_to(REPOSITORY_ROOT)
+        relative_path = file_path.relative_to(REPOSITORY_ROOT).as_posix()
         violations.extend(
             f"{relative_path}:{line_number}: retired live-profile value is forbidden"
             for line_number in sorted(retired_value_lines(text))
