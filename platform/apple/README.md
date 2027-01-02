@@ -7,6 +7,15 @@ This directory contains a local Swift Package and an Xcode reference app for
 iOS, tvOS, and macOS. It embeds the Rust core through the C ABI and a locally
 built static XCFramework.
 
+For a prebuilt SDK, download `albedo-apple-<commit>` from the
+[main CI run](https://github.com/tagashi666/XRAY-Albedo/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush).
+Unzip it, verify the tarball with `shasum -a 256 -c *.tar.gz.sha256` and
+extract it into an empty directory. Keep the directory layout intact.
+Check `BUILD.txt` and run `shasum -a 256 -c SHA256SUMS` before using the
+local Swift package under `platform/apple` or the universal Mac CLI
+`./xray-rust`. The CLI is ad hoc signed. Signing the sample app and its
+Network Extension requires your own Apple Developer team.
+
 For development inside this source tree, `Package.swift` points to:
 
 ```text

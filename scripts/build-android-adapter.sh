@@ -186,22 +186,31 @@ main() {
   fi
 
   mkdir -p "$GRADLE_USER_HOME"
+  local tasks=(:xraymobile:assembleDebug)
+  local variants=(debug)
+  if [[ "${XRAY_ANDROID_RELEASE_AAR:-0}" == "1" ]]; then
+    tasks+=(:xraymobile:assembleRelease)
+    variants+=(release)
+  fi
 
   ANDROID_HOME="$sdk_path" \
   ANDROID_NDK_HOME="$ndk_path" \
   XRAY_FFI_ANDROID_DIR="$XRAY_FFI_ANDROID_DIR" \
   GRADLE_USER_HOME="$GRADLE_USER_HOME" \
     "$GRADLE_BIN" -p "$ANDROID_PROJECT_DIR" \
-      :xraymobile:assembleDebug \
+      "${tasks[@]}" \
       --dependency-verification strict \
       --no-daemon
 
-  local aar="$ANDROID_PROJECT_DIR/xraymobile/build/outputs/aar/xraymobile-debug.aar"
-  if [[ ! -f "$aar" ]]; then
-    echo "Android AAR was not produced: $aar" >&2
-    exit 1
-  fi
-  verify_aar_native_libraries "$aar" "$ndk_path" "$XRAY_FFI_ANDROID_DIR"
+  local variant aar
+  for variant in "${variants[@]}"; do
+    aar="$ANDROID_PROJECT_DIR/xraymobile/build/outputs/aar/xraymobile-$variant.aar"
+    if [[ ! -f "$aar" ]]; then
+      echo "Android AAR was not produced: $aar" >&2
+      exit 1
+    fi
+    verify_aar_native_libraries "$aar" "$ndk_path" "$XRAY_FFI_ANDROID_DIR"
+  done
 }
 
 main "$@"

@@ -12,6 +12,6 @@ Activity. Используйте изолированный телефон бе�
 - `host-albedo.apk` и `probe-albedo.apk` используются для матрицы протоколов.
 - `host-v012trial.apk` и `probe-v012trial.apk` используются для нагрузочных тестов TUN.
 
-[Инструкция для стенда](https://github.com/tagashi666/XRAY-Albedo/blob/testing/mobile/docs/testing-device-matrix.md)
+[Инструкция для стенда](https://github.com/tagashi666/XRAY-Albedo/blob/main/docs/testing-device-matrix.md)
 содержит команды установки, запуска, снятия результатов и ограничения.
 Сверьте `BUILD.txt` и `SHA256SUMS`. Не публикуйте сгенерированные профили.

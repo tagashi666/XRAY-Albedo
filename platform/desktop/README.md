@@ -1,7 +1,9 @@
 # XRAY Albedo Desktop SDK
 
-Комплект для Windows x64 или Linux x86-64 с glibc. Версия и коммит указаны в
-`BUILD.json`. Архив содержит CLI, общую библиотеку, `include/xray_ffi.h`,
+Комплект для Windows x64 или Linux с glibc на x64 и ARM64.
+Для Linux на ARM64 выбирайте архив `linux-arm64.tar.gz`.
+Версия, коммит и архитектура указаны в `BUILD.json`.
+Архив содержит CLI, общую библиотеку, `include/xray_ffi.h`,
 примеры и тесты. Под Windows `xray_ffi.lib` служит импортной библиотекой
 для `xray_ffi.dll`. Линковать статическую версию не нужно.
 
@@ -26,7 +28,8 @@ python build_examples.py
 
 Вторая команда компилирует C++17, Rust и C# во временный каталог, проверяет
 снимок статистики в формате JSON и отказ при некорректном конфиге. Нужны
-компилятор C++17, Rust 1.96 и .NET 8 SDK. На Windows запускайте из x64
+компилятор C++17, Rust 1.96 и .NET 8 SDK той же архитектуры, что и ядро.
+На Windows запускайте из x64
 Developer Command Prompt для Visual Studio. При отсутствии .NET SDK там
 также поддерживается системный компилятор .NET Framework 4.
 

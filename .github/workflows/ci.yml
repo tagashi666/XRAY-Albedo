@@ -757,8 +757,8 @@ jobs:
     # capacity queue; the job still cross-compiles the arm64 targets.
     runs-on: macos-15-intel
     # The eight sequential release targets took over 90 minutes on Intel.
-    # Leave room for Swift tests, link checks and both simulator builds.
-    timeout-minutes: 150
+    # Leave room for the universal CLI, Swift tests and sample builds.
+    timeout-minutes: 180
     env:
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
     steps:
@@ -839,6 +839,23 @@ jobs:
       # that are gitignored and fetched here.
       - name: Install pinned Apple sample geodata
         run: bash scripts/fetch-geodata.sh
+
+      - name: Package and verify Apple SDK and universal macOS CLI
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/apple-cargo
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: bash scripts/package-apple-sdk.sh
+
+      - name: Upload Apple SDK and macOS CLI
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: albedo-apple-${{ github.sha }}
+          path: ${{ runner.temp }}/apple-sdk/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
 
       - name: Test Swift package
         env:
@@ -970,6 +987,8 @@ jobs:
             --output "$RUNNER_TEMP/armv7.rs"
 
       - name: Build and verify Android AAR
+        env:
+          XRAY_ANDROID_RELEASE_AAR: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '1' || '0' }}
         run: bash scripts/build-android-adapter.sh
 
       - name: Check that this Gradle has the retry property
@@ -1011,6 +1030,28 @@ jobs:
             :xraymobile:lintDebug \
             --dependency-verification strict \
             --no-daemon
+
+      - name: Stage Android SDK for client builds
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        run: |
+          mkdir -p android-sdk/include
+          cp platform/android/xraymobile/build/outputs/aar/xraymobile-release.aar android-sdk/
+          cp crates/xray-ffi/include/xray_ffi.h android-sdk/include/
+          cp LICENSE THIRD_PARTY_NOTICES.md android-sdk/
+          printf '%s\n' "$GITHUB_SHA" > android-sdk/BUILD.txt
+          cd android-sdk
+          sha256sum BUILD.txt LICENSE THIRD_PARTY_NOTICES.md include/* *.aar > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Upload Android SDK
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: albedo-android-${{ github.sha }}
+          path: android-sdk/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
 
   supply-chain:
     if: github.event_name != 'push' || github.ref_type != 'tag' || contains(github.ref_name, '-rc.')

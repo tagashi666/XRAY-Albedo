@@ -2,7 +2,7 @@ name: Mobile device kits
 
 on:
   push:
-    branches: [testing/mobile]
+    branches: [main, testing/mobile]
     paths-ignore:
       - README.md
       - README.en.md

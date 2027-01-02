@@ -2,15 +2,15 @@
 
 **Русский** · [English](README.en.md)
 
-> **Тестеру Android и iPhone** — [скачать сборки, подключить VPN и пройти проверку](TESTING.md) · [бланк отчёта](docs/mobile-report.md)
+> **Сборки из `main`** · [Windows и Linux](https://github.com/tagashi666/XRAY-Albedo/actions/workflows/desktop-sdk.yml?query=branch%3Amain) · [SDK для Apple и Android](https://github.com/tagashi666/XRAY-Albedo/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush) · [проверка на телефоне](TESTING.md)
 
-**Клиентское ядро на Rust с Xray-совместимым JSON-конфигом и SDK для iOS, tvOS,
-macOS и Android.**
+**Клиентское ядро на Rust с Xray-совместимым JSON-конфигом и SDK для Windows,
+Linux, macOS, iOS, tvOS и Android.**
 
 [![CI](https://github.com/tagashi666/XRAY-Albedo/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/tagashi666/XRAY-Albedo/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/tagashi666/XRAY-Albedo?sort=semver)](https://github.com/tagashi666/XRAY-Albedo/releases/latest)
 [![License: MPL 2.0](https://img.shields.io/badge/license-MPL--2.0-blue)](LICENSE)
-![Платформы](https://img.shields.io/badge/платформы-iOS%20%7C%20tvOS%20%7C%20macOS%20%7C%20Android-lightgrey)
+![Платформы](https://img.shields.io/badge/платформы-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20iOS%20%7C%20tvOS%20%7C%20Android-lightgrey)
 ![Rust](https://img.shields.io/badge/rust-1.96-orange)
 
 > **О форке.** XRAY Albedo — открытый форк проекта
@@ -21,6 +21,20 @@ macOS и Android.**
 > [миграцию v26.12.22](docs/xray-core-v26.12.22-migration.md). Форк распространяется по Mozilla Public License 2.0;
 > авторские права и уведомления апстрима сохранены. Форк не аффилирован с
 > XTLS/Xray-core и автором исходного проекта.
+
+## Какую сборку скачать
+
+Войдите в GitHub, выберите запуск для нужного коммита `main` и откройте
+**Artifacts**. Сборки хранятся 30 дней. Сверяйте полный SHA в `BUILD.json`
+или `BUILD.txt` с коммитом запуска. Версия 0.13.0 общая для нескольких сборок.
+
+| Система | Артефакт | Содержимое |
+|---|---|---|
+| Windows x64, Linux x64 и ARM64 | `albedo-desktop-*` | [CLI, библиотека, заголовок C, примеры C++, C# и Rust](platform/desktop/README.md) |
+| macOS Intel и Apple Silicon, iOS, tvOS | `albedo-apple-*` | Универсальный CLI для Mac, [XCFramework, Swift Package и проект Xcode](platform/apple/README.md) |
+| Android | `albedo-android-*` | [Release AAR](platform/android/README.md) для arm64-v8a, armeabi-v7a, x86 и x86_64 |
+
+Для ручных испытаний на телефоне есть [отдельные APK и проект iPhone](TESTING.md).
 
 ## Управление работающим ядром
 

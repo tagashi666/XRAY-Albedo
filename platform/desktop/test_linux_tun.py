@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the Linux x64 TUN fd ABI with no host routes or external peers.
+"""Exercise the Linux x64/ARM64 TUN fd ABI with no host routes or external peers.
 
 Run python3 test_linux_tun.py /path/to/libxray_ffi.so with Python 3.11+,
 iproute2, /dev/net/tun and permission to unshare a network namespace and
@@ -26,8 +26,9 @@ TIMEOUT = 5
 
 
 def isolate():
-    if sys.platform != "linux" or os.uname().machine != "x86_64" or C.sizeof(C.c_void_p) != 8:
-        raise RuntimeError("Linux x64 is required")
+    if (sys.platform != "linux" or os.uname().machine not in ("x86_64", "aarch64")
+            or C.sizeof(C.c_void_p) != 8):
+        raise RuntimeError("Linux x64 or ARM64 is required")
     # Call unshare(2) directly so there is no child-mode argument that could
     # bypass isolation. Do this before loading the library or creating a TUN.
     before = os.stat("/proc/self/ns/net")
@@ -45,7 +46,7 @@ def isolate():
 def configure_tun(fd):
     import fcntl
 
-    # Linux x86_64 struct ifreq, IFF_TUN | IFF_NO_PI, TUNSETIFF.
+    # Linux x86_64 and aarch64 struct ifreq, IFF_TUN | IFF_NO_PI, TUNSETIFF.
     request = struct.pack("16sH22x", DEVICE.encode(), 0x0001 | 0x1000)
     fcntl.ioctl(fd, 0x400454CA, request)
     for args in [

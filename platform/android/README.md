@@ -5,9 +5,13 @@ a Kotlin wrapper, JNI bridge, and reference `VpnService`. Two test-only
 application targets, `devicehost` and `deviceprobe`, support physical-device
 release-gate rehearsals; neither is a production VPN application.
 
-For development inside this source tree, build the AAR locally as described
-below. Prebuilt, versioned AAR and Maven release bundles are published from
-[`xray-rust-mobile`](https://github.com/aimalygin/xray-rust-mobile).
+Download `albedo-android-<commit>` from the
+[main CI run](https://github.com/tagashi666/XRAY-Albedo/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
+and verify `BUILD.txt` and `SHA256SUMS`. Add `xraymobile-release.aar` to
+your app's `libs/` and use `implementation(files("libs/xraymobile-release.aar"))`.
+The AAR already contains the Rust and JNI libraries for all four ABIs.
+For local development, set `XRAY_ANDROID_RELEASE_AAR=1` when running the
+adapter build below to also build and check the release variant.
 
 ## Prerequisites
 

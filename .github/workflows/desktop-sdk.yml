@@ -3,7 +3,7 @@ name: Desktop SDK
 on:
   workflow_dispatch:
   push:
-    branches: [testing/desktop]
+    branches: [main, testing/desktop]
 
 permissions:
   contents: read
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -29,6 +29,10 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.96.0 --profile minimal
+      - name: Install .NET 8 for the C# client
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+        with:
+          dotnet-version: "8.0.428"
       - name: Linux archive and client examples
         if: runner.os == 'Linux'
         run: python3 scripts/package-desktop-sdk.py --build-dir target/release --out dist --examples

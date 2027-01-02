@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package the host x64 CLI, shared library, C ABI, examples and tests."""
+"""Package the native Windows x64 or Linux x64/ARM64 CLI, shared library and SDK."""
 import argparse
 import importlib
 import io
@@ -38,6 +38,16 @@ def source(path):
     return path.read_bytes().replace(b"\r\n", b"\n")
 
 
+def host_arch():
+    machine = platform.machine().lower()
+    if sys.maxsize > 2**32:
+        if sys.platform in ("linux", "win32") and machine in ("amd64", "x86_64"):
+            return "x86_64", "x64"
+        if sys.platform == "linux" and machine in ("aarch64", "arm64"):
+            return "aarch64", "arm64"
+    raise ValueError("use 64-bit Python on Windows x64 or Linux x64/ARM64")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, required=True)
@@ -45,8 +55,10 @@ def main():
     parser.add_argument("--examples", action="store_true", help="also compile and run the SDK examples")
     args = parser.parse_args()
     windows = os.name == "nt"
-    if sys.platform not in ("linux", "win32") or platform.machine().lower() not in ("amd64", "x86_64"):
-        parser.error("build on Linux or Windows x64")
+    try:
+        arch, label = host_arch()
+    except ValueError as exc:
+        parser.error(str(exc))
     args.build_dir = args.build_dir.resolve()
     if args.build_dir.name != "release":
         parser.error("--build-dir must point to a Cargo target directory's release subfolder")
@@ -63,6 +75,12 @@ def main():
     binaries = ["xray-rust.exe", "xray_ffi.dll"] if windows else ["xray-rust", "libxray_ffi.so"]
     for name in binaries:
         files[name] = (args.build_dir / name).read_bytes()
+        if not windows:
+            # Check both binaries even when binfmt can run a foreign CLI.
+            elf_machine = {"x86_64": 62, "aarch64": 183}[arch]
+            if (not files[name].startswith(b"\x7fELF\x02\x01")
+                    or files[name][18:20] != elf_machine.to_bytes(2, "little")):
+                raise RuntimeError(f"{name} must be a native {arch} ELF64 binary")
     if windows:
         # MSVC uses xray_ffi.lib for the static library in Cargo's directory.
         # Ship just the small DLL import library under the native linker name.
@@ -70,7 +88,7 @@ def main():
     version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
     if clean_revision() != revision:
         raise RuntimeError("revision changed while building the SDK")
-    metadata = dict(version=version, revision=revision, target=f"{system}-x86_64", abi="1.21")
+    metadata = dict(version=version, revision=revision, target=f"{system}-{arch}", abi="1.21")
     files["BUILD.json"] = (json.dumps(metadata, indent=2) + "\n").encode()
     files["SHA256SUMS"] = "".join(f"{pack.sha(data)}  {name}\n" for name, data in sorted(files.items())).encode()
     archive = pack.archive(files, windows)
@@ -92,7 +110,7 @@ def main():
         if args.examples:
             subprocess.run([sys.executable, "-B", root / "build_examples.py"], check=True, timeout=600)
     suffix = "zip" if windows else "tar.gz"
-    output = args.out / f"Albedo-Desktop-{version}-{revision[:8]}-{system}-x64.{suffix}"
+    output = args.out / f"Albedo-Desktop-{version}-{revision[:8]}-{system}-{label}.{suffix}"
     args.out.mkdir(parents=True, exist_ok=True)
     output.write_bytes(archive)
     pack.verify(output, files, windows)
